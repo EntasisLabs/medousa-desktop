@@ -1,0 +1,40 @@
+name: Linux desktop
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-package-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build and private-display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libx11-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libayatana-appindicator3-1 \
+            libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool dbus-x11 imagemagick tesseract-ocr iproute2
+      - name: Select Rust toolchain
+        run: rustup override set 1.96.0
+      - name: Test and build the Linux package
+        run: |
+          rustc --version
+          cargo test --locked
+          scripts/package-native-linux.sh
+      - name: Launch the extracted package and exercise local UI fixtures
+        run: |
+          # Ubuntu 24.04's AppArmor policy can restrict nested unprivileged
+          # namespaces. Establish a private loopback as root, then run the app
+          # as the ordinary runner user (never disable the WebKit sandbox).
+          sudo unshare --net bash -e -c '
+            ip link set lo up
+            export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+            exec sudo --preserve-env=VK_DRIVER_FILES -u "$SUDO_USER" scripts/ci/smoke-native-linux.sh "$@"
+          ' smoke target/dist-linux/Medousa-*-linux-x86_64.tar.gz target/linux-smoke

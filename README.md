@@ -59,6 +59,36 @@ Set these repository Actions secrets for tagged releases:
 
 </details>
 
+### Linux (X11)
+
+The embedded browser and HTML artifact viewer use system WebKitGTK 4.1 (WebKit
+2.46 or newer), GTK 3 and an X11 parent window. Build with Rust 1.95+,
+`pkg-config`, a C toolchain and the WebKitGTK, X11 and XKB development packages.
+At runtime use a Vulkan-capable driver (Mesa software Vulkan works for the
+smoke), WebKitGTK and its sandbox prerequisites, and the AppIndicator runtime
+for the tray. A native Wayland window is not supported by these web guests; if
+running under XWayland, launch the app with `WAYLAND_DISPLAY` and `WAYLAND_SOCKET`
+unset so RNDR selects X11. If WebKit isolation cannot initialize, the app shows
+an unavailable state rather than loading an unsandboxed preview.
+
+```sh
+scripts/package-native-linux.sh
+scripts/ci/smoke-native-linux.sh target/dist-linux/Medousa-*-linux-$(uname -m).tar.gz target/linux-smoke
+```
+
+The archive is relocatable, not a universal distro bundle; the host provides
+system libraries. The Linux CI job builds and checks it without publishing.
+The smoke also needs Xvfb, xauth, xdotool, a private D-Bus session, ImageMagick,
+Tesseract (English), and Python 3. It launches the extracted binary with a
+fresh profile, captures the private display, and uses only a synthetic HTTP
+fixture on loopback; it does not start a Medousa daemon or reuse credentials.
+
+HTML previews use an ephemeral guest with an opaque origin, no workshop bridge,
+response-level CSP, and native navigation/permission denials. Unlike macOS,
+Linux hides the guest under overlapping app popups instead of compositing them
+above it. Browser downloads and file inputs are denied on Linux; no equivalent
+of the macOS confirmation flow is offered yet.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
