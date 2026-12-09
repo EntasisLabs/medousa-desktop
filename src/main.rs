@@ -5,6 +5,8 @@ mod nav_layout;
 mod approvals;
 mod artifact_preview;
 mod browser;
+#[cfg(all(target_os = "linux", feature = "native-browser"))]
+mod linux_webkit;
 mod artifacts;
 mod attachments;
 mod auxiliary;
