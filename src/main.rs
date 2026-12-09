@@ -47,7 +47,7 @@ mod workshops;
 mod workspace;
 
 const APP_ICON: &[u8] =
-    include_bytes!("../../medousa-home/static/brand/app-icons/png/medousa-icon-1024.png");
+    include_bytes!("../assets/medousa-icon-1024.png");
 
 #[test]
 fn embedded_app_icon_is_square_and_accepted_by_rndr() {

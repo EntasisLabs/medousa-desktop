@@ -3,8 +3,9 @@ name = "medousa-native"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT OR Apache-2.0"
 
-# Standalone native application, like the Tauri shell.
+# Standalone native application.
 [workspace]
 
 [features]
@@ -21,21 +22,21 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = { version = "0.15", default-features = false, features = ["tokio", "xdg-portal"] }
-rndr_core = { path = "../../../../rndr/crates/rndr_core" }
-rndr_term = { path = "../../../../rndr/crates/rndr_term" }
-rndr_ui = { path = "../../../../rndr/crates/rndr_ui" }
-rndr_markdown = { path = "../../../../rndr/crates/rndr_markdown" }
-rndr_canvas = { path = "../../../../rndr/crates/rndr_canvas" }
-rndr_chart = { path = "../../../../rndr/crates/rndr_chart" }
-rndr_canvas_ui = { path = "../../../../rndr/crates/rndr_canvas_ui" }
-rndr_markdown_ui = { path = "../../../../rndr/crates/rndr_markdown_ui" }
-rndr_paint = { path = "../../../../rndr/crates/rndr_paint", features = ["highlight"] }
-rndr_render = { path = "../../../../rndr/crates/rndr_render", default-features = false, features = ["parley", "accesskit", "svg"] }
-medousa-sdk = { path = "../../crates/medousa-sdk", default-features = false, features = ["async", "sse"] }
-medousa-app-core = { path = "../../crates/medousa-app-core" }
-medousa-desktop-host = { path = "../../crates/medousa-desktop-host", features = ["legacy-client-network"] }
-medousa-types = { path = "../../crates/medousa-types" }
-medousa-local-credential = { path = "../../crates/medousa-local-credential" }
+rndr_core = { version = "=0.9.0" }
+rndr_term = { version = "=0.9.0" }
+rndr_ui = { version = "=0.9.0" }
+rndr_markdown = { version = "=0.9.0" }
+rndr_canvas = { version = "=0.9.0" }
+rndr_chart = { version = "=0.9.0" }
+rndr_canvas_ui = { version = "=0.9.0" }
+rndr_markdown_ui = { version = "=0.9.0" }
+rndr_paint = { version = "=0.9.0", features = ["highlight"] }
+rndr_render = { version = "=0.9.0", default-features = false, features = ["parley", "accesskit", "svg"] }
+medousa-sdk = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908", default-features = false, features = ["async", "sse"] }
+medousa-app-core = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
+medousa-desktop-host = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908", features = ["legacy-client-network"] }
+medousa-types = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
+medousa-local-credential = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 futures-util = "0.3"
@@ -56,7 +57,7 @@ log = { version = "0.4", features = ["release_max_level_warn"] }
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_warn"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rndr_browser = { path = "../../../../rndr/crates/rndr_browser", default-features = false, optional = true }
+rndr_browser = { version = "=0.9.0", default-features = false, optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

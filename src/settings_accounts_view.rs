@@ -355,7 +355,7 @@ pub(super) fn chatgpt_account(w: &mut World, s: &mut State, body: Entity) {
         logo: Some((
             CHATGPT_LOGO,
             include_bytes!(
-                "../../medousa-home/static/brand/external-agents/openai-blossom-white.svg"
+                "../assets/openai-blossom-white.svg"
             ),
         )),
     };

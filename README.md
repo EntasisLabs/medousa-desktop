@@ -1,11 +1,16 @@
 # Medousa native desktop
 
-Fresh RNDR application; no dependency on `apps/rndr-home`.
+The RNDR desktop client for Medousa. Use Rust 1.95 or newer and the macOS
+developer tools.
 
 ```sh
-cd apps/medousa-native
-cargo run
+./scripts/cargo-local.sh run --locked
 ```
+
+The lockfile pins RNDR 0.9.0 from crates.io and the shared Medousa crates from
+the upstream Medousa Git repository. When the pinned commit is only available
+locally, the script looks for a sibling `Medousa` checkout. Set `MEDOUSA_REPO`
+to use a different checkout.
 
 The app embeds the shared Medousa icon and sets it through RNDR's lifecycle
 API, including when launched with Cargo. To package a local macOS app with a
@@ -16,32 +21,35 @@ sh scripts/package-native-macos.sh
 ```
 
 This builds a release executable and creates
-`../.cache/cargo-target/bundle/Medousa.app`, with a multi-resolution `.icns`
-generated from the tracked `medousa-home/static/brand/app-icons/png/medousa-icon-1024.png`.
-No Desktop assets or Tauri build are required. The bundle is ad-hoc signed for
+`target/bundle/Medousa.app`, with a multi-resolution `.icns`
+generated from `assets/medousa-icon-1024.png`. The bundle is ad-hoc signed for
 local use, not Developer ID signed or notarized for distribution. It will not
 overwrite an existing bundle: move that bundle aside before repackaging. Quit
 the current native app normally before opening the bundle; the script does not
 restart the app or daemon. Launch/pin this `.app` for the persistent Dock icon,
 rather than pinning a bare Cargo executable.
 
-Uses the sibling RNDR checkout at `../../../../rndr`, shared
-`medousa-app-core`, and the shared desktop-host saved-connection and trusted-pairing
-paths. On launch it attaches to saved sources concurrently, without a global
+Native uses the shared desktop host for saved connections and trusted pairing.
+On launch it attaches to saved sources concurrently, without a global
 active-workshop switch. The prior configured workshop seeds missing view defaults
 once; existing native destinations win. There is no persistent source toolbar.
 **Settings → Connection** adds a trusted pairing, reconnects
 one source, or deliberately starts the bundled Personal daemon. It does **not**
 start, install, or restart a daemon merely on launch. The explicit, confirmed
 Peers LAN control can restart only the managed personal engine.
-See [Native workshops](../../docs/guides/native-workshops.md) for source-labelled
+See [Native workshops](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workshops.md) for source-labelled
 chats, view-local destinations, offline behavior and current scope.
 An unavailable daemon is an ordinary connection error, not a separate preview application.
 
 Colors come from the same theme catalog as the Tauri shell. The native app
-embeds `themes/medousa-themes.json`, generated from `apps/medousa-home/themes`
-with `npm run themes:native` (CI checks it with `npm run check:native-themes`
-and the vitest catalog test). At launch it uses the native device-local color
+embeds `themes/medousa-themes.json`. To refresh it, run this from the Medousa
+checkout with the two repos side by side.
+
+```sh
+npm --prefix apps/medousa-home run themes:native -- --output ../../../native-desktop/themes/medousa-themes.json
+```
+
+At launch it uses the native device-local color
 theme, then the prior workshop's saved theme, then Obsidian, and follows
 the system light/dark setting. `src/theme.rs` maps Medousa's roles onto RNDR
 tokens; RNDR's high-contrast palette still takes precedence.
@@ -175,7 +183,7 @@ Problems/Outline/Hover/Definition for saved files, changes/diffs/history, and
 configured tasks with lease-checked starts, run history, output, source jumps and
 explicit cancellation. It does not add an interactive terminal emulator, project
 creation, workspace-edit refactors or the separate review approval lifecycle.
-See [native workflow guide](../../docs/guides/native-workspace.md).
+See [native workflow guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md).
 
 ```sh
 cargo test
@@ -235,7 +243,7 @@ approval strategy/confirmation and separate decision-bound apply. All writes
 preflight exact revision identity and daemon allowed actions; unknown writes
 require refresh and are never replayed. Drafts are window-lifetime and isolated
 by work/evidence. This is not hosted-provider pull-request integration. See
-[the native workspace guide](../../docs/guides/native-workspace.md#review-sealed-forge-work).
+[the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md#review-sealed-forge-work).
 
 ## Trusted Peers
 
@@ -254,4 +262,4 @@ controls, and single-item note/artifact Share, Ask and Bring actions. Imported
 attachments open read-only from their exact storage workshop, using recipient
 IDs rather than guessed paths. HTML/scripts never execute in previews.
 Camera scanning and QR-image-file import are not implemented.
-See [the native workspace guide](../../docs/guides/native-workspace.md#peers-trusted-workshop-conversations).
+See [the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md#peers-trusted-workshop-conversations).

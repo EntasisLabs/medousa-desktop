@@ -94,7 +94,7 @@ fn workshop_setup_visual_acceptance() {
     );
     std::fs::create_dir_all(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/verification-inputs/native"),
+            .join("target/verification-inputs/native"),
     )
     .unwrap();
     let mut exporter = rndr_render::Exporter::new().unwrap();
@@ -109,7 +109,7 @@ fn workshop_setup_visual_acceptance() {
                 .unwrap()
         });
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/verification-inputs/native/workshops-{}.png",
+            "target/verification-inputs/native/workshops-{}.png",
             if surface == SurfaceId::Notes {
                 "notes"
             } else {
