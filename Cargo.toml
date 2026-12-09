@@ -32,11 +32,11 @@ rndr_canvas_ui = { version = "=0.9.0" }
 rndr_markdown_ui = { version = "=0.9.0" }
 rndr_paint = { version = "=0.9.0", features = ["highlight"] }
 rndr_render = { version = "=0.9.0", default-features = false, features = ["parley", "accesskit", "svg"] }
-medousa-sdk = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908", default-features = false, features = ["async", "sse"] }
-medousa-app-core = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
-medousa-desktop-host = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908", features = ["legacy-client-network"] }
-medousa-types = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
-medousa-local-credential = { git = "https://github.com/EntasisLabs/Medousa.git", rev = "afa3809d8d819954cca710e8b9ad275770fd8908" }
+medousa-sdk = { git = "https://github.com/EntasisLabs/Medousa.git", branch = "main", default-features = false, features = ["async", "sse"] }
+medousa-app-core = { git = "https://github.com/EntasisLabs/Medousa.git", branch = "main" }
+medousa-desktop-host = { git = "https://github.com/EntasisLabs/Medousa.git", branch = "main", features = ["legacy-client-network"] }
+medousa-types = { git = "https://github.com/EntasisLabs/Medousa.git", branch = "main" }
+medousa-local-credential = { git = "https://github.com/EntasisLabs/Medousa.git", branch = "main" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 futures-util = "0.3"

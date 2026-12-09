@@ -4,13 +4,11 @@ The RNDR desktop client for Medousa. Use Rust 1.95 or newer and the macOS
 developer tools.
 
 ```sh
-./scripts/cargo-local.sh run --locked
+cargo run --locked
 ```
 
-The lockfile pins RNDR 0.9.0 from crates.io and the shared Medousa crates from
-the upstream Medousa Git repository. When the pinned commit is only available
-locally, the script looks for a sibling `Medousa` checkout. Set `MEDOUSA_REPO`
-to use a different checkout.
+The lockfile pins RNDR 0.9.0 from crates.io and a revision of the shared Medousa
+crates from the upstream Medousa repository's `main` branch.
 
 The app embeds the shared Medousa icon and sets it through RNDR's lifecycle
 API, including when launched with Cargo. To package a local macOS app with a
@@ -37,7 +35,7 @@ once; existing native destinations win. There is no persistent source toolbar.
 one source, or deliberately starts the bundled Personal daemon. It does **not**
 start, install, or restart a daemon merely on launch. The explicit, confirmed
 Peers LAN control can restart only the managed personal engine.
-See [Native workshops](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workshops.md) for source-labelled
+See [Native workshops](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workshops.md) for source-labelled
 chats, view-local destinations, offline behavior and current scope.
 An unavailable daemon is an ordinary connection error, not a separate preview application.
 
@@ -183,7 +181,7 @@ Problems/Outline/Hover/Definition for saved files, changes/diffs/history, and
 configured tasks with lease-checked starts, run history, output, source jumps and
 explicit cancellation. It does not add an interactive terminal emulator, project
 creation, workspace-edit refactors or the separate review approval lifecycle.
-See [native workflow guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md).
+See [native workflow guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workspace.md).
 
 ```sh
 cargo test
@@ -243,7 +241,7 @@ approval strategy/confirmation and separate decision-bound apply. All writes
 preflight exact revision identity and daemon allowed actions; unknown writes
 require refresh and are never replayed. Drafts are window-lifetime and isolated
 by work/evidence. This is not hosted-provider pull-request integration. See
-[the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md#review-sealed-forge-work).
+[the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workspace.md#review-sealed-forge-work).
 
 ## Trusted Peers
 
@@ -262,4 +260,4 @@ controls, and single-item note/artifact Share, Ask and Bring actions. Imported
 attachments open read-only from their exact storage workshop, using recipient
 IDs rather than guessed paths. HTML/scripts never execute in previews.
 Camera scanning and QR-image-file import are not implemented.
-See [the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/medousa/native-polish/docs/guides/native-workspace.md#peers-trusted-workshop-conversations).
+See [the native workspace guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workspace.md#peers-trusted-workshop-conversations).
