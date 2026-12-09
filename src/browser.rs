@@ -55,7 +55,7 @@ enum Pick {
     Switch(u64),
 }
 #[derive(Clone)]
-enum Command {
+pub(crate) enum Command {
     Navigate(String),
     Back,
     Forward,
@@ -719,10 +719,30 @@ pub(crate) fn open(w: &mut World, raw: &str) -> bool {
     }
     true
 }
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+pub(crate) fn windows_smoke_state(world: &World, url: &str) -> (bool, String) {
+    let Some(tab) = world
+        .resource::<State>()
+        .and_then(|s| s.tabs.iter().find(|tab| tab.id == s.active))
+    else {
+        return (false, "No active embedded tab".into());
+    };
+    (
+        tab.url == url && tab.title == "Medousa Windows smoke" && tab.status == "Ready",
+        tab.status.clone(),
+    )
+}
+
 /// Web links from Chat and Notes open in the browser here when this build
 /// has one; anything else goes to the system.
 pub(crate) fn follow(w: &mut World, url: &str) {
     let web = reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if web && cfg!(target_os = "windows") {
+        // A blocked surface switch or unavailable engine must not turn this
+        // into an external launch.
+        open(w, url);
+        return;
+    }
     if !(web && cfg!(all(target_os = "macos", feature = "native-browser")) && open(w, url)) {
         let _ = request_open_url(w, url);
     }
@@ -2024,7 +2044,13 @@ fn sweep(w: &mut World, s: &State) {
         .forever();
     motion::play(w, s.sweep, Prop::X, &pass);
 }
-#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "macos", target_os = "windows"),
+        feature = "native-browser"
+    )
+))]
 /// A dialog is up. Menus, tooltips and other popups are painted over the
 /// page instead (see `Host::browse`); a dialog takes the keys, so the page
 /// steps away for it.
@@ -2055,6 +2081,8 @@ pub struct Host {
     artifacts: crate::artifact_preview::Host,
     #[cfg(all(target_os = "macos", feature = "native-browser"))]
     browsers: std::collections::HashMap<u64, rndr_browser::Browser>,
+    #[cfg(all(target_os = "windows", feature = "native-browser"))]
+    browsers: std::collections::HashMap<u64, crate::windows_webview::browser::Browser>,
     /// Popups over the page, painted as images in front of it.
     #[cfg(all(target_os = "macos", feature = "native-browser"))]
     overlays: crate::artifact_preview::overlays::Cache,
@@ -2074,13 +2102,22 @@ impl rndr_render::NativeHost for Host {
             self.browsers.clear();
             self.overlays.clear();
         }
+        #[cfg(all(target_os = "windows", feature = "native-browser"))]
+        self.browsers.clear();
         self.artifacts.detach(w);
     }
 }
-#[cfg(all(target_os = "macos", feature = "native-browser"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    feature = "native-browser"
+))]
 impl Host {
     fn browse(&mut self, w: &mut World, c: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
-        use rndr_browser::{Browser, BrowserEvent, ClientRect, LoadOutcome};
+        #[cfg(target_os = "windows")]
+        use crate::windows_webview::browser::{Browser, BrowserEvent};
+        #[cfg(target_os = "macos")]
+        use rndr_browser::{Browser, BrowserEvent};
+        use rndr_browser::{ClientRect, LoadOutcome};
         let active = in_front(w);
         let visible = active && c.visible && !occluded(w);
         // The start view covers the page while you edit the address.
@@ -2093,8 +2130,13 @@ impl Host {
         for (id, cmd) in std::mem::take(&mut s.commands) {
             if let std::collections::hash_map::Entry::Vacant(e) = self.browsers.entry(id) {
                 match Browser::attach(&c.window) {
-                    Ok(mut browser) => {
-                        browser.hide();
+                    Ok(browser) => {
+                        #[cfg(target_os = "macos")]
+                        let browser = {
+                            let mut browser = browser;
+                            browser.hide();
+                            browser
+                        };
                         e.insert(browser);
                     }
                     Err(error) => {
@@ -2108,6 +2150,9 @@ impl Host {
                 }
             }
             let b = self.browsers.get_mut(&id).unwrap();
+            #[cfg(target_os = "windows")]
+            b.command(cmd);
+            #[cfg(target_os = "macos")]
             let result = match cmd {
                 Command::Navigate(url) => b.navigate(&url),
                 Command::Back => b.back(),
@@ -2120,6 +2165,7 @@ impl Host {
                 Command::Find(text, back) => b.find(&text, back),
                 Command::Zoom(zoom) => b.set_zoom(zoom),
             };
+            #[cfg(target_os = "macos")]
             if let Err(error) = result {
                 if let Some(t) = s.tabs.iter_mut().find(|t| t.id == id) {
                     t.status = error.to_string();
@@ -2135,7 +2181,9 @@ impl Host {
         // Popups that reach over the page are painted above it, so it stays
         // up while you use a menu or read a hint. If they can't be painted,
         // the page steps away for them as before.
+        #[cfg(target_os = "macos")]
         let mut in_front = visible && !covered && rect.w > 0. && rect.h > 0.;
+        #[cfg(target_os = "macos")]
         let overlays: &[rndr_browser::OverlayBitmap] = if in_front {
             match self
                 .overlays
@@ -2151,29 +2199,56 @@ impl Host {
             self.overlays.clear();
             &[]
         };
+        #[cfg(target_os = "windows")]
+        let windows_bounds =
+            (visible && !covered && !crate::artifact_preview::windows_popup_covers(w, rect))
+                .then(|| ClientRect::try_new(rect.x, rect.y, rect.w, rect.h).ok())
+                .flatten()
+                .filter(|r| r.width > 0. && r.height > 0.);
+        #[cfg(target_os = "windows")]
+        let mut failed = Vec::new();
         for (id, b) in &mut self.browsers {
-            // Refused images leave the page hidden rather than covering them.
-            let refused = b
-                .set_overlays(if in_front && *id == s.active {
-                    overlays
-                } else {
-                    &[]
-                })
-                .is_err();
-            if in_front && *id == s.active && !refused {
-                if let Ok(bounds) = ClientRect::try_new(rect.x, rect.y, rect.w, rect.h) {
-                    if b.set_bounds(bounds).is_ok() {
-                        b.show();
+            #[cfg(target_os = "macos")]
+            let events = {
+                // Refused images leave the page hidden rather than covering them.
+                let refused = b
+                    .set_overlays(if in_front && *id == s.active {
+                        overlays
+                    } else {
+                        &[]
+                    })
+                    .is_err();
+                if in_front && *id == s.active && !refused {
+                    if let Ok(bounds) = ClientRect::try_new(rect.x, rect.y, rect.w, rect.h) {
+                        if b.set_bounds(bounds).is_ok() {
+                            b.show();
+                        } else {
+                            b.hide();
+                        }
                     } else {
                         b.hide();
                     }
                 } else {
                     b.hide();
                 }
-            } else {
-                b.hide();
-            }
-            for event in b.frame() {
+                b.frame()
+            };
+            #[cfg(target_os = "windows")]
+            let events = match b.frame(windows_bounds.filter(|_| *id == s.active), c.scale_factor) {
+                Ok(events) => events,
+                Err(error) => {
+                    failed.push(*id);
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == *id) {
+                        t.status = format!("Browser unavailable: {error}");
+                        t.loading = false;
+                        s.dirty = true;
+                    }
+                    continue;
+                }
+            };
+            #[cfg(target_os = "windows")]
+            let visible = windows_bounds.is_some();
+            for event in events {
                 match event {
                     BrowserEvent::Navigation(nav) => {
                         if let Some(t) = s.tabs.iter_mut().find(|t| t.id == *id) {
@@ -2289,9 +2364,20 @@ impl Host {
                             }
                         }
                     }
+                    #[cfg(target_os = "windows")]
+                    BrowserEvent::Notice(message) => {
+                        if let Some(t) = s.tabs.iter_mut().find(|t| t.id == *id) {
+                            t.status = message;
+                            s.dirty = true;
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        for id in failed {
+            self.browsers.remove(&id);
         }
         if page_took_keys {
             page_clicked(w, &mut s);
@@ -2315,7 +2401,10 @@ impl Host {
         }))
     }
 }
-#[cfg(all(target_os = "macos", feature = "native-browser"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    feature = "native-browser"
+))]
 /// You clicked into the page: the address or find field lets go of the
 /// keys, which closes the suggestions, and an open menu closes as a click
 /// anywhere else outside it would.
@@ -2333,7 +2422,10 @@ fn page_clicked(w: &mut World, s: &mut State) {
         }
     }
 }
-#[cfg(not(all(target_os = "macos", feature = "native-browser")))]
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "windows"),
+    feature = "native-browser"
+)))]
 impl Host {
     fn browse(&mut self, w: &mut World, _: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
         if let Some(s) = w.resource_mut::<State>() {

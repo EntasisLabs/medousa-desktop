@@ -12,8 +12,8 @@ license = "MIT OR Apache-2.0"
 # Artifacts are a core Medousa feature; RNDR itself keeps this backend opt-in.
 # Use --no-default-features for a build without native HTML preview.
 default = ["native-browser", "macos-private-webkit-artifacts"]
-# Ordinary device browsing uses public WebKit APIs, independently of artifacts.
-native-browser = ["dep:rndr_browser"]
+# Device browsing and isolated previews never share a native profile.
+native-browser = ["dep:rndr_browser", "dep:raw-window-handle", "dep:webview2-com", "dep:windows", "dep:ammonia"]
 # Private WebKit SPI: not App Store/public-API-only.
 macos-private-webkit-artifacts = ["native-browser", "rndr_browser/macos-private-webkit-artifacts"]
 
@@ -58,6 +58,15 @@ tracing = { version = "0.1", default-features = false, features = ["release_max_
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rndr_browser = { version = "=0.9.0", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rndr_browser = { version = "=0.9.0", default-features = false, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+webview2-com = { version = "=0.39.1", optional = true }
+windows = { version = "=0.62.2", optional = true, features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+ammonia = { version = "=4.2.5", optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

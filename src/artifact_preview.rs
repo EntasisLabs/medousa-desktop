@@ -1,5 +1,5 @@
 //! Host-owned isolated HTML. Credentials and transport never enter the guest.
-//! Fetches are bounded off-frame; only the native UI-thread host owns WebKit.
+//! Fetches are bounded off-frame; only the UI-thread host owns guest views.
 use medousa_sdk::MedousaClient;
 use rndr_core::*;
 
@@ -84,7 +84,7 @@ fn supported() -> bool {
     cfg!(all(
         target_os = "macos",
         feature = "macos-private-webkit-artifacts"
-    ))
+    )) || cfg!(all(target_os = "windows", feature = "native-browser"))
 }
 fn open(world: &mut World, anchor: Entity) {
     let Some(source) = world.get::<Source>(anchor).cloned() else {
@@ -184,6 +184,31 @@ fn open(world: &mut World, anchor: Entity) {
     });
     let _ = request_focus(world, button);
 }
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+pub(crate) fn windows_smoke_open(world: &mut World) {
+    // A standalone fixture, using the same modal and load transition as Chat.
+    let anchor = world.spawn((
+        Hidden,
+        Source {
+            session: "windows-smoke".into(),
+            id: "offline-artifact".into(),
+            label: "Windows isolated artifact".into(),
+        },
+    ));
+    open(world, anchor);
+    let request = drain_commands(world).pop().expect("fixture request");
+    apply(world, Update { request, result: Ok(r#"<!doctype html><style>body { font: 24px system-ui; background: #132840; color: white; padding: 3rem; }</style><h1>Windows isolated HTML preview</h1><p>Local document · no server or daemon</p>"#.into()) });
+}
+
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+pub(crate) fn windows_smoke_status(world: &World) -> String {
+    world
+        .resource::<State>()
+        .and_then(|s| s.viewer.as_ref())
+        .and_then(|v| world.get::<Label>(v.status))
+        .map_or_else(|| "No embedded preview".into(), |label| label.text.clone())
+}
+
 /// Keep the guest alive while the library rebuilds metadata/actions around it.
 pub fn park_inline(world: &mut World, parking: Entity) {
     if let Some(root) = world
@@ -440,7 +465,8 @@ pub fn apply(world: &mut World, update: Update) {
 
 #[cfg(any(
     test,
-    all(target_os = "macos", feature = "macos-private-webkit-artifacts")
+    all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
+    all(target_os = "windows", feature = "native-browser")
 ))]
 /// Native guest views sit above RNDR's painted UI. Layer trusted popup pixels
 /// above the guest with transparency; never hide the whole
@@ -453,7 +479,13 @@ fn inline_occluded(world: &World) -> bool {
         .any(|e| !world.has::<Hidden>(*e))
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "macos", target_os = "windows"),
+        feature = "native-browser"
+    )
+))]
 fn popup_regions(world: &World, bounds: Rect) -> Vec<(Entity, Rect)> {
     layered_roots(world)
         .into_iter()
@@ -491,7 +523,13 @@ fn popup_regions(world: &World, bounds: Rect) -> Vec<(Entity, Rect)> {
         .collect()
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "macos", target_os = "windows"),
+        feature = "native-browser"
+    )
+))]
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
@@ -510,7 +548,13 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
             h: bottom - y,
         })
 }
-#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "macos", target_os = "windows"),
+        feature = "native-browser"
+    )
+))]
 fn transformed_rect(world: &World, e: Entity, rect: Rect) -> Rect {
     let Some(transform) = world.get::<Transform>(e) else {
         return rect;
@@ -674,10 +718,117 @@ impl rndr_render::NativeHost for Host {
     }
 }
 
-#[cfg(not(all(target_os = "macos", feature = "macos-private-webkit-artifacts")))]
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+pub(crate) fn windows_popup_covers(world: &World, bounds: Rect) -> bool {
+    !popup_regions(world, bounds).is_empty()
+}
+
+/// HWND guests cannot composite RNDR's transparent popup raster. Hide the
+/// guest for overlapping native chrome instead of obscuring host controls.
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+#[derive(Default)]
+pub struct Host {
+    nonce: Option<u64>,
+    preview: Option<crate::windows_webview::artifact::Preview>,
+}
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+impl rndr_render::NativeHost for Host {
+    fn frame(
+        &mut self,
+        world: &mut World,
+        context: rndr_render::NativeHostContext<'_>,
+    ) -> Option<std::time::Duration> {
+        use rndr_browser::{ArtifactState, ClientRect};
+        use std::time::Duration;
+        let had = world
+            .resource::<State>()
+            .is_some_and(|s| s.viewer.is_some());
+        tick(world);
+        let Some(v) = world.resource::<State>().and_then(|s| s.viewer.as_ref()) else {
+            self.preview = None;
+            self.nonce = None;
+            if had {
+                context.request_redraw();
+            }
+            return None;
+        };
+        let status = v.status;
+        let rect = world.get::<Rect>(v.root).copied().unwrap_or_default();
+        let rect = if v.inline {
+            rect
+        } else {
+            let width = context.physical_size[0] as f32 / context.scale_factor as f32;
+            let height = context.physical_size[1] as f32 / context.scale_factor as f32;
+            Rect {
+                x: 0.,
+                y: 64.,
+                w: width,
+                h: (height - 64.).max(0.),
+            }
+        };
+        let visible = context.visible
+            && !(v.inline && inline_occluded(world))
+            && !windows_popup_covers(world, rect);
+        let bounds = visible
+            .then(|| ClientRect::try_new(rect.x, rect.y, rect.w, rect.h).ok())
+            .flatten();
+        if self.nonce != Some(v.nonce) {
+            self.preview = None;
+            self.nonce = None;
+        }
+        let result = (|| {
+            if self.nonce != Some(v.nonce) {
+                let Some(html) = v.html.as_deref() else {
+                    return Ok(None);
+                };
+                self.nonce = Some(v.nonce);
+                self.preview = Some(crate::windows_webview::artifact::Preview::attach(
+                    &context.window,
+                    html,
+                )?);
+            }
+            self.preview
+                .as_mut()
+                .map(|p| p.frame(bounds, context.scale_factor))
+                .transpose()
+        })();
+        let (message, poll) = match result {
+            Ok(Some(ArtifactState::Ready)) => (String::new(), Some(Duration::from_millis(250))),
+            Ok(Some(_)) => (
+                "Preparing isolated static preview…".into(),
+                Some(Duration::from_millis(16)),
+            ),
+            Ok(None) => return None,
+            Err(error) => {
+                self.preview = None;
+                (format!("Preview unavailable · {error}"), None)
+            }
+        };
+        if let Some(label) = world.get_mut::<Label>(status)
+            && label.text != message
+        {
+            label.text = message;
+            context.request_redraw();
+        }
+        poll
+    }
+    fn detach(&mut self, world: &mut World) {
+        self.preview = None;
+        self.nonce = None;
+        close(world);
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
+    all(target_os = "windows", feature = "native-browser")
+)))]
 #[derive(Default)]
 pub struct Host;
-#[cfg(not(all(target_os = "macos", feature = "macos-private-webkit-artifacts")))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
+    all(target_os = "windows", feature = "native-browser")
+)))]
 impl rndr_render::NativeHost for Host {
     fn frame(
         &mut self,

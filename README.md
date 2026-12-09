@@ -32,6 +32,8 @@ If you need a workshop, follow the [Medousa setup guide](https://github.com/Enta
 
 ## Build from source
 
+For Windows x64 builds and the embedded browser/preview smoke, see the [Windows build guide](docs/windows-parity.md).
+
 Use Rust 1.95 or newer and the macOS developer tools.
 
 ```sh
