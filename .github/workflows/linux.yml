@@ -26,7 +26,7 @@ jobs:
       - name: Test and build the Linux package
         run: |
           rustc --version
-          cargo test --locked
+          cargo test --locked -- --test-threads=2
           scripts/package-native-linux.sh
       - name: Launch the extracted package and exercise local UI fixtures
         run: |
