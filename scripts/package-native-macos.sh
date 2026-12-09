@@ -3,14 +3,15 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [ "$(uname -s)" = Darwin ] || { echo 'macOS is required.' >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
 TARGET="$ROOT/target"
 APP="$TARGET/bundle/Medousa.app"
 ICON="$ROOT/assets/medousa-icon-1024.png"
+# Refuse to overwrite an existing bundle: it might be running or locally signed.
+[ ! -e "$APP" ] || { echo "Bundle already exists: $APP. Move it aside before packaging again." >&2; exit 1; }
 # Fixed target directory keeps this independent of Cargo environment overrides.
 "$ROOT/scripts/cargo-local.sh" build --locked --manifest-path "$ROOT/Cargo.toml" \
     --release --bin medousa-native --target-dir "$TARGET"
-# Refuse to overwrite an existing bundle: it might be running or locally signed.
-[ ! -e "$APP" ] || { echo "Bundle already exists: $APP. Move it aside before packaging again." >&2; exit 1; }
 STAGE=$(mktemp -d "$TARGET/medousa-bundle.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 BUNDLE="$STAGE/Medousa.app"
@@ -35,6 +36,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>
+<key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF

@@ -1,0 +1,100 @@
+name: macOS release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package macOS (Apple silicon)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Verify version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Cargo.toml must specify a version such as 0.1.0.' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "The tag must match Cargo.toml (v$version)." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust
+        run: rustup update stable && rustup default stable
+
+      - name: Build app bundle
+        run: sh scripts/package-native-macos.sh
+
+      - name: Sign and notarize tagged releases
+        if: github.event_name == 'push'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: bash scripts/ci/notarize-macos.sh target/bundle/Medousa.app
+
+      - name: Archive and verify the client
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          app=target/bundle/Medousa.app
+          [[ "$(lipo -archs "$app/Contents/MacOS/medousa-native")" == arm64 ]]
+          codesign --verify --strict --verbose=2 "$app"
+          mkdir dist
+          archive="Medousa-${RELEASE_VERSION}-macos-arm64.zip"
+          ditto -c -k --keepParent "$app" "dist/$archive"
+          cd dist
+          unzip -tq "$archive"
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medousa-macos-arm64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: medousa-macos-arm64
+          path: dist
+      - name: Publish signed client
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          shasum -a 256 -c ./*.sha256
+          gh release create "$GITHUB_REF_NAME" ./*.zip ./*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "Medousa $GITHUB_REF_NAME"
