@@ -7,6 +7,11 @@ license = "MIT OR Apache-2.0"
 
 # Standalone native application.
 [workspace]
+exclude = ["vendor/rndr_render"]
+
+[patch.crates-io]
+# Keep the native adapter enabled; fix orphan relationship IDs at projection.
+rndr_render = { path = "vendor/rndr_render" }
 
 [features]
 # Artifacts are a core Medousa feature; RNDR itself keeps this backend opt-in.
