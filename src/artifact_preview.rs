@@ -85,6 +85,7 @@ pub(crate) fn supported() -> bool {
         target_os = "macos",
         feature = "macos-private-webkit-artifacts"
     )) || cfg!(all(target_os = "windows", feature = "native-browser"))
+        || cfg!(all(target_os = "linux", feature = "native-browser"))
 }
 fn open(world: &mut World, anchor: Entity) {
     let Some(source) = world.get::<Source>(anchor).cloned() else {
@@ -486,7 +487,8 @@ pub fn apply(world: &mut World, update: Update) {
 #[cfg(any(
     test,
     all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
-    all(target_os = "windows", feature = "native-browser")
+    all(target_os = "windows", feature = "native-browser"),
+    all(target_os = "linux", feature = "native-browser")
 ))]
 /// Native guest views sit above RNDR's painted UI. Layer trusted popup pixels
 /// above the guest with transparency; never hide the whole
@@ -502,7 +504,7 @@ fn inline_occluded(world: &World) -> bool {
 #[cfg(any(
     test,
     all(
-        any(target_os = "macos", target_os = "windows"),
+        any(target_os = "macos", target_os = "windows", target_os = "linux"),
         feature = "native-browser"
     )
 ))]
@@ -546,7 +548,7 @@ fn popup_regions(world: &World, bounds: Rect) -> Vec<(Entity, Rect)> {
 #[cfg(any(
     test,
     all(
-        any(target_os = "macos", target_os = "windows"),
+        any(target_os = "macos", target_os = "windows", target_os = "linux"),
         feature = "native-browser"
     )
 ))]
@@ -571,7 +573,7 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 #[cfg(any(
     test,
     all(
-        any(target_os = "macos", target_os = "windows"),
+        any(target_os = "macos", target_os = "windows", target_os = "linux"),
         feature = "native-browser"
     )
 ))]
@@ -841,13 +843,15 @@ impl rndr_render::NativeHost for Host {
 
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
-    all(target_os = "windows", feature = "native-browser")
+    all(target_os = "windows", feature = "native-browser"),
+    all(target_os = "linux", feature = "native-browser")
 )))]
 #[derive(Default)]
 pub struct Host;
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-private-webkit-artifacts"),
-    all(target_os = "windows", feature = "native-browser")
+    all(target_os = "windows", feature = "native-browser"),
+    all(target_os = "linux", feature = "native-browser")
 )))]
 impl rndr_render::NativeHost for Host {
     fn frame(
@@ -862,6 +866,17 @@ impl rndr_render::NativeHost for Host {
         close(world);
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "native-browser"))]
+pub(crate) fn linux_popup_overlaps(world: &World, rect: Rect) -> bool {
+    !popup_regions(world, rect).is_empty()
+}
+
+#[cfg(all(target_os = "linux", feature = "native-browser"))]
+#[path = "linux_webkit/artifact_host.rs"]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "native-browser"))]
+pub use linux::Host;
 
 #[cfg(test)]
 mod tests {
