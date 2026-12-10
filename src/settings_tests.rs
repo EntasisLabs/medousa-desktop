@@ -3309,3 +3309,308 @@ fn github_setup_visual_acceptance() {
     )
     .unwrap();
 }
+
+fn ssh_target(id: &str, name: &str, agents: bool) -> ssh::Target {
+    ssh::Target {
+        id: id.into(),
+        name: name.into(),
+        host: format!("{}.local", name.to_lowercase()),
+        port: 22,
+        username: "dee".into(),
+        agents,
+    }
+}
+
+fn ssh_open(targets: Vec<ssh::Target>) -> App {
+    let mut app = app();
+    click(&mut app, "Connection");
+    let w = app.world_mut();
+    assert_eq!(state(w).unwrap().reading.len(), 2, "health and registry");
+    let read = state(w).unwrap().ssh.reading.expect("servers read on open");
+    apply(
+        w,
+        Update {
+            serial: read,
+            result: Ok(Reply::SshTargets(targets)),
+        },
+    );
+    app.update();
+    app
+}
+
+/// Types into a Settings field by its spoken name.
+fn type_into(app: &mut App, name: &str, value: &str) {
+    let e = named(app.world(), name).unwrap_or_else(|| panic!("{name} field"));
+    app.world_mut().get_mut::<Label>(e).unwrap().text = value.into();
+}
+
+#[test]
+fn connection_lists_ssh_servers_and_tests_one() {
+    let mut app = ssh_open(vec![
+        ssh_target("ssh-1", "Media", true),
+        ssh_target("ssh-2", "Build", false),
+    ]);
+    let t = texts(app.world());
+    for expected in ["SSH servers", "Media", "dee@media.local", "Build"] {
+        assert!(t.iter().any(|x| x == expected), "{expected} in {t:?}");
+    }
+    assert!(named(app.world(), "Open a terminal on Media").is_some());
+    click(&mut app, "Options for Build");
+    click(&mut app, "Test connection");
+    let (serial, op) = state(app.world()).unwrap().ssh.busy.clone().unwrap();
+    assert_eq!(op, ssh::Op::Test("ssh-2".into()));
+    app.update();
+    assert!(
+        texts(app.world())
+            .iter()
+            .any(|x| x == "dee@build.local · Testing…")
+    );
+    apply(
+        app.world_mut(),
+        Update {
+            serial,
+            result: Err("SSH connection failed: Permission denied (publickey).".into()),
+        },
+    );
+    app.update();
+    assert!(
+        texts(app.world()).iter().any(|x| x
+            == "Couldn’t connect to Build: SSH connection failed: Permission denied (publickey).")
+    );
+}
+
+#[test]
+fn agent_access_switches_at_once_and_removal_takes_a_second_press() {
+    let mut app = ssh_open(vec![ssh_target("ssh-1", "Media", false)]);
+    click(&mut app, "Agents can use Media");
+    let s = state(app.world()).unwrap();
+    assert_eq!(
+        s.ssh.busy.as_ref().map(|b| b.1.clone()),
+        Some(ssh::Op::Agents("ssh-1".into(), true))
+    );
+    assert!(s.ssh.find("ssh-1").unwrap().agents, "shown on at once");
+    let serial = s.ssh.busy.as_ref().unwrap().0;
+    apply(
+        app.world_mut(),
+        Update {
+            serial,
+            result: Ok(Reply::Done),
+        },
+    );
+    click(&mut app, "Options for Media");
+    click(&mut app, "Remove…");
+    let s = state(app.world()).unwrap();
+    assert_eq!(s.ssh.confirm.as_deref(), Some("ssh-1"));
+    assert!(s.ssh.busy.is_none(), "nothing removed yet");
+    click(&mut app, "Remove Media");
+    let s = state(app.world()).unwrap();
+    let (serial, op) = s.ssh.busy.clone().expect("removal in flight");
+    assert_eq!(op, ssh::Op::Remove("ssh-1".into()));
+    apply(
+        app.world_mut(),
+        Update {
+            serial,
+            result: Ok(Reply::Done),
+        },
+    );
+    let s = state(app.world()).unwrap();
+    assert!(s.ssh.reading.is_some(), "list read again");
+    assert_eq!(s.ssh.note, Some(("Removed Media.".into(), true)));
+}
+
+#[test]
+fn a_server_is_saved_only_after_its_identity_is_checked_then_tested() {
+    let mut app = ssh_open(vec![]);
+    assert!(
+        texts(app.world())
+            .iter()
+            .any(|x| x.starts_with("No servers yet."))
+    );
+    click(&mut app, "Add an SSH server");
+    assert!(
+        named(app.world(), "Trust and save").is_none(),
+        "identity first"
+    );
+    type_into(&mut app, "Name", "Media box");
+    type_into(&mut app, "Host", "media.local");
+    type_into(&mut app, "Username", "dee");
+    click(&mut app, "Check server identity");
+    let check = state(app.world())
+        .unwrap()
+        .ssh
+        .form
+        .as_ref()
+        .unwrap()
+        .checking
+        .expect("identity read");
+    apply(
+        app.world_mut(),
+        Update {
+            serial: check,
+            result: Ok(Reply::SshInspected(Box::new(ssh::Inspection {
+                host: "media.local".into(),
+                port: 22,
+                host_keys: vec!["ssh-ed25519 AAAA".into()],
+                fingerprints: vec!["ssh-ed25519 SHA256:abcdef".into()],
+            }))),
+        },
+    );
+    app.update();
+    assert!(texts(app.world()).iter().any(|x| x == "SHA256:abcdef"));
+
+    // Another address must be checked again before it is trusted.
+    type_into(&mut app, "Port", "2222");
+    click(&mut app, "Trust and save");
+    let f = state(app.world()).unwrap().ssh.form.clone().unwrap();
+    assert!(f.saving.is_none() && f.inspection.is_none(), "{f:?}");
+    assert!(f.note.contains("Check the server’s identity again"));
+
+    type_into(&mut app, "Port", "");
+    click(&mut app, "Check server identity");
+    let check = state(app.world())
+        .unwrap()
+        .ssh
+        .form
+        .as_ref()
+        .unwrap()
+        .checking
+        .unwrap();
+    apply(
+        app.world_mut(),
+        Update {
+            serial: check,
+            result: Ok(Reply::SshInspected(Box::new(ssh::Inspection {
+                host: "media.local".into(),
+                port: 22,
+                host_keys: vec!["ssh-ed25519 AAAA".into()],
+                fingerprints: vec!["ssh-ed25519 SHA256:abcdef".into()],
+            }))),
+        },
+    );
+    click(&mut app, "Trust and save");
+    let save = state(app.world())
+        .unwrap()
+        .ssh
+        .form
+        .as_ref()
+        .unwrap()
+        .saving
+        .expect("save");
+    apply(
+        app.world_mut(),
+        Update {
+            serial: save,
+            result: Ok(Reply::SshSaved("ssh-9".into(), "Media box".into())),
+        },
+    );
+    let s = state(app.world()).unwrap();
+    assert!(s.ssh.form.is_none(), "form closed");
+    assert!(s.ssh.reading.is_some(), "list read again");
+    assert_eq!(
+        s.ssh.busy.as_ref().map(|b| b.1.clone()),
+        Some(ssh::Op::Test("ssh-9".into())),
+        "tested at once"
+    );
+    assert!(!s.drafts.contains_key("ssh.host"), "typed text forgotten");
+}
+
+#[test]
+#[ignore = "writes verification/native-settings-ssh-{list,add,identity}-{dark,light}.png"]
+fn ssh_visual_acceptance() {
+    use std::sync::Arc;
+    let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    let (width, height) = (1400, 1500);
+    for (dark, suffix) in [(true, "dark"), (false, "light")] {
+        let mut app = crate::ui::app();
+        app.world_mut()
+            .insert_resource(rndr_ui::InteractionMotion::snap());
+        app.world_mut().insert_resource(engine.clone());
+        app.world_mut()
+            .insert_resource(Viewport::new(width as f32, height as f32));
+        publish_system_appearance(
+            app.world_mut(),
+            SystemAppearance {
+                dark: Some(dark),
+                ..Default::default()
+            },
+        );
+        rndr_paint::frame(&mut app);
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Settings);
+        for _ in 0..4 {
+            rndr_paint::frame(&mut app);
+        }
+        let mut shoot = |app: &mut App, name: &str| {
+            for _ in 0..3 {
+                rndr_paint::frame(app);
+            }
+            let (_, image) = rndr_paint::frame_with_snapshot_frame(app, |world, frame| {
+                exporter
+                    .render_frame(Some(world), frame, width, height, 1.)
+                    .unwrap()
+            });
+            image::save_buffer(
+                format!("verification/native-settings-ssh-{name}-{suffix}.png"),
+                &image.rgba,
+                image.width,
+                image.height,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        };
+        with_state(app.world_mut(), |_, s| {
+            s.section = Section::Connection;
+            s.reading.clear();
+            s.workshop = Some(Workshop {
+                label: "Studio".into(),
+                kind: "local".into(),
+                url: "http://127.0.0.1:7878".into(),
+                data_dir: None,
+            });
+            s.ssh.targets = Some(Ok(vec![
+                ssh::Target {
+                    port: 2222,
+                    ..ssh_target("ssh-1", "Build", false)
+                },
+                ssh_target("ssh-2", "Media", true),
+            ]));
+            s.ssh.note = Some(("Connected to Media.".into(), true));
+            s.redraw = true;
+        });
+        shoot(&mut app, "list");
+        with_state(app.world_mut(), |_, s| {
+            s.ssh.note = None;
+            s.ssh.form = Some(ssh::Form {
+                agents: true,
+                ..Default::default()
+            });
+            s.redraw = true;
+        });
+        shoot(&mut app, "add");
+        with_state(app.world_mut(), |_, s| {
+            // As typed: the fields drawn last are dropped so a rebuild
+            // doesn't copy their empty text back.
+            s.forget_fields(&ssh::FIELDS);
+            s.drafts.insert("ssh.name", "Homelab".into());
+            s.drafts.insert("ssh.host", "homelab.local".into());
+            s.drafts.insert("ssh.user", "dee".into());
+            s.ssh.form = Some(ssh::Form {
+                agents: true,
+                inspection: Some(ssh::Inspection {
+                    host: "homelab.local".into(),
+                    port: 22,
+                    host_keys: vec![],
+                    fingerprints: vec![
+                        "ssh-ed25519 SHA256:9mQf3bKp1xYk2nW0Zc8rVtLq4sHj7GdEaUo6iR5yTzM".into(),
+                        "ecdsa-sha2-nistp256 SHA256:Xw2LkPq8NvBz5cMd1RfHs3TyGj7UoEa9iKl0WnQb4pS"
+                            .into(),
+                    ],
+                }),
+                ..Default::default()
+            });
+            s.redraw = true;
+        });
+        shoot(&mut app, "identity");
+    }
+}

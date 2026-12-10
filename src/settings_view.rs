@@ -9,6 +9,8 @@ use rndr_ui::{Token, Typography, UiColor, UiStyle, text};
 mod accounts_view;
 #[path = "settings_kit.rs"]
 pub(crate) mod kit;
+#[path = "settings_ssh_view.rs"]
+mod ssh_view;
 use accounts_view::{chatgpt_account, review_account, review_setup};
 pub(super) use kit::SwitchAction;
 use kit::*;
@@ -875,6 +877,7 @@ fn connection(w: &mut World, s: &mut State, page: Entity) {
     if w.resource::<crate::workshops::Workshops>().is_some() {
         crate::workshops::mount(w, page);
     }
+    ssh_view::servers(w, s, page);
 }
 
 fn agent_section(w: &mut World, s: &mut State, page: Entity) {

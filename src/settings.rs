@@ -25,6 +25,8 @@ pub(crate) mod providers;
 pub(crate) mod runtime;
 #[path = "settings_sharing.rs"]
 pub(crate) mod sharing;
+#[path = "settings_ssh.rs"]
+pub(crate) mod ssh;
 #[path = "settings_view.rs"]
 mod view;
 pub(crate) use view::kit;
@@ -224,6 +226,19 @@ enum Action {
     SaveList(&'static str, &'static str),
     /// Sets the env override typed in the Add form.
     EnvAdd,
+    /// SSH servers: open or close the add form, let agents use the new
+    /// server, read its host keys, then trust them and save.
+    SshAdd,
+    SshCancel,
+    SshFormAgents,
+    SshCheck,
+    SshSave,
+    /// A saved server: agents on or off, test, open a terminal, and remove
+    /// (first press asks; a second removes it).
+    SshAgents(String, bool),
+    SshTest(String),
+    SshTerminal(String),
+    SshRemove(String),
     /// First press asks; a second removes that variable.
     EnvRemove(String),
     KeepEnv,
@@ -313,6 +328,12 @@ enum Kind {
     Providers(bool),
     SaveProvider(Box<providers::Plan>, bool),
     ClearProviderKey(String, bool),
+    SshList,
+    SshInspect(Box<ssh::Config>),
+    SshSave(Box<ssh::Config>, Vec<String>),
+    SshAgents(String, bool),
+    SshTest(String),
+    SshRemove(String),
 }
 pub struct Update {
     serial: u64,
@@ -358,6 +379,10 @@ enum Reply {
     Pairing(Box<external::PairingRead>),
     Discovery(Box<medousa_types::ExternalMuseDiscoveryStatus>),
     Created(Box<medousa_types::CreateExternalConversationResponse>),
+    SshTargets(Vec<ssh::Target>),
+    SshInspected(Box<ssh::Inspection>),
+    /// A server was saved: its id and name.
+    SshSaved(String, String),
 }
 
 /// The MCP server form: which server it edits (none when adding), how it
@@ -551,6 +576,8 @@ pub(crate) struct State {
     /// Host env overrides: a variable a Remove waits on, and the last note.
     env_confirm: Option<String>,
     env_note: String,
+    /// SSH servers on Connection: the list, the add form, and changes.
+    ssh: ssh::Panel,
     focused: Option<(&'static str, Caret)>,
     waiting: Option<Waiting>,
     agent_note: String,
@@ -725,6 +752,25 @@ impl State {
             self.agent_busy = Some((serial, account.to_string()));
         }
     }
+    fn read_ssh(&mut self) {
+        if self.ssh.reading.is_none() {
+            self.ssh.reading = Some(self.enqueue(Kind::SshList));
+            self.redraw = true;
+        }
+    }
+    /// Starts a change on a saved server, one at a time.
+    fn ssh_change(&mut self, op: ssh::Op) {
+        if self.ssh.busy.is_none() {
+            self.ssh.note = None;
+            self.ssh.confirm = None;
+            let kind = match &op {
+                ssh::Op::Test(id) => Kind::SshTest(id.clone()),
+                ssh::Op::Agents(id, on) => Kind::SshAgents(id.clone(), *on),
+                ssh::Op::Remove(id) => Kind::SshRemove(id.clone()),
+            };
+            self.ssh.busy = Some((self.enqueue(kind), op));
+        }
+    }
     fn refresh(&mut self) {
         let health = self.enqueue(Kind::Health);
         let workshop = self.enqueue(Kind::Workshop);
@@ -841,6 +887,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         computer: None,
         computer_reading: None,
         env_note: String::new(),
+        ssh: ssh::Panel::default(),
         focused: None,
         waiting: None,
         agent_note: String::new(),
@@ -952,8 +999,12 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
             Action::Section(section) => {
                 s.shell_confirm = false;
-                if section == Section::Connection && s.reading.is_empty() {
-                    s.refresh();
+                if section == Section::Connection {
+                    if s.reading.is_empty() {
+                        s.refresh();
+                    }
+                    s.ssh.confirm = None;
+                    s.read_ssh();
                 }
                 if section == Section::Packages && s.packages.is_none() && s.listing.is_none() {
                     s.list_packages();
@@ -1265,6 +1316,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             Action::CancelRemove => {
                 s.conversation_confirm = None;
                 s.mcp_confirm = None;
+                s.ssh.confirm = None;
             }
             Action::ConversationRotate(id) => {
                 if s.agent_busy.is_none() {
@@ -1487,6 +1539,81 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 }
             }
             Action::WorldFilter(evidence) => s.world_evidence = evidence,
+            Action::SshAdd => {
+                s.forget_fields(&ssh::FIELDS);
+                s.ssh.note = None;
+                s.ssh.form = Some(ssh::Form {
+                    agents: true,
+                    ..Default::default()
+                });
+            }
+            Action::SshCancel => {
+                s.forget_fields(&ssh::FIELDS);
+                s.ssh.form = None;
+            }
+            Action::SshFormAgents => {
+                if let Some(f) = s.ssh.form.as_mut() {
+                    f.agents = !f.agents;
+                }
+            }
+            Action::SshCheck | Action::SshSave => {
+                let saving = matches!(a, Action::SshSave);
+                let Some(form) = s.ssh.form.clone() else {
+                    return;
+                };
+                if form.checking.is_some() || form.saving.is_some() {
+                    return;
+                }
+                let config = ssh::config(&s.drafts, form.agents);
+                let f = s.ssh.form.as_mut().unwrap();
+                f.note.clear();
+                match config {
+                    Err(e) => f.note = e,
+                    // Keys are trusted only for the address they were read from.
+                    Ok(c) if saving => match form.inspection.filter(|i| i.matches(&c)) {
+                        Some(i) => {
+                            let serial = s.enqueue(Kind::SshSave(Box::new(c), i.host_keys));
+                            s.ssh.form.as_mut().unwrap().saving = Some(serial);
+                        }
+                        None => {
+                            f.inspection = None;
+                            f.note =
+                                "The address changed. Check the server’s identity again.".into();
+                        }
+                    },
+                    Ok(c) => {
+                        f.inspection = None;
+                        let serial = s.enqueue(Kind::SshInspect(Box::new(c)));
+                        s.ssh.form.as_mut().unwrap().checking = Some(serial);
+                    }
+                }
+            }
+            Action::SshAgents(id, on) => {
+                if s.ssh.busy.is_none() {
+                    // Shown at once; the list read after confirms it.
+                    if let Some(Ok(list)) = s.ssh.targets.as_mut()
+                        && let Some(t) = list.iter_mut().find(|t| t.id == id)
+                    {
+                        t.agents = on;
+                    }
+                    s.ssh_change(ssh::Op::Agents(id, on));
+                }
+            }
+            Action::SshTest(id) => s.ssh_change(ssh::Op::Test(id)),
+            Action::SshRemove(id) => {
+                if s.ssh.busy.is_none() {
+                    if s.ssh.confirm.as_deref() == Some(id.as_str()) {
+                        s.ssh_change(ssh::Op::Remove(id));
+                    } else {
+                        s.ssh.confirm = Some(id);
+                    }
+                }
+            }
+            Action::SshTerminal(id) => {
+                if let Some(server) = s.ssh.find(&id).map(ssh::Target::server) {
+                    crate::multiplexer::ask(w, crate::multiplexer::Ask::Server(server));
+                }
+            }
             Action::Versions(on) => {
                 if s.versions_busy.is_none() {
                     s.versions_busy = Some(s.enqueue(Kind::Versions(Some(on))));
@@ -1617,6 +1744,9 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     }
                 } else {
                     s.refresh();
+                    if s.section == Section::Connection {
+                        s.read_ssh();
+                    }
                 }
             }
         }
@@ -2195,6 +2325,16 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
                 Err(e) => Err(e.to_string()),
             }
         }
+        Kind::SshList => ssh::list(client).await.map(Reply::SshTargets),
+        Kind::SshInspect(config) => ssh::inspect(client, &config)
+            .await
+            .map(|i| Reply::SshInspected(Box::new(i))),
+        Kind::SshSave(config, keys) => ssh::save(client, &config, &keys)
+            .await
+            .map(|id| Reply::SshSaved(id, config.name.clone())),
+        Kind::SshAgents(id, on) => ssh::set_agents(client, &id, on).await.map(|()| Reply::Done),
+        Kind::SshTest(id) => ssh::test(client, &id).await.map(|()| Reply::Done),
+        Kind::SshRemove(id) => ssh::remove(client, &id).await.map(|()| Reply::Done),
         Kind::Channels => tokio::task::spawn_blocking(medousa_desktop_host::channels::summary)
             .await
             .map(|s| Reply::Channels(Box::new(s)))
@@ -2647,6 +2787,82 @@ async fn save_channel(client: &MedousaClient, plan: channels::Plan) -> Result<Re
     .map(|s| Reply::Channels(Box::new(s)))
 }
 
+/// Lands an SSH read or change; `false` when `u` is for something else.
+fn ssh_apply(w: &mut World, s: &mut State, u: &Update) -> bool {
+    let serial = u.serial;
+    let result = &u.result;
+    if s.ssh.reading == Some(serial) {
+        s.ssh.reading = None;
+        match result {
+            Ok(Reply::SshTargets(list)) => s.ssh.targets = Some(Ok(list.clone())),
+            Err(e) => s.ssh.targets = Some(Err(e.clone())),
+            _ => {}
+        }
+        return true;
+    }
+    if let Some(f) = s.ssh.form.as_mut()
+        && f.checking == Some(serial)
+    {
+        f.checking = None;
+        match result {
+            Ok(Reply::SshInspected(i)) => f.inspection = Some((**i).clone()),
+            Err(e) => f.note = format!("Couldn’t read the server’s identity: {e}"),
+            _ => {}
+        }
+        return true;
+    }
+    if let Some(f) = s.ssh.form.as_mut()
+        && f.saving == Some(serial)
+    {
+        f.saving = None;
+        match result {
+            Ok(Reply::SshSaved(id, name)) => {
+                s.forget_fields(&ssh::FIELDS);
+                s.ssh.form = None;
+                s.read_ssh();
+                crate::terminal::load_servers(w);
+                // Saving proves the host key; the test proves the sign-in.
+                if s.ssh.busy.is_none() {
+                    s.ssh_change(ssh::Op::Test(id.clone()));
+                    s.ssh.note = Some((format!("Saved {name}. Checking that it signs in…"), true));
+                } else {
+                    s.ssh.note = Some((format!("Saved {name}."), true));
+                }
+            }
+            Err(e) => f.note = format!("Not saved: {e}"),
+            _ => {}
+        }
+        return true;
+    }
+    let Some((busy, op)) = s.ssh.busy.clone() else {
+        return false;
+    };
+    if busy != serial {
+        return false;
+    }
+    s.ssh.busy = None;
+    let name = s.ssh.name(op.id());
+    s.ssh.note = match (op, result) {
+        (ssh::Op::Test(_), Ok(_)) => Some((format!("Connected to {name}."), true)),
+        (ssh::Op::Test(_), Err(e)) => Some((format!("Couldn’t connect to {name}: {e}"), false)),
+        (ssh::Op::Agents(..), Ok(_)) => None,
+        (ssh::Op::Agents(..), Err(e)) => {
+            s.read_ssh();
+            Some((
+                format!("Agent access for {name} wasn’t changed: {e}"),
+                false,
+            ))
+        }
+        (ssh::Op::Remove(_), Ok(_)) => {
+            s.read_ssh();
+            crate::terminal::load_servers(w);
+            Some((format!("Removed {name}."), true))
+        }
+        (ssh::Op::Remove(_), Err(e)) => Some((format!("Couldn’t remove {name}: {e}"), false)),
+    };
+    true
+}
+
 /// Copies typed text into drafts and notes the focused field and its caret,
 /// so the next rebuild keeps both.
 fn capture(w: &World, s: &mut State) {
@@ -2667,6 +2883,10 @@ fn capture(w: &World, s: &mut State) {
 
 pub fn apply(w: &mut World, u: Update) {
     with_state(w, |w, s| {
+        if ssh_apply(w, s, &u) {
+            s.redraw = true;
+            return;
+        }
         let reading_mode = s.mode_reading == Some(u.serial);
         if reading_mode || s.mode_busy == Some(u.serial) {
             if reading_mode {
@@ -3338,7 +3558,10 @@ pub fn apply(w: &mut World, u: Update) {
                 | Reply::McpOAuth(_)
                 | Reply::Pairing(_)
                 | Reply::Discovery(_)
-                | Reply::Created(_),
+                | Reply::Created(_)
+                | Reply::SshTargets(_)
+                | Reply::SshInspected(_)
+                | Reply::SshSaved(..),
             ) => {}
             Err(e) if reading => s.message = format!("Couldn’t read the connection: {e}"),
             Err(e) => {

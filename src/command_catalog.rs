@@ -1054,14 +1054,17 @@ pub(super) fn step_rows(
                     e.verb = "Retry";
                     (one(e), false)
                 }
-                Servers::Ready(servers) if servers.is_empty() => (
-                    one(Entry::says(
-                        Icon::Globe,
+                Servers::Ready(servers) if servers.is_empty() => {
+                    let mut e = Entry::new(
+                        Target::Connection,
+                        Kind::Action,
+                        Icon::Plus,
                         "No saved SSH servers yet",
-                        "Servers saved on this workshop appear here",
-                    )),
-                    false,
-                ),
+                        "Add one in Settings → Connection",
+                    );
+                    e.verb = "Add";
+                    (one(e), false)
+                }
                 Servers::Ready(servers) => {
                     let rows = servers.into_iter().map(Entry::server);
                     let rows: Vec<_> = rows.map(|e| ("Saved servers".to_owned(), e)).collect();
