@@ -570,6 +570,7 @@ mod scrollbar_tests {
         assert!(node.supports_action(Action::Increment));
         assert!(node.supports_action(Action::Decrement));
         w.insert(port, AccessMark(AccessRole::Group));
+        w.insert(content, Label::new("Scrollable content"));
         let tree = bridge.update(&w);
         let port_id = bridge.id(access_id(port));
         let node = &tree.nodes.iter().find(|(n, _)| *n == id).unwrap().1;
@@ -1359,12 +1360,12 @@ mod relationship_tests {
     fn relationships_track_visible_targets_across_view_transitions() {
         let mut world = World::new();
         let pane = world.spawn((Layout::column(),));
-        let target = world.spawn((Layout::column(), AccessMark(AccessRole::Group)));
+        let target = world.spawn((Layout::column(), AccessMark(AccessRole::Group), Focusable));
         set_parent(&mut world, target, pane);
         let owner = world.spawn((
             Layout::column(),
             SelectionAccess {
-                role: AccessRole::Button,
+                role: AccessRole::ComboBox,
                 checked: None,
                 expanded: Some(true),
                 multiselect: false,
@@ -1373,6 +1374,7 @@ mod relationship_tests {
                 active_descendant: Some(target),
             },
             DescribedBy(vec![target]),
+            Focusable,
         ));
         let mut bridge = Bridge::default();
         for state in ["open", "parked", "restored", "closed"] {
