@@ -52,20 +52,27 @@ xdotool windowmove "$window" 0 0 windowsize "$window" 1200 850 windowfocus "$win
 click() { xdotool mousemove "$1" "$2" click 1 mousemove 1070 45; }
 capture() { import -window root "$1"; }
 await_text() {
-    local image=$1 text=$2
+    local image=$1 rendered text matches
+    shift
     for _ in {1..25}; do
         kill -0 "$app"
         capture "$evidence/$image.png"
-        if tesseract "$evidence/$image.png" stdout --psm 11 2>/dev/null | grep -Fi -- "$text" >/dev/null; then
-            printf '%s: %s\n' "$image" "$text"
-            return
+        if rendered=$(tesseract "$evidence/$image.png" stdout --psm 11 2>/dev/null); then
+            matches=1
+            for text in "$@"; do
+                if ! grep -Fi -- "$text" <<< "$rendered" >/dev/null; then matches=0; break; fi
+            done
+            if (( matches )); then
+                printf '%s: %s\n' "$image" "$*"
+                return
+            fi
         fi
         sleep .25
     done
-    printf 'Missing rendered text in %s: %s\n' "$image" "$text" >&2
+    printf 'Missing rendered text in %s (expected all): %s\n' "$image" "$*" >&2
     return 1
 }
-await_text launch 'What are we doing today?'
+await_text launch 'What are we doing'
 # Fixed synthetic display size and stock profile. Native window navigation, not
 # privileged automation or a browser debug endpoint.
 click 38 511
@@ -85,24 +92,14 @@ await_text browser-back 'Linux Browser Fixture'
 click 39 467
 await_text artifact-list 'recent first'
 click 158 248
-await_text artifact 'Opaque guest; inline script verified'
-await_green() {
-    local image=$1
-    for _ in {1..25}; do
-        capture "$evidence/$image.png"
-        # This exact authored color can only appear after the button handler.
-        if [[ $(convert "$evidence/$image.png" -format '%[pixel:p{1000,470}]' info:) == 'srgb(8,123,67)' ]]; then
-            printf '%s: guest click color verified\n' "$image"
-            return
-        fi
-        sleep .25
-    done
-    return 1
-}
+isolation='Opaque guest; inline script verified'
+await_text artifact "$isolation" 'Waiting for guest button' 'Waiting for blocked link'
 click 520 300
-await_green artifact-click
+await_text artifact-click "$isolation" 'Guest button exercised' 'Waiting for blocked link'
 click 742 300
-await_green artifact-blocked
+# All three markers must be on the same frame: the second handler fired and
+# the same live preview (including its first-click state) survived navigation.
+await_text artifact-blocked "$isolation" 'Guest button exercised' 'Blocked link exercised'
 click 39 512
 await_text browser-return 'Linux Browser Fixture'
 grep -Fx 'GET /browser' "$evidence/http.log" >/dev/null

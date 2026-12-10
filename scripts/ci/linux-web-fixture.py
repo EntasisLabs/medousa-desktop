@@ -28,13 +28,22 @@ def artifact(origin):
 <img src="{origin}/blocked-image" hidden><iframe src="{origin}/blocked-frame" hidden></iframe>
 <body style="background:#643085;color:white;font:24px sans-serif;padding:32px;min-height:1100px">
 <h1>Linux Artifact Fixture</h1><p id="check">Waiting for inline script</p>
-<button style="font:20px sans-serif;padding:12px" onclick="this.textContent='Guest click verified';document.body.style.background='#087b43'">Click isolated guest</button>
-<a style="color:white;padding-left:16px" href="{origin}/blocked-navigation">Blocked navigation</a>
+<button style="font:20px sans-serif;padding:12px" id="guest-control">Click isolated guest</button>
+<a id="blocked-link" style="color:white;padding-left:16px" href="{origin}/blocked-navigation">Blocked navigation</a>
+<p id="guest-state">Waiting for guest button</p>
+<p id="navigation-state">Waiting for blocked link</p>
 <script>
 let storage = false; try {{ void localStorage; }} catch(e) {{ storage = e.name === 'SecurityError'; }}
 if (self.origin === 'null' && storage && !navigator.clipboard && !self.RTCPeerConnection)
     document.getElementById('check').textContent = 'Opaque guest; inline script verified';
 else document.getElementById('check').textContent = 'Isolation check failed';
+document.getElementById('guest-control').addEventListener('click', () => {{
+    document.getElementById('guest-state').textContent = 'Guest button exercised';
+}});
+document.getElementById('blocked-link').addEventListener('click', () => {{
+    document.getElementById('navigation-state').textContent = 'Blocked link exercised';
+    // The guest policy, not the fixture, must deny the default navigation.
+}});
 fetch('{origin}/blocked-fetch').catch(()=>{{}});
 </script>"""
 
