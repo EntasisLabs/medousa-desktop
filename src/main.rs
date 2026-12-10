@@ -45,6 +45,8 @@ mod timeline;
 mod ui;
 #[cfg(all(target_os = "windows", feature = "native-browser"))]
 mod windows_webview;
+#[cfg(target_os = "windows")]
+mod windows_startup;
 mod workshops;
 mod workspace;
 
@@ -91,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     workshops::install(app.world_mut());
     let layouts = multiplexer::storage(app.world());
     rndr_render::Session::new(app)
-        .native_host(|_| Box::new(browser::Host::default()))
+        .native_host(|_| startup_host(browser::Host::default()))
         .run();
     // UI is closed: the bounded flush never blocks an interactive or async task.
     if let Some(layouts) = layouts {
@@ -106,6 +108,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Workshop choices were not saved: {error}");
     }
     Ok(())
+}
+
+fn startup_host(host: impl rndr_render::NativeHost + 'static) -> Box<dyn rndr_render::NativeHost> {
+    let host = Box::new(host);
+    #[cfg(target_os = "windows")]
+    let host = Box::new(windows_startup::StartupHost::new(host));
+    host
 }
 
 #[cfg(all(target_os = "windows", feature = "native-browser"))]
@@ -153,7 +162,7 @@ fn run_windows_smoke() -> Result<(), Box<dyn std::error::Error>> {
         evidence.join("smoke-workspace.json"),
     ));
     rndr_render::Session::new(app)
-        .native_host(move |_| Box::new(windows_webview::smoke::Smoke::new(&evidence, &url)))
+        .native_host(move |_| startup_host(windows_webview::smoke::Smoke::new(&evidence, &url)))
         .run();
     Ok(())
 }

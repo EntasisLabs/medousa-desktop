@@ -54,3 +54,14 @@ On a Windows desktop, also verify Windows-specific paths the launch fixture
 does not exercise: multi-tab switching and resize/DPI, back/forward/reload and
 find, save/cancel download, pick/cancel file upload, hidden tab intent rejection,
 inline library preview, and fail-closed behavior if the Runtime is absent.
+
+### Diagnosing portable startup
+
+On Windows, Medousa reveals an initially hidden RNDR 0.9.0 window once its GPU
+is ready if the app requested a visible window. This avoids waiting for the
+first Win32 paint on a hidden HWND. No renderer dependency is patched. Setting
+`MEDOUSA_WINDOWS_STARTUP_TRACE=1` for a launch prints the GPU-ready state and
+first successful present to stderr. The package smoke checks a no-argument
+launch for a visible, non-minimized, uncloaked Medousa window owned by the exact
+process and a successful RNDR present, then runs the browser and preview fixture.
+`-SkipScreenshots` still performs those startup and fixture checks.

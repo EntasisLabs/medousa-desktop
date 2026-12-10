@@ -4,6 +4,7 @@ param(
     [switch]$SkipScreenshots
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/windows-window.ps1"
 $packagePath = (Resolve-Path -LiteralPath $Package).Path
 $report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 if (Test-Path -LiteralPath $report) { throw "Smoke output already exists: $report" }
@@ -17,7 +18,8 @@ $beforeConfig = $env:MEDOUSA_CONFIG_DIR
 $beforeData = $env:MEDOUSA_DATA_DIR
 $beforeTemp = $env:TEMP
 $beforeTmp = $env:TMP
-$server = $app = $null
+$server = $app = $defaultApp = $null
+$beforeTrace = $env:MEDOUSA_WINDOWS_STARTUP_TRACE
 
 function Wait-Receipt([string]$name) {
     $deadline = [DateTime]::UtcNow.AddSeconds(50)
@@ -33,8 +35,7 @@ function Wait-Receipt([string]$name) {
 function Capture-Window([string]$name) {
     if ($SkipScreenshots) { return }
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-    $app.Refresh()
-    if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw "No Medousa HWND for $name screenshot" }
+    $hwnd = [IntPtr]((Wait-MedousaWindow $app 5).window.Hwnd)
     $appHost = New-Object -ComObject WScript.Shell
     if (!$appHost.AppActivate($app.Id)) { throw "Could not activate Medousa for $name screenshot" }
     Start-Sleep -Milliseconds 650
@@ -50,11 +51,11 @@ public static class MedousaSmokeWindow {
 }
 '@
     }
-    if ([MedousaSmokeWindow]::GetForegroundWindow() -ne $app.MainWindowHandle) { throw 'Medousa is not foreground; will not capture other windows' }
+    if ([MedousaSmokeWindow]::GetForegroundWindow() -ne $hwnd) { throw 'Medousa is not foreground; will not capture other windows' }
     $rect = [MedousaSmokeWindow+Rect]::new()
     $dpi = [MedousaSmokeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
     try {
-        if (![MedousaSmokeWindow]::GetWindowRect($app.MainWindowHandle, [ref]$rect)) { throw 'GetWindowRect failed' }
+        if (![MedousaSmokeWindow]::GetWindowRect($hwnd, [ref]$rect)) { throw 'GetWindowRect failed' }
         $w = $rect.Right - $rect.Left
         $h = $rect.Bottom - $rect.Top
         if ($w -le 0 -or $h -le 0) { throw 'Empty Medousa window' }
@@ -88,6 +89,24 @@ try {
     foreach ($entry in @('medousa-native.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'windows-parity.md')) {
         if (!(Test-Path -LiteralPath (Join-Path $extract $entry) -PathType Leaf)) { throw "Missing packaged file: $entry" }
     }
+    # Exercise the actual no-argument portable launch independently of the
+    # browser fixture. A console HWND or a hidden title is not a pass.
+    $env:MEDOUSA_CONFIG_DIR = (New-Item -ItemType Directory "$report/default-config").FullName
+    $env:MEDOUSA_DATA_DIR = (New-Item -ItemType Directory "$report/default-data").FullName
+    $env:TEMP = $env:TMP = (New-Item -ItemType Directory "$report/temp").FullName
+    $env:MEDOUSA_WINDOWS_STARTUP_TRACE = '1'
+    $defaultApp = Start-Process -FilePath $exe -WorkingDirectory $extract -RedirectStandardOutput "$report/default-stdout.log" -RedirectStandardError "$report/default-stderr.log" -PassThru
+    $startupWindow = Wait-MedousaWindow $defaultApp
+    # Fixture launch requires a fresh (empty) receipts directory.
+    $startupWindow | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$report/default-window.log"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Select-String -Quiet -SimpleMatch 'Windows startup: first successful present=' -LiteralPath "$report/default-stderr.log")) {
+        if ($defaultApp.HasExited -or $clock.Elapsed.TotalSeconds -ge 10) { throw 'Medousa window was visible, but RNDR did not report a successful present' }
+        Start-Sleep -Milliseconds 100
+    }
+    Stop-Process -InputObject $defaultApp
+    $env:MEDOUSA_WINDOWS_STARTUP_TRACE = $beforeTrace
+
     '<!doctype html><title>Medousa Windows smoke</title><style>body{font:24px system-ui;background:#234930;color:white;padding:3rem}</style><h1>Windows embedded browser</h1><p>Loopback fixture</p>' | Set-Content -LiteralPath "$web/smoke" -Encoding utf8
     # Python reports its OS-assigned port; only loopback is reachable and all
     # files below its fixture root are synthetic.
@@ -109,10 +128,9 @@ server.serve_forever()
     if (!$port) { throw 'No loopback server port' }
     $env:MEDOUSA_CONFIG_DIR = $config
     $env:MEDOUSA_DATA_DIR = $data
-    # Keep WebView2 user data in the scratch tree too.
-    $env:TEMP = $env:TMP = New-Item -ItemType Directory -Path "$report/temp" | Select-Object -ExpandProperty FullName
     $app = Start-Process -FilePath $exe -ArgumentList @('--windows-smoke', ('"' + $evidence + '"'), "http://127.0.0.1:$port/smoke") -WorkingDirectory $extract -RedirectStandardOutput "$report/stdout.log" -RedirectStandardError "$report/stderr.log" -PassThru
     Wait-Receipt 'browser'
+    Wait-MedousaWindow $app 5 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$evidence/fixture-window.json"
     Capture-Window 'browser'
     New-Item -ItemType File -Path "$evidence/continue-browser" | Out-Null
     Wait-Receipt 'artifact'
@@ -122,7 +140,8 @@ server.serve_forever()
     if (!$app.WaitForExit(10000) -or $app.ExitCode -ne 0) { throw 'Packaged Medousa did not exit cleanly' }
     Get-Content -LiteralPath "$evidence/passed"
 } finally {
-    foreach ($child in @($app, $server)) { if ($child -and !$child.HasExited) { Stop-Process -Id $child.Id -Force } }
+    foreach ($child in @($app, $server, $defaultApp)) { if ($child -and !$child.HasExited) { Stop-Process -InputObject $child -Force } }
+    $env:MEDOUSA_WINDOWS_STARTUP_TRACE = $beforeTrace
     $env:MEDOUSA_CONFIG_DIR = $beforeConfig
     $env:MEDOUSA_DATA_DIR = $beforeData
     $env:TEMP = $beforeTemp
