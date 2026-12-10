@@ -101,7 +101,14 @@ click 742 300
 # the same live preview (including its first-click state) survived navigation.
 await_text artifact-blocked "$isolation" 'Guest button exercised' 'Blocked link exercised'
 click 39 512
-await_text browser-return 'Linux Browser Fixture'
+await_text browser-return 'Linux Browser Fixture' 'Popup timer ran'
+# A user-activated target=_blank link opens an in-app tab; the timer-driven
+# popup above must never reach its HTTP handler.
+click 215 435
+await_text browser-popup 'Linux Browser Popup'
+xdotool key ctrl+shift+Tab
+await_text browser-popup-return 'Linux Browser Fixture' 'Popup timer ran'
+grep -Fx 'GET /popup' "$evidence/http.log" >/dev/null
 grep -Fx 'GET /browser' "$evidence/http.log" >/dev/null
 grep -Fx 'GET /next' "$evidence/http.log" >/dev/null
 grep -Fx 'POST /v1/runtime/artifact/list-ui' "$evidence/http.log" >/dev/null

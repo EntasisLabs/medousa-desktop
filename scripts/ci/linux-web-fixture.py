@@ -18,8 +18,18 @@ session_id = "linux-smoke-session"
 BROWSER = """<!doctype html><meta charset=utf-8><title>Linux Browser Fixture</title>
 <body style="background:#1355a1;color:white;font:28px sans-serif;padding:35px">
 <h1>Linux Browser Fixture</h1><a style="color:white" href="/next">Next synthetic page</a>
-<p><input placeholder="Synthetic text field"></p>"""
+<p><input placeholder="Synthetic text field"></p>
+<p><a style="color:white" href="/popup" target="_blank">Open synthetic tab</a></p>
+<p id="popup-state">Waiting for timer</p>
+<script>
+setTimeout(() => {
+    window.open('/blocked-browser-popup', '_blank');
+    document.getElementById('popup-state').textContent = 'Popup timer ran';
+}, 200);
+</script>"""
 NEXT = """<!doctype html><title>Linux Browser Next</title><body style="background:#925415;color:white;font:28px sans-serif;padding:35px"><h1>Linux Browser Next</h1>"""
+
+POPUP = "<!doctype html><title>Linux Browser Popup</title><h1>Linux Browser Popup</h1>"
 
 
 def artifact(origin):
@@ -68,10 +78,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.record()
-        if self.path in ("/browser", "/next", "/favicon.ico"):
+        if self.path in ("/browser", "/next", "/popup", "/favicon.ico"):
             if self.headers.get("Authorization"):
                 raise AssertionError("workshop auth reached ordinary browser")
-            self.respond(NEXT if self.path == "/next" else BROWSER, "text/html")
+            self.respond({"/next": NEXT, "/popup": POPUP}.get(self.path, BROWSER), "text/html")
         elif self.path == "/v1/health":
             assert self.headers.get("Authorization") == f"Bearer {marker}"
             self.respond({"runtime": {"authority_id": "auth_" + "a" * 64,

@@ -267,7 +267,10 @@ Guest *md_guest_new(unsigned long parent, const char *html) {
         return NULL;
     }
     WebKitWebContext *context = html ? webkit_web_context_new_ephemeral() : g_object_ref(webkit_web_context_get_default());
-    webkit_web_context_set_sandbox_enabled(context, TRUE);
+    // Browser tabs share the ordinary context. WebKit forbids even a repeat
+    // of the setter after that context has launched a subprocess.
+    if (!webkit_web_context_get_sandbox_enabled(context))
+        webkit_web_context_set_sandbox_enabled(context, TRUE);
     if (!webkit_web_context_get_sandbox_enabled(context)) {
         g_object_unref(context);
         g_object_unref(settings);
