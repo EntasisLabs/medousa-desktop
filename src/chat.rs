@@ -209,7 +209,11 @@ pub fn turn_request(
         provider: provider.into(),
         model: model.into(),
         stage_routing: medousa_types::StageRoutingMatrix::default_for(provider, model),
-        surface: None,
+        surface: Some(medousa_types::TurnSurfaceContext {
+            channel_surface: Some("home-desktop".into()),
+            supports_ui_artifacts: crate::artifact_preview::supported(),
+            ..Default::default()
+        }),
         host_context: None,
         max_tool_rounds: None,
         retry_runtime_max_rounds: None,

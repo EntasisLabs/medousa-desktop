@@ -22,6 +22,7 @@ pub(crate) struct Smoke {
 enum Step {
     Start,
     Browser,
+    Chat,
     Preview,
     Closing,
 }
@@ -42,7 +43,7 @@ impl Smoke {
         std::fs::rename(tmp, self.evidence.join(name))
     }
     fn finish(&mut self, context: NativeHostContext<'_>, result: Result<(), String>) {
-        let result = result.and_then(|()| self.receipt("passed", "browser: loopback page loaded in app\nartifact: isolated static response loaded in app\n").map_err(|e| e.to_string()));
+        let result = result.and_then(|()| self.receipt("passed", "browser: loopback page loaded in app\nartifact: Chat presentation card opened in isolated WebView2\n").map_err(|e| e.to_string()));
         if let Err(error) = result {
             eprintln!("Windows launch smoke: {error}");
             let _ = self.receipt("failed", &error);
@@ -88,11 +89,25 @@ impl NativeHost for Smoke {
                         }
                         // Wait for the runner to capture the actual HWND scene.
                         if self.evidence.join("continue-browser").exists() {
-                            crate::artifact_preview::windows_smoke_open(world);
-                            self.step = Step::Preview;
+                            if let Err(error) = present_chat_artifact(world) {
+                                self.finish(context, Err(error));
+                                return None;
+                            }
+                            self.step = Step::Chat;
                             context.request_redraw();
                         }
                     }
+                }
+                Step::Chat => {
+                    match crate::artifact_preview::windows_smoke_open(world) {
+                        Ok(()) => self.step = Step::Preview,
+                        Err(error) if error == "Waiting for Chat artifact card" => detail = error,
+                        Err(error) => {
+                            self.finish(context, Err(error));
+                            return None;
+                        }
+                    }
+                    context.request_redraw();
                 }
                 Step::Preview => {
                     detail = crate::artifact_preview::windows_smoke_status(world);
@@ -128,4 +143,33 @@ impl NativeHost for Smoke {
     fn detach(&mut self, world: &mut World) {
         self.host.detach(world);
     }
+}
+
+fn present_chat_artifact(world: &mut World) -> Result<(), String> {
+    use medousa_types::{StreamUiArtifact, TurnStreamEnvelopeV3, TurnStreamEventV3};
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Chat);
+    let chat = &mut world
+        .resource_mut::<crate::ui::Model>()
+        .ok_or("Chat not mounted")?
+        .chat;
+    chat.hydrate("windows-smoke".into(), "".into(), vec![], None)?;
+    chat.admitted("smoke-turn".into(), "Open the fixture artifact".into())?;
+    chat.apply(
+        TurnStreamEnvelopeV3::new(
+            "smoke-turn",
+            1,
+            chrono::Utc::now(),
+            TurnStreamEventV3::ArtifactPresented {
+                artifact: StreamUiArtifact {
+                    artifact_id: "offline-artifact".into(),
+                    mime: "text/html".into(),
+                    label: "Windows isolated artifact".into(),
+                    presentation: "inline".into(),
+                    byte_size: None,
+                    height_px: None,
+                },
+            },
+        )
+        .map_err(|error| error.to_string())?,
+    )
 }

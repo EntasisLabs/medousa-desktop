@@ -46,6 +46,7 @@ struct Events {
     file: Cell<Option<(u64, u64)>>,
     next: Cell<u64>,
     visible: Cell<bool>,
+    took_focus: Cell<bool>,
     ready: Cell<bool>,
     failed: Cell<bool>,
     navigation: Cell<Option<u64>>,
@@ -139,6 +140,9 @@ impl Browser {
             }
         }
         let mut output = self.events.notes.take();
+        if self.events.took_focus.replace(false) && bounds.is_some() {
+            output.push(BrowserEvent::Focused(true));
+        }
         let load = self.events.load.get().unwrap_or(LoadOutcome::Idle);
         if load != LoadOutcome::Idle {
             let live = NavigationState {
@@ -417,8 +421,17 @@ unsafe fn wire(native: &Native, events: &Rc<Events>) -> Result<()> {
     native.controller.add_GotFocus(
         &FocusChangedEventHandler::create(Box::new(move |_, _| {
             if e.visible.get() {
-                e.notes.borrow_mut().push(BrowserEvent::Focused(true));
+                e.took_focus.set(true);
             }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    let e = events.clone();
+    native.controller.add_LostFocus(
+        &FocusChangedEventHandler::create(Box::new(move |_, _| {
+            // Do not let a queued guest focus event undo a later chrome click.
+            e.took_focus.set(false);
             Ok(())
         })),
         &mut token,

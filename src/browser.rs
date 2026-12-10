@@ -2083,6 +2083,8 @@ pub struct Host {
     browsers: std::collections::HashMap<u64, rndr_browser::Browser>,
     #[cfg(all(target_os = "windows", feature = "native-browser"))]
     browsers: std::collections::HashMap<u64, crate::windows_webview::browser::Browser>,
+    #[cfg(all(target_os = "windows", feature = "native-browser"))]
+    chrome_focus: Option<crate::windows_webview::ChromeFocus>,
     /// Popups over the page, painted as images in front of it.
     #[cfg(all(target_os = "macos", feature = "native-browser"))]
     overlays: crate::artifact_preview::overlays::Cache,
@@ -2103,7 +2105,10 @@ impl rndr_render::NativeHost for Host {
             self.overlays.clear();
         }
         #[cfg(all(target_os = "windows", feature = "native-browser"))]
-        self.browsers.clear();
+        {
+            self.browsers.clear();
+            self.chrome_focus = None;
+        }
         self.artifacts.detach(w);
     }
 }
@@ -2129,7 +2134,17 @@ impl Host {
             .retain(|id, _| s.tabs.iter().any(|t| t.id == *id));
         for (id, cmd) in std::mem::take(&mut s.commands) {
             if let std::collections::hash_map::Entry::Vacant(e) = self.browsers.entry(id) {
-                match Browser::attach(&c.window) {
+                #[cfg(target_os = "windows")]
+                let attached = (|| {
+                    if self.chrome_focus.is_none() {
+                        self.chrome_focus =
+                            Some(crate::windows_webview::ChromeFocus::attach(&c.window)?);
+                    }
+                    Browser::attach(&c.window)
+                })();
+                #[cfg(target_os = "macos")]
+                let attached = Browser::attach(&c.window);
+                match attached {
                     Ok(browser) => {
                         #[cfg(target_os = "macos")]
                         let browser = {

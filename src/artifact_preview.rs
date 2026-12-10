@@ -80,7 +80,7 @@ fn focus_session(world: &World) -> Option<String> {
         .resource::<crate::ui::Model>()
         .and_then(|m| m.chat.session().map(str::to_owned))
 }
-fn supported() -> bool {
+pub(crate) fn supported() -> bool {
     cfg!(all(
         target_os = "macos",
         feature = "macos-private-webkit-artifacts"
@@ -185,19 +185,39 @@ fn open(world: &mut World, anchor: Entity) {
     let _ = request_focus(world, button);
 }
 #[cfg(all(target_os = "windows", feature = "native-browser"))]
-pub(crate) fn windows_smoke_open(world: &mut World) {
-    // A standalone fixture, using the same modal and load transition as Chat.
-    let anchor = world.spawn((
-        Hidden,
-        Source {
-            session: "windows-smoke".into(),
-            id: "offline-artifact".into(),
-            label: "Windows isolated artifact".into(),
-        },
-    ));
-    open(world, anchor);
-    let request = drain_commands(world).pop().expect("fixture request");
-    apply(world, Update { request, result: Ok(r#"<!doctype html><style>body { font: 24px system-ui; background: #132840; color: white; padding: 3rem; }</style><h1>Windows isolated HTML preview</h1><p>Local document · no server or daemon</p>"#.into()) });
+pub(crate) fn windows_smoke_open(world: &mut World) -> Result<(), String> {
+    // The real timeline card must route through its activation handler before
+    // the fixture can supply a bounded, schema-checked response (no daemon).
+    let anchor = world
+        .entities_with::<Source>()
+        .into_iter()
+        .find(|&entity| {
+            world
+                .get::<Source>(entity)
+                .is_some_and(|source| source.id == "offline-artifact")
+        })
+        .ok_or("Waiting for Chat artifact card")?;
+    let handler = world
+        .get::<ActivationHandler>(anchor)
+        .ok_or("Missing Chat artifact action")?
+        .0;
+    handler(world, anchor);
+    let request = drain_commands(world)
+        .pop()
+        .ok_or("Missing Chat artifact request")?;
+    if request.session != "windows-smoke" || request.id != "offline-artifact" {
+        return Err("Wrong Chat artifact scope".into());
+    }
+    let body = r#"<!doctype html><style>body { font: 24px system-ui; background: #132840; color: white; padding: 3rem; }</style><h1>Windows isolated HTML preview</h1><p>Local document · no server or daemon</p>"#;
+    let result = admitted(
+        &request,
+        serde_json::json!({
+            "artifact_id": "offline-artifact", "mime": "text/html", "label": "Windows isolated artifact",
+            "body": body, "byte_size": body.len(),
+        }),
+    );
+    apply(world, Update { request, result });
+    Ok(())
 }
 
 #[cfg(all(target_os = "windows", feature = "native-browser"))]

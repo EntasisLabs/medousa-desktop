@@ -4291,6 +4291,12 @@ mod tests {
         let value = serde_json::to_value(&request).unwrap();
         assert!(value["stage_routing"]["orchestrator"].is_object());
         assert_eq!(value["persist_user_turn"], true);
+        assert_eq!(
+            value["surface"]["supports_ui_artifacts"],
+            crate::artifact_preview::supported()
+        );
+        assert_eq!(value["surface"]["supports_browser_host"], false);
+        assert_eq!(value["surface"]["supports_liquid_markdown"], false);
     }
 }
 

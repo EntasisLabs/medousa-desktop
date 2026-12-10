@@ -22,6 +22,52 @@ pub(crate) mod artifact;
 pub(crate) mod browser;
 pub(crate) mod smoke;
 
+/// Clicking RNDR chrome must move Win32 keyboard focus off the guest HWND.
+/// The Winit client mouse handler captures the mouse but does not do this.
+/// Child-window clicks never reach this handler, so page inputs keep focus.
+pub(crate) struct ChromeFocus(HWND);
+impl ChromeFocus {
+    pub(crate) fn attach(parent: &impl HasWindowHandle) -> Result<Self> {
+        use windows::Win32::UI::Shell::SetWindowSubclass;
+        let hwnd = hwnd(parent)?;
+        if unsafe { SetWindowSubclass(hwnd, Some(chrome_click), 0, 0) }.as_bool() {
+            Ok(Self(hwnd))
+        } else {
+            Err(err("Could not install browser chrome focus handler"))
+        }
+    }
+}
+impl Drop for ChromeFocus {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Shell::RemoveWindowSubclass;
+        unsafe {
+            let _ = RemoveWindowSubclass(self.0, Some(chrome_click), 0);
+        }
+    }
+}
+unsafe extern "system" fn chrome_click(
+    hwnd: HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _: usize,
+    _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus},
+        Shell::{DefSubclassProc, RemoveWindowSubclass},
+        WindowsAndMessaging::{IsChild, WM_LBUTTONDOWN, WM_NCDESTROY},
+    };
+    if message == WM_LBUTTONDOWN && GetActiveWindow() == hwnd && IsChild(hwnd, GetFocus()).as_bool()
+    {
+        let _ = SetFocus(Some(hwnd));
+    }
+    if message == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(chrome_click), 0);
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
 #[derive(Debug)]
 pub(crate) struct Error(String);
 impl fmt::Display for Error {
