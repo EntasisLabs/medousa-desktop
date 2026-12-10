@@ -1687,6 +1687,7 @@ fn action(world: &mut World, id: u64) {
             if let Some(session) = session {
                 let label = format!("{}  ⌄", runtimes::label(world, Some(&session)));
                 let chip = button(world, ui.controls, RUNTIME, &label, true);
+                runtimes::refresh(world, &session);
                 runtimes::open(world, chip.root, &session);
             } else {
                 create_initial_conversation(world, true);
@@ -2655,7 +2656,7 @@ fn sync(world: &mut World) {
     if refresh {
         world.resource_mut::<Model>().unwrap().approval_refresh = std::time::Instant::now();
         if let Some(session) = m.chat.session() {
-            runtimes::refresh(world, session);
+            runtimes::refresh_idle(world, session);
             auxiliary::send(
                 world,
                 auxiliary::Command::Approval(approvals::refresh(session)),
