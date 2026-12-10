@@ -29,6 +29,33 @@ fn fixture() -> (World, Entity) {
     (world, root)
 }
 #[test]
+fn scrollbar_controls_a_published_history_group() {
+    let (world, root) = fixture();
+    let scrollbar = world
+        .entities_with::<Scrollbar>()
+        .into_iter()
+        .find(|&entity| {
+            world
+                .get::<Scrollbar>(entity)
+                .is_some_and(|bar| bar.target == root)
+        })
+        .expect("timeline scrollbar");
+    let tree = access_tree(&world);
+    let group = tree
+        .nodes
+        .iter()
+        .find(|node| node.id == access_id(root))
+        .expect("published scroll target");
+    assert_eq!(group.role, AccessRole::Group);
+    assert_eq!(group.name, "Chat history");
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|node| node.id == access_id(scrollbar))
+            || world.has::<Hidden>(scrollbar)
+    );
+}
+#[test]
 fn literal_user_text_and_original_clipboard() {
     let (mut world, root) = fixture();
     let text = "# Not a heading\n[not a link](https://example.org)";

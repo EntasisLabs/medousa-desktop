@@ -855,6 +855,15 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         },
     );
     world.insert(behavior, Hidden);
+    // The Behavior button controls this detached group when it is open.
+    world.insert(behavior, AccessMark(AccessRole::Group));
+    world.insert(
+        behavior,
+        Semantics {
+            name: Some("Behavior options".into()),
+            ..Default::default()
+        },
+    );
     world.insert(
         behavior,
         AnchoredPopup {
