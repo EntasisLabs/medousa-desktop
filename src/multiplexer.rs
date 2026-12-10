@@ -417,7 +417,9 @@ fn pending_promotes(old: &Resource, new: &Resource) -> bool {
                 session_id: b,
                 workshop_id: y,
             },
-        ) => a.starts_with("pending:") && !b.starts_with("pending:") && x == y,
+        ) => {
+            a.starts_with("pending:") && (a == b && x != y || !b.starts_with("pending:") && x == y)
+        }
         (
             Resource::Terminal {
                 session_id: a,

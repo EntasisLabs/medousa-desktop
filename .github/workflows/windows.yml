@@ -1,0 +1,47 @@
+name: Windows desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup update stable && rustup default stable && rustup target add x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build unsigned portable package
+        run: ./scripts/package-native-windows.ps1
+      - name: Verify packaged launch, browser, and artifact preview
+        run: ./scripts/ci/smoke-windows.ps1 -Package target/bundle-windows/medousa-windows-x64.zip -OutputDirectory target/smoke-windows
+      - name: Run Windows browser policy unit tests
+        run: >-
+          cargo test --locked --release --target x86_64-pc-windows-msvc --no-default-features --features native-browser --bin medousa-native windows_webview::
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-x64-smoke-evidence
+          path: |
+            target/smoke-windows/*.png
+            target/smoke-windows/*.log
+            target/smoke-windows/receipts/*
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medousa-windows-x64
+          path: target/bundle-windows/*
+          if-no-files-found: error

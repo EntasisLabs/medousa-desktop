@@ -460,6 +460,8 @@ pub(super) struct State {
     expanded: HashSet<String>,
     revealed: Option<(String, String)>,
     header_chip: Option<(Entity, Entity)>,
+    history_source: Option<String>,
+    source_menu: Option<SourceMenu>,
     collapsed: HashSet<usize>,
     initialized: bool,
     sections: [Option<Entity>; 5],
@@ -567,6 +569,140 @@ fn show(w: &mut World, entity: Entity, visible: bool) {
     }
 }
 
+struct SourceAnchor(u64);
+impl Component for SourceAnchor {}
+struct SourceMenu {
+    handle: MenuHandle,
+    choices: Vec<Option<String>>,
+    draft_route: Option<u64>,
+}
+pub(super) fn mark_owner_anchor(w: &mut World, anchor: Entity) {
+    w.insert(anchor, SourceAnchor(CHAT_OWNER));
+}
+pub(super) fn source(w: &World) -> Option<&str> {
+    w.resource::<State>()?.history_source.as_deref()
+}
+pub(super) fn open_sources(w: &mut World, draft: bool) {
+    if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Chat {
+        return;
+    }
+    let m = w.resource::<Model>().unwrap();
+    if draft && !draft_owner_editable(m) {
+        return;
+    }
+    let id = if draft { CHAT_OWNER } else { CHAT_SOURCE };
+    let ui = *w.resource::<Ui>().unwrap();
+    let parent = if draft {
+        ui.controls
+    } else {
+        let Some((chip, _)) = w.resource::<State>().and_then(|s| s.header_chip) else {
+            return;
+        };
+        w.get::<Parent>(chip).unwrap().entity
+    };
+    let Some(anchor) = children_of(w, parent)
+        .into_iter()
+        .find(|e| w.get::<SourceAnchor>(*e).is_some_and(|a| a.0 == id) && !w.has::<Hidden>(*e))
+    else {
+        return;
+    };
+    let draft_route = draft.then_some(m.generation);
+    let current = if draft {
+        Some(m.owner.as_str())
+    } else {
+        source(w)
+    };
+    let choices: Vec<_> = (!draft)
+        .then_some(None)
+        .into_iter()
+        .chain(crate::workshops::owners(w).into_iter().map(Some))
+        .collect();
+    let items: Vec<_> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, owner)| {
+            let label = owner.as_ref().map_or_else(
+                || "All workshops".into(),
+                |owner| {
+                    let label = crate::workshops::source_label(w, owner);
+                    if crate::workshops::chat_available(w, owner) {
+                        label
+                    } else {
+                        format!("{label} (unavailable)")
+                    }
+                },
+            );
+            MenuItem::new(i as u64, label)
+                .checked(current == owner.as_deref())
+                .into()
+        })
+        .collect();
+    if let Ok(handle) = open_menu(w, anchor, MenuAt::Below, &items) {
+        w.resource_mut::<State>().unwrap().source_menu = Some(SourceMenu {
+            handle,
+            choices,
+            draft_route,
+        });
+    }
+}
+#[cfg(test)]
+pub(super) fn pick_source_fixture(w: &mut World, owner: Option<&str>) {
+    let menu = w
+        .resource::<State>()
+        .unwrap()
+        .source_menu
+        .as_ref()
+        .expect("source menu mounted");
+    let handle = menu.handle;
+    let item = menu
+        .choices
+        .iter()
+        .position(|o| o.as_deref() == owner)
+        .unwrap() as u64;
+    handle.close(w);
+    send(
+        w,
+        MenuPicked {
+            menu: handle.root,
+            item,
+        },
+    );
+    source_input(w);
+}
+pub(super) fn source_input(w: &mut World) {
+    let Some(menu) = w.resource::<State>().and_then(|s| s.source_menu.as_ref()) else {
+        return;
+    };
+    let root = menu.handle.root;
+    let Some(event) = events::<MenuPicked>(w)
+        .iter()
+        .find(|e| e.menu == root)
+        .copied()
+    else {
+        return;
+    };
+    let menu = w
+        .resource_mut::<State>()
+        .unwrap()
+        .source_menu
+        .take()
+        .unwrap();
+    let Some(choice) = menu.choices.get(event.item as usize) else {
+        return;
+    };
+    if let Some(route) = menu.draft_route {
+        if w.resource::<Model>().unwrap().generation == route
+            && let Some(owner) = choice
+        {
+            conversations::choose_draft_owner(w, owner);
+        }
+    } else {
+        w.resource_mut::<State>()
+            .unwrap()
+            .history_source
+            .clone_from(choice);
+    }
+}
 pub(super) fn header(w: &mut World, parent: Entity) {
     ensure(w);
     let identity = container(
@@ -1026,8 +1162,17 @@ pub(super) fn render(
         })
         .collect();
     let unique: HashSet<_> = owners.iter().flatten().collect();
-    let mixed = unique.len() > 1;
-    let workshop = if mixed {
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let filter = is_chat.then(|| source(world).map(str::to_owned)).flatten();
+    let show_filter =
+        is_chat && (crate::workshops::chat_source_count(world) > 1 || filter.is_some());
+    let mixed = filter.is_none() && (show_filter || unique.len() > 1);
+    let missing = if is_chat {
+        crate::workshops::missing_history(world, filter.as_deref())
+    } else {
+        Vec::new()
+    };
+    let workshop = if mixed || show_filter {
         None
     } else {
         unique
@@ -1046,7 +1191,7 @@ pub(super) fn render(
         .map(|(i, _)| i)
         .collect();
     let key = format!(
-        "{rows:?}{selected:?}{}{revision}{compact}{workshop:?}{authority:?}{bot_indices:?}{query}",
+        "{rows:?}{selected:?}{}{revision}{compact}{workshop:?}{authority:?}{bot_indices:?}{query}{show_filter}{filter:?}{missing:?}",
         now.timestamp() / 60
     );
     if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
@@ -1058,8 +1203,34 @@ pub(super) fn render(
     world.resource_mut::<Model>().unwrap().sidebar_key = key;
     let searching = !query.trim().is_empty();
     if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
-        show(world, chip, workshop.is_some());
+        show(world, chip, workshop.is_some() && !show_filter);
         world.get_mut::<Label>(label).unwrap().text = workshop.unwrap_or_default();
+        let identity = world.get::<Parent>(chip).unwrap().entity;
+        let mut props = ButtonProps::new(
+            format!(
+                "{} ⌄",
+                filter.as_ref().map_or_else(
+                    || "All workshops".into(),
+                    |o| crate::workshops::source_label(world, o)
+                )
+            ),
+            HostIntent::Command(CHAT_SOURCE),
+        );
+        props.name = Some("Filter chat history by workshop".into());
+        props.variant = controls::ButtonVariant::Quiet;
+        let h = controls::Button::mount(world, identity, UiId(CHAT_SOURCE), props).unwrap();
+        world.insert(
+            h.root,
+            visual::FitLabel {
+                label: h.label,
+                extra: 4.,
+                min: 48.,
+                max: 145.,
+            },
+        );
+        world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        world.insert(h.root, SourceAnchor(CHAT_SOURCE));
+        show(world, h.root, show_filter);
     }
     let s = world.resource::<State>().unwrap();
     let pins: HashSet<usize> = rows
@@ -1086,7 +1257,12 @@ pub(super) fn render(
     };
     let mut groups: [Vec<usize>; 5] = Default::default();
     for (i, (id, _)) in rows.iter().enumerate() {
-        if !bots.contains(id.as_str()) && (searching || !families.roots.contains_key(&i)) {
+        if filter
+            .as_ref()
+            .is_none_or(|f| owners[i].as_ref() == Some(f))
+            && !bots.contains(id.as_str())
+            && (searching || !families.roots.contains_key(&i))
+        {
             groups[group_for(i)].push(i);
         }
     }
@@ -1314,7 +1490,31 @@ pub(super) fn render(
         ordered.extend(list.iter().copied().filter(|e| !visible.contains(e)));
         *list = ordered;
     }
-    if groups.iter().all(Vec::is_empty) {
+    if !missing.is_empty() {
+        let label = if groups.iter().all(Vec::is_empty) {
+            "Chat history unavailable"
+        } else {
+            "Some history unavailable"
+        };
+        let mut props = ButtonProps::new(label, HostIntent::Command(CHAT_HISTORY_RETRY));
+        props.description = format!("{} · Retry connection", missing.join(", "));
+        let h = controls::NavigationRow::mount(
+            world,
+            parent,
+            UiId(0x5347_0101),
+            props,
+            NavigationMeta {
+                secondary: Some(format!("{} · Retry", missing.join(", "))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if let Some(children) = world.get_mut::<Children>(parent) {
+            children.list.retain(|&e| e != h.root);
+            children.list.insert(0, h.root);
+        }
+        show(world, h.root, true);
+    } else if groups.iter().all(Vec::is_empty) {
         // The empty state uses the same keyed controls as every other row.
         let h = controls::NavigationRow::mount(
             world,

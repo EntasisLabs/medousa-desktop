@@ -370,6 +370,14 @@ pub fn setup(world: &mut World, parent: Entity) -> Entity {
             ..Layout::column()
         },
         Scroll::default(),
+        // RNDR publishes the scrollbar's Controls relationship to this
+        // viewport. A bare layout/Scroll entity is absent from the platform
+        // tree, so give the actual target a semantic node.
+        AccessMark(AccessRole::Group),
+        Semantics {
+            name: Some("Chat history".into()),
+            ..Default::default()
+        },
         ViewportRows(record_offset),
         Timeline {
             session: String::new(),

@@ -452,6 +452,23 @@ async fn provider_send_keeps_request_and_conversation_ids() {
     h.join().unwrap();
 }
 #[tokio::test]
+async fn idle_refresh_lists_conversations_without_probing_runtimes() {
+    let (client, server) = fixture(vec![json_wire(
+        "GET",
+        ops::EXTERNAL_CONVERSATIONS_GET.path,
+        json!({"conversations":[conversation_body()]}),
+    )]);
+    let mut w = world();
+    refresh_idle(&mut w, "s");
+    let command = drain_commands(&mut w).pop().unwrap();
+    let update = execute(&client, command).await.unwrap();
+    assert!(matches!(&update.result, Ok(Payload::Conversations(Ok(rows))) if rows.len() == 1));
+    apply(&mut w, update);
+    assert_eq!(w.resource::<Runtimes>().unwrap().conversations.len(), 1);
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn provider_list_survives_runtime_catalog_failure() {
     let mut first = json_wire("GET", "/v1/agents/runtimes", json!({"error":"offline"}));
     first.status = 503;

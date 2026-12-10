@@ -35,6 +35,100 @@ fn boot() -> (
     app.update();
     (app, dir, channels)
 }
+fn catalog(app: &mut App, index: u64, provider: &str) {
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: u64::MAX - index,
+            update: Update::Defaults(Box::new(medousa_types::TuiDefaults {
+                provider: Some(provider.into()),
+                model: Some("fixture-model".into()),
+                ..Default::default()
+            })),
+        },
+    );
+}
+
+fn type_in_composer(app: &mut App, text: &str) {
+    let editor = app.world().resource::<Ui>().unwrap().composer.editor;
+    request_focus(app.world_mut(), editor);
+    app.update();
+    app.world_mut().resource_mut::<Input>().unwrap().keys = text
+        .chars()
+        .map(|ch| KeyEvent::character(ch, Modifiers::default()))
+        .collect();
+    app.update();
+    assert_eq!(composer_draft(app.world()).0, text);
+    app.update();
+}
+
+fn enter(app: &mut App) {
+    let editor = app.world().resource::<Ui>().unwrap().composer.editor;
+    request_focus(app.world_mut(), editor);
+    app.world_mut().resource_mut::<Input>().unwrap().keys =
+        vec![KeyEvent::named(NamedKey::Enter, Modifiers::default())];
+    app.update();
+}
+
+fn mounted_button(world: &World, parent: Entity, id: u64) -> Entity {
+    let action = format!("rndr-ui:{:?}", HostIntent::Command(id));
+    children_of(world, parent)
+        .into_iter()
+        .find(|e| world.get::<Button>(*e).is_some_and(|b| b.action == action))
+        .unwrap_or_else(|| panic!("missing mounted button {id}"))
+}
+
+fn send_button(app: &mut App) -> ActivationResult {
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let button = mounted_button(app.world(), ui.controls, SEND);
+    let result = try_activate(app.world_mut(), button);
+    app.update();
+    result
+}
+
+// Existing chats request collaboration metadata as their pane mounts.
+fn drain_collaboration(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>, owner: &str) {
+    while let Ok(request) = rx.try_recv() {
+        assert!(matches!(
+            request.command,
+            Command::PeerCollaboration { .. } | Command::Collaboration { .. }
+        ));
+        assert_eq!(request.command.session_owner().as_deref(), Some(owner));
+    }
+}
+
+fn expect_send(
+    request: Request,
+    generation: u64,
+    owner: &str,
+    raw: &str,
+    prompt: &str,
+    provider: &str,
+) {
+    assert_eq!(request.generation, generation);
+    assert_eq!(request.command.session_owner().as_deref(), Some(owner));
+    let Command::Send(wire) = request.command.into_wire(owner).unwrap() else {
+        panic!("expected Send");
+    };
+    let expected = crate::chat::turn_request(raw, prompt, provider, "fixture-model");
+    assert_eq!(
+        serde_json::to_value(wire).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
+
+fn admit(app: &mut App, generation: u64, prompt: &str) {
+    assert_eq!(composer_draft(app.world()).0, prompt);
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation,
+            update: Update::Admitted("fixture-turn".into(), prompt.into()),
+        },
+    );
+    assert_eq!(composer_draft(app.world()).0, "");
+}
+
 fn choose(app: &mut App, view: SurfaceId, source: u64) {
     crate::surfaces::select(app.world_mut(), SurfaceId::Settings);
     crate::settings::show_connection_fixture(app.world_mut());
@@ -93,8 +187,7 @@ fn workshop_setup_visual_acceptance() {
         },
     );
     std::fs::create_dir_all(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/verification-inputs/native"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification-inputs/native"),
     )
     .unwrap();
     let mut exporter = rndr_render::Exporter::new().unwrap();
@@ -129,8 +222,10 @@ fn workshop_setup_visual_acceptance() {
 #[test]
 fn colliding_chat_ids_keep_owners_replies_actions_and_offline_recovery_separate() {
     let (mut app, _dir, mut channels) = boot();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
     let mut b = channels.pop().unwrap();
     let mut a = channels.pop().unwrap();
+    catalog(&mut app, 0, "provider-a");
     let ka = qualify("authority-a", "s");
     let kb = qualify("authority-b", "s");
     assert_eq!(app.world().resource::<Model>().unwrap().sessions.len(), 2);
@@ -183,33 +278,59 @@ fn colliding_chat_ids_keep_owners_replies_actions_and_offline_recovery_separate(
     );
     conversations::open(app.world_mut(), Some(ka.clone()));
     assert_eq!(app.world().resource::<Model>().unwrap().depth, 2);
-    // A dead owner channel is not substituted with B's live channel.
-    drop(a);
-    dispatch(
-        app.world_mut(),
-        Command::SetMode(ka.clone(), serde_json::from_str("\"general\"").unwrap()),
+    app.world_mut().resource_mut::<Model>().unwrap().depth = 1;
+    app.update();
+    runtimes::complete_fixture_refreshes(app.world_mut());
+    type_in_composer(&mut app, "Send only to Studio");
+    drain_collaboration(&mut a, "authority-a");
+    drain_collaboration(&mut b, "authority-b");
+    assert_eq!(send_button(&mut app), ActivationResult::Accepted);
+    expect_send(
+        a.try_recv().unwrap(),
+        ga,
+        "authority-a",
+        "s",
+        "Send only to Studio",
+        "provider-a",
     );
-    assert!(
-        app.world()
-            .resource::<Model>()
-            .unwrap()
-            .chat
-            .status
-            .contains("Owning workshop unavailable")
-    );
-    assert!(b.try_recv().is_err());
-    let mut recovered = workshops::recover_fixture(app.world_mut(), "authority-a");
-    dispatch(
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    admit(&mut app, ga, "Send only to Studio");
+    apply_reply(
         app.world_mut(),
-        Command::Rename {
-            session: ka.clone(),
-            title: "Recovered A".into(),
+        Reply {
+            generation: ga,
+            update: Update::SettledHistory(
+                ka,
+                "authority-a".into(),
+                vec![],
+                "fixture-turn".into(),
+                None,
+            ),
         },
     );
-    assert!(
-        matches!(recovered.try_recv().unwrap().command,Command::Rename{session,..} if session==ka)
-    );
+    app.update();
+    // A dead owner channel is not substituted with B's live channel.
+    drop(a);
+    app.update();
+    type_in_composer(&mut app, "Reply after reconnect");
+    assert_eq!(send_button(&mut app), ActivationResult::Rejected);
+    enter(&mut app);
+    assert_eq!(composer_draft(app.world()).0, "Reply after reconnect");
     assert!(b.try_recv().is_err());
+    let mut recovered = workshops::recover_fixture(app.world_mut(), "authority-a");
+    app.update();
+    assert!(recovered.try_recv().is_err());
+    enter(&mut app);
+    expect_send(
+        recovered.try_recv().unwrap(),
+        ga,
+        "authority-a",
+        "s",
+        "Reply after reconnect",
+        "provider-a",
+    );
+    assert!(recovered.try_recv().is_err() && b.try_recv().is_err());
+    admit(&mut app, ga, "Reply after reconnect");
 }
 #[test]
 fn vault_and_canvas_destinations_are_view_local_and_epoch_fenced() {
@@ -291,4 +412,368 @@ fn terminal_destination_has_independent_workshop_and_binding_epoch() {
             .authority,
         "authority-b"
     );
+}
+
+#[test]
+fn chat_destination_and_browse_filter_are_independent() {
+    let (mut app, dir, mut channels) = boot();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    let notes = workshops::binding(app.world(), SurfaceId::Notes);
+    let mut a = channels.remove(0);
+    let mut b = channels.remove(0);
+    catalog(&mut app, 1, "provider-b");
+    action(app.world_mut(), NEW);
+    app.update();
+    assert_eq!(chat_history_source(app.world()), None);
+    let doc = app.world().resource::<Model>().unwrap().document;
+    type_in_composer(&mut app, "Keep this draft");
+    action(app.world_mut(), CHAT_OWNER);
+    chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-b"));
+    app.update();
+    action(app.world_mut(), CHAT_SOURCE);
+    chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-a"));
+    app.update();
+    assert_eq!(
+        chat_history_source(app.world()).as_deref(),
+        Some("authority-a")
+    );
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "authority-b"
+    );
+    assert_eq!(app.world().resource::<Model>().unwrap().document, doc);
+    assert_eq!(workshops::binding(app.world(), SurfaceId::Notes), notes);
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    let saved =
+        crate::source_preferences::Preferences::read(&dir.path().join("sources.json")).unwrap();
+    assert_eq!(saved.new_chat.as_deref(), Some("authority-b"));
+    drop(b);
+    app.update();
+    assert!(!chat_transport_available(app.world()));
+    assert_eq!(send_button(&mut app), ActivationResult::Rejected);
+    enter(&mut app);
+    assert!(a.try_recv().is_err());
+    assert_eq!(composer_draft(app.world()).0, "Keep this draft");
+    let mut b = workshops::recover_fixture(app.world_mut(), "authority-b");
+    app.update();
+    assert!(b.try_recv().is_err());
+    assert_eq!(send_button(&mut app), ActivationResult::Accepted);
+    let creation = b.try_recv().unwrap();
+    assert!(matches!(
+        creation.command,
+        Command::New | Command::NewWithMode(_)
+    ));
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    assert_eq!(composer_draft(app.world()).0, "Keep this draft");
+    let key = qualify("authority-b", "created");
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: creation.generation,
+            update: Update::History(key.clone(), "New chat".into(), vec![], None),
+        },
+    );
+    expect_send(
+        b.try_recv().unwrap(),
+        creation.generation,
+        "authority-b",
+        "created",
+        "Keep this draft",
+        "provider-b",
+    );
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    admit(&mut app, creation.generation, "Keep this draft");
+    conversations::choose_draft_owner(app.world_mut(), "authority-a");
+    let m = app.world().resource::<Model>().unwrap();
+    assert_eq!(m.chat.session(), Some(key.as_str()));
+    assert_eq!(m.owner, "authority-b");
+    // A bare next draft uses the remembered destination, not the browse filter.
+    action(app.world_mut(), NEW);
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "authority-b"
+    );
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+}
+
+#[test]
+fn new_chat_in_project_context_prefers_project_owner_over_remembered_destination() {
+    let (mut app, _dir, mut channels) = boot();
+    workshops::remember_chat_destination(app.world_mut(), "authority-b");
+    let session = qualify("authority-a", "s");
+    conversations::open(app.world_mut(), Some(session.clone()));
+    let open = channels[0].try_recv().unwrap();
+    assert!(matches!(open.command, Command::Open(ref id) if id == &session));
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: open.generation,
+            update: Update::History(session.clone(), "Studio project chat".into(), vec![], None),
+        },
+    );
+    chat_context::loaded_for_test(app.world_mut(), &session, Some("w1"));
+    action(app.world_mut(), NEW);
+    let m = app.world().resource::<Model>().unwrap();
+    assert_eq!(m.owner, "authority-a");
+    assert!(m.chat.session().is_none());
+    // Context overrides the destination for this draft only.
+    action(app.world_mut(), NEW);
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "authority-b"
+    );
+    assert!(channels.iter_mut().all(|rx| rx.try_recv().is_err()));
+}
+
+#[test]
+fn single_workshop_draft_needs_no_picker_and_creates_only_on_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app();
+    let mut rx = workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("authority-a", "Studio")],
+    )
+    .pop()
+    .unwrap();
+    app.world_mut().insert_resource(Viewport::new(1280., 900.));
+    app.update();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    catalog(&mut app, 0, "provider-a");
+    action(app.world_mut(), NEW);
+    app.update();
+    type_in_composer(&mut app, "Single workshop draft");
+    let ui = *app.world().resource::<Ui>().unwrap();
+    assert!(
+        app.world()
+            .has::<Hidden>(mounted_button(app.world(), ui.controls, CHAT_OWNER))
+    );
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "authority-a"
+    );
+    assert!(rx.try_recv().is_err());
+    enter(&mut app);
+    let create = rx.try_recv().unwrap();
+    assert!(matches!(create.command, Command::New));
+    assert!(rx.try_recv().is_err());
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: create.generation,
+            update: Update::History(
+                qualify("authority-a", "new"),
+                "authority-a".into(),
+                vec![],
+                None,
+            ),
+        },
+    );
+    expect_send(
+        rx.try_recv().unwrap(),
+        create.generation,
+        "authority-a",
+        "new",
+        "Single workshop draft",
+        "provider-a",
+    );
+    assert!(rx.try_recv().is_err());
+    admit(&mut app, create.generation, "Single workshop draft");
+}
+
+#[test]
+fn unknown_creation_refreshes_only_owner_without_replaying_or_adopting_a_session() {
+    let (mut app, _dir, mut channels) = boot();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    let mut a = channels.remove(0);
+    let mut b = channels.remove(0);
+    workshops::remember_chat_destination(app.world_mut(), "authority-b");
+    catalog(&mut app, 1, "provider-b");
+    action(app.world_mut(), NEW);
+    app.update();
+    type_in_composer(&mut app, "Keep after uncertain creation");
+    assert_eq!(send_button(&mut app), ActivationResult::Accepted);
+    let create = b.try_recv().unwrap();
+    assert!(matches!(create.command, Command::New));
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: create.generation,
+            update: Update::Failure("Daemon request failed".into()),
+        },
+    );
+    app.update();
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let status = &app.world().get::<Label>(ui.status).unwrap().text;
+    assert!(status.contains("Couldn’t confirm creation on Laptop"));
+    assert!(status.contains("Select Laptop in the sidebar"));
+    assert!(status.contains("Inspect or copy your draft"));
+    assert_eq!(
+        composer_draft(app.world()).0,
+        "Keep after uncertain creation"
+    );
+    assert_eq!(send_button(&mut app), ActivationResult::Rejected);
+    enter(&mut app);
+    conversations::choose_draft_owner(app.world_mut(), "authority-a");
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    action(app.world_mut(), CHAT_SOURCE);
+    chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-a"));
+    app.update();
+    drop(b);
+    app.update();
+    assert!(
+        app.world()
+            .get::<Label>(ui.status)
+            .unwrap()
+            .text
+            .contains("Inspect or copy")
+    );
+    let mut b = workshops::recover_fixture(app.world_mut(), "authority-b");
+    app.update();
+    assert!(b.try_recv().is_err());
+    let refresh = mounted_button(app.world(), ui.footer, CHAT_OWNER_RETRY);
+    assert_eq!(
+        try_activate(app.world_mut(), refresh),
+        ActivationResult::Accepted
+    );
+    app.update();
+    let request = b.try_recv().unwrap();
+    assert!(matches!(request.command, Command::List(ref query) if query.is_empty()));
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: request.generation,
+            update: Update::SessionsPage {
+                query: String::new(),
+                rows: vec![(qualify("authority-b", "possibly-created"), "Today".into())],
+                summaries: vec![],
+                cursor: None,
+                append: false,
+            },
+        },
+    );
+    app.update();
+    enter(&mut app);
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    let m = app.world().resource::<Model>().unwrap();
+    assert_eq!(m.owner, "authority-b");
+    assert!(m.chat.session().is_none() && !m.loading && m.creation_uncertain);
+    assert!(m.pending_first_send.is_none());
+    assert_eq!(
+        chat_history_source(app.world()).as_deref(),
+        Some("authority-a")
+    );
+    assert_eq!(
+        composer_draft(app.world()).0,
+        "Keep after uncertain creation"
+    );
+}
+
+#[test]
+fn history_fences_same_query_and_keeps_other_source_after_failure() {
+    let (mut app, _dir, mut channels) = boot();
+    let mut a = channels.remove(0);
+    let mut b = channels.remove(0);
+    for query in ["same", "different", "same"] {
+        workshops::dispatch_list(app.world_mut(), query.into(), false);
+    }
+    let old = a.try_recv().unwrap();
+    let _ = a.try_recv().unwrap();
+    let new = a.try_recv().unwrap();
+    let _ = b.try_recv().unwrap();
+    let _ = b.try_recv().unwrap();
+    let b = b.try_recv().unwrap();
+    let page = |generation, owner: &str, day| {
+        let session_id = qualify(owner, "s");
+        let summary = serde_json::from_value(serde_json::json!({
+            "session_id": session_id, "display_name": "Same title", "preview": "", "turns": 1,
+            "verification_runs": 0, "last_timestamp": format!("2026-12-{day:02}T00:00:00Z")
+        }))
+        .unwrap();
+        Reply {
+            generation,
+            update: Update::SessionsPage {
+                query: "same".into(),
+                rows: vec![(session_id, "Same title".into())],
+                summaries: vec![summary],
+                cursor: Some("next".into()),
+                append: false,
+            },
+        }
+    };
+    apply_reply(app.world_mut(), page(b.generation, "authority-b", 4));
+    apply_reply(app.world_mut(), page(new.generation, "authority-a", 7));
+    apply_reply(app.world_mut(), page(old.generation, "authority-a", 1));
+    assert_eq!(
+        app.world()
+            .resource::<Model>()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|r| r.0.clone())
+            .collect::<Vec<_>>(),
+        vec![qualify("authority-a", "s"), qualify("authority-b", "s")]
+    );
+    workshops::dispatch_list(app.world_mut(), "same".into(), false);
+    let retry = a.try_recv().unwrap();
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: retry.generation,
+            update: Update::ChatListFailed {
+                query: "same".into(),
+                revision: None,
+            },
+        },
+    );
+    assert_eq!(
+        workshops::missing_history(app.world(), None),
+        vec!["Studio"]
+    );
+    assert!(!workshops::can_page(app.world(), Some("authority-b"))); // refresh outstanding
+    assert!(
+        app.world()
+            .resource::<Model>()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|r| r.0 == qualify("authority-b", "s"))
+    );
+    assert!(!workshops::chat_available(app.world(), "authority-a"));
+    assert!(workshops::chat_available(app.world(), "authority-b"));
+}
+
+#[test]
+#[ignore = "Offscreen GPU native Chat smoke"]
+fn multi_workshop_chat_visual_smoke() {
+    let (mut app, _dir, mut channels) = boot();
+    let engine: std::sync::Arc<dyn TextEngine> =
+        std::sync::Arc::new(rndr_render::ParleyText::new());
+    app.world_mut().insert_resource(engine);
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let output =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification-inputs/native");
+    std::fs::create_dir_all(&output).unwrap();
+    for (name, offline) in [("all", false), ("partial", true)] {
+        if offline {
+            drop(channels.pop());
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        let (_, frame) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, 1280, 900, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            output.join(format!("multi-workshop-chat-{name}.png")),
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
 }

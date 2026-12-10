@@ -5,6 +5,8 @@ mod nav_layout;
 mod approvals;
 mod artifact_preview;
 mod browser;
+#[cfg(all(target_os = "linux", feature = "native-browser"))]
+mod linux_webkit;
 mod artifacts;
 mod attachments;
 mod auxiliary;
@@ -43,6 +45,10 @@ mod shell_appearance;
 mod theme;
 mod timeline;
 mod ui;
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+mod windows_webview;
+#[cfg(target_os = "windows")]
+mod windows_startup;
 mod workshops;
 mod workspace;
 
@@ -60,6 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Embed the shared brand asset so Cargo launches also get the Dock icon.
     rndr_render::set_app_icon(APP_ICON.to_vec())
         .map_err(|error| std::io::Error::other(format!("Invalid embedded app icon: {error:?}")))?;
+    #[cfg(all(target_os = "windows", feature = "native-browser"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--windows-smoke")) {
+        return run_windows_smoke();
+    }
     medousa_desktop_host::paths::load_env_overlay();
     let mut app = ui::app();
     shell_appearance::install(
@@ -85,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     workshops::install(app.world_mut());
     let layouts = multiplexer::storage(app.world());
     rndr_render::Session::new(app)
-        .native_host(|_| Box::new(browser::Host::default()))
+        .native_host(|_| startup_host(browser::Host::default()))
         .run();
     // UI is closed: the bounded flush never blocks an interactive or async task.
     if let Some(layouts) = layouts {
@@ -99,5 +109,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Err(error)) = workshop_choices.map(|p| p.flush(std::time::Duration::from_secs(2))) {
         eprintln!("Workshop choices were not saved: {error}");
     }
+    Ok(())
+}
+
+fn startup_host(host: impl rndr_render::NativeHost + 'static) -> Box<dyn rndr_render::NativeHost> {
+    let host = Box::new(host);
+    #[cfg(target_os = "windows")]
+    let host = Box::new(windows_startup::StartupHost::new(host));
+    host
+}
+
+#[cfg(all(target_os = "windows", feature = "native-browser"))]
+fn run_windows_smoke() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(2);
+    let evidence = std::path::PathBuf::from(
+        args.next()
+            .ok_or("Missing fresh smoke evidence directory")?,
+    );
+    let url = args
+        .next()
+        .and_then(|url| url.into_string().ok())
+        .ok_or("Missing loopback fixture URL")?;
+    let parsed = reqwest::Url::parse(&url)?;
+    if args.next().is_some()
+        || !evidence.is_absolute()
+        || evidence.read_dir()?.next().is_some()
+        || parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/smoke"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "Expected fresh absolute smoke evidence directory and loopback fixture URL".into(),
+        );
+    }
+    // The launcher supplies isolated data/config directories before startup.
+    for name in ["MEDOUSA_CONFIG_DIR", "MEDOUSA_DATA_DIR"] {
+        let path = std::env::var_os(name)
+            .map(std::path::PathBuf::from)
+            .ok_or("Missing isolated smoke path")?;
+        if !path.starts_with(evidence.parent().ok_or("Invalid evidence directory")?)
+            || !path.is_dir()
+            || path.read_dir()?.next().is_some()
+        {
+            return Err("Expected fresh smoke data and config directories next to evidence".into());
+        }
+    }
+    let mut app = ui::app();
+    app.world_mut().insert_resource(workspace::Workspace::local(
+        evidence.join("smoke-workspace.json"),
+    ));
+    rndr_render::Session::new(app)
+        .native_host(move |_| startup_host(windows_webview::smoke::Smoke::new(&evidence, &url)))
+        .run();
     Ok(())
 }

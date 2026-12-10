@@ -336,6 +336,13 @@ pub(crate) fn turn_target(world: &World, session: &str) -> Option<ExecutionTarge
     })
 }
 
+pub(super) fn has_project(world: &World, session: &str) -> bool {
+    world
+        .resource::<Context>()
+        .and_then(|c| c.work.get(session))
+        .is_some_and(Option::is_some)
+}
+
 /// What a send should carry, or `None` to hold it: Coder without a project
 /// asks for one first, as medousa-home does.
 pub(crate) fn before_send(

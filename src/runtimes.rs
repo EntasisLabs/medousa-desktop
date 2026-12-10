@@ -39,6 +39,7 @@ pub struct RuntimeCommand {
 #[derive(Clone, Debug)]
 enum Operation {
     Refresh,
+    RefreshConversations,
     Select {
         runtime: String,
         previous: Option<String>,
@@ -75,6 +76,7 @@ enum Payload {
         runtimes: Result<Vec<AgentRuntimeInfo>, String>,
         conversations: Result<Vec<ExternalConversationView>, String>,
     },
+    Conversations(Result<Vec<ExternalConversationView>, String>),
     Selected(Option<CreateAgentSessionResponse>),
     Provider(ExternalConversationView),
     Config(Vec<AgentSessionConfigOption>),
@@ -201,14 +203,27 @@ pub fn conversation<'a>(world: &'a World, session: &str) -> Option<&'a ExternalC
 pub fn refresh(world: &mut World, session: &str) {
     queue(world, session, Operation::Refresh);
 }
+pub fn refresh_idle(world: &mut World, session: &str) {
+    // The catalog endpoint actively probes installed CLIs on the daemon.
+    // Passive Chat sync needs only the persisted conversation records.
+    queue(world, session, Operation::RefreshConversations);
+}
 fn queue(world: &mut World, session: &str, operation: Operation) -> bool {
     let Some(state) = world.resource_mut::<Runtimes>() else {
         return false;
     };
     let s = state.sessions.entry(session.into()).or_default();
     if s.pending.is_some()
-        || (s.uncertain && !matches!(operation, Operation::Refresh | Operation::Cancel { .. }))
-        || (s.running && !matches!(operation, Operation::Refresh | Operation::Cancel { .. }))
+        || (s.uncertain
+            && !matches!(
+                operation,
+                Operation::Refresh | Operation::RefreshConversations | Operation::Cancel { .. }
+            ))
+        || (s.running
+            && !matches!(
+                operation,
+                Operation::Refresh | Operation::RefreshConversations | Operation::Cancel { .. }
+            ))
     {
         return false;
     }
@@ -594,6 +609,13 @@ async fn execute_inner(
                 conversations,
             })
         }
+        Operation::RefreshConversations => {
+            let conversations: Result<ExternalConversationListResponse, String> =
+                get!(client, ops::EXTERNAL_CONVERSATIONS_GET.path);
+            Ok(Payload::Conversations(
+                conversations.map(|r| r.conversations),
+            ))
+        }
         Operation::Select { runtime, previous } => {
             let work_id = if runtime != "medousa" {
                 let catalog = api.list_runtimes().await.map_err(|e| e.to_string())?;
@@ -736,6 +758,43 @@ async fn execute_inner(
         }
     }
 }
+fn apply_conversations(
+    session: &mut Session,
+    stored: &mut Vec<ExternalConversationView>,
+    result: Result<Vec<ExternalConversationView>, String>,
+) {
+    match result {
+        Ok(rows) => {
+            if let ActiveRuntime::Provider { conversation_id } = &session.active {
+                session.conversation = rows.iter().find(|r| &r.id == conversation_id).cloned();
+            }
+            *stored = rows;
+        }
+        Err(error) => session.error = Some(format!("Connected conversations: {error}")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn complete_fixture_refreshes(world: &mut World) {
+    for command in drain_commands(world) {
+        assert!(matches!(
+            command.operation,
+            Operation::Refresh | Operation::RefreshConversations
+        ));
+        apply(
+            world,
+            RuntimeUpdate {
+                command,
+                result: Ok(Payload::Catalog {
+                    runtimes: Ok(vec![]),
+                    conversations: Ok(vec![]),
+                }),
+                may_have_mutated: false,
+            },
+        );
+    }
+}
+
 pub fn apply(world: &mut World, update: RuntimeUpdate) {
     let reopen = world.resource::<Runtimes>().and_then(|state| {
         let menu = state.menu.as_ref()?;
@@ -778,17 +837,12 @@ pub fn apply(world: &mut World, update: RuntimeUpdate) {
                         Err(error) => s.error = Some(format!("Runtimes: {error}")),
                     };
                     state.revision += 1;
-                    match conversations {
-                        Ok(rows) => {
-                            if let ActiveRuntime::Provider { conversation_id } = &s.active {
-                                s.conversation =
-                                    rows.iter().find(|r| &r.id == conversation_id).cloned();
-                            }
-                            state.conversations = rows;
-                        }
-                        Err(error) => s.error = Some(format!("Connected conversations: {error}")),
-                    }
+                    apply_conversations(s, &mut state.conversations, conversations);
                     // Catalog reads do NOT resolve an ambiguous agent mutation.
+                }
+                Payload::Conversations(conversations) => {
+                    state.revision += 1;
+                    apply_conversations(s, &mut state.conversations, conversations);
                 }
                 Payload::Selected(response) => {
                     s.closed = false;
