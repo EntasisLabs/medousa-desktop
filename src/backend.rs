@@ -270,7 +270,7 @@ impl Command {
         };
         crate::routing::SessionKey::parse(session).map(|k| k.authority)
     }
-    fn into_wire(mut self, authority: &str) -> Result<Self, String> {
+    pub(crate) fn into_wire(mut self, authority: &str) -> Result<Self, String> {
         let session = match &mut self {
             Self::Open(s)
             | Self::Refresh(s, _)

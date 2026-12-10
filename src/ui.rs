@@ -1685,7 +1685,11 @@ fn action(world: &mut World, id: u64) {
         }
         CHAT_OWNER_RETRY => {
             let owner = world.resource::<Model>().unwrap().owner.clone();
-            crate::workshops::retry_chat_sources(world, Some(&owner));
+            if !chat_transport_available(world) {
+                crate::workshops::retry_chat_sources(world, Some(&owner));
+            } else if world.resource::<Model>().unwrap().creation_uncertain {
+                crate::workshops::refresh_chat_history(world, &owner);
+            }
         }
         BEHAVIOR => {
             if world.has::<Hidden>(ui.behavior) {
@@ -2057,7 +2061,7 @@ fn send_native(world: &mut World) {
         return;
     }
     let m = world.resource::<Model>().unwrap();
-    if m.defaults_pending {
+    if m.defaults_pending || m.creation_uncertain {
         return;
     }
     if m.loading || m.chat.busy() || m.chat.uncertain {
@@ -2520,6 +2524,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
                 && m.requested_session.is_none()
                 && !m.owner.is_empty()
             {
+                // The SDK error does not establish that creation was rejected:
+                // mode setup or history can fail after the session exists. A
+                // local channel rejection is handled in dispatch, not here.
                 m.creation_uncertain = true;
             }
             m.chat.fail(message);
@@ -2688,19 +2695,39 @@ fn sync(world: &mut World) {
     let owner = world.resource::<Model>().unwrap().owner.clone();
     let owner_label = crate::workshops::source_label(world, &owner);
     let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
-    let status = if is_chat && !workshop_available && !owner.is_empty() {
+    let creation_uncertain = world.resource::<Model>().unwrap().creation_uncertain;
+    let status = if creation_uncertain {
+        let first_step = if workshop_available {
+            "Refresh history"
+        } else {
+            "Reconnect, then refresh history"
+        };
+        let find_owner = if crate::workshops::chat_source_count(world) > 1 {
+            format!("Select {owner_label} in the sidebar and clear any search.")
+        } else {
+            "Check the sidebar and clear any search.".into()
+        };
+        format!(
+            "Couldn’t confirm creation on {owner_label}. {first_step}. {find_owner} Inspect or copy your draft below; it won’t be sent automatically."
+        )
+    } else if is_chat && !workshop_available && !owner.is_empty() {
         format!("{owner_label} unavailable · sending paused")
     } else if is_chat && !workshop_available && crate::workshops::chat_source_count(world) > 1 {
         "Select a chat destination to send".into()
     } else {
         m.chat.status.clone()
     };
-    world.get_mut::<Label>(ui.status).unwrap().text =
-        if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
-            format!("{status} · Attached: {refs}")
-        } else {
-            status
-        };
+    let status_label = world.get_mut::<Label>(ui.status).unwrap();
+    status_label.overflow = if creation_uncertain {
+        TextOverflow::Wrap
+    } else {
+        TextOverflow::Ellipsis
+    };
+    status_label.text = if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
+        format!("{status} · Attached: {refs}")
+    } else {
+        status
+    };
     // A healthy connection needs no standing announcement; problems and
     // transient outcomes still appear in the footer.
     let has_folder_refs = world
@@ -2718,7 +2745,8 @@ fn sync(world: &mut World) {
             !m.loading && !m.chat.busy(),
         );
     }
-    if m.chat.status == "Connected" && workshop_available && !has_folder_refs {
+    if !creation_uncertain && m.chat.status == "Connected" && workshop_available && !has_folder_refs
+    {
         world.insert(ui.status, Hidden);
     } else {
         world.remove::<Hidden>(ui.status);
@@ -2938,8 +2966,18 @@ fn sync(world: &mut World) {
         world.insert(owner_button.root, Hidden);
         world.remove::<CompactDropped>(owner_button.root);
     }
-    let retry = button(world, ui.footer, CHAT_OWNER_RETRY, "Retry workshop", true);
-    if is_chat && !workshop_available && !owner.is_empty() {
+    let retry = button(
+        world,
+        ui.footer,
+        CHAT_OWNER_RETRY,
+        if creation_uncertain && workshop_available {
+            "Refresh owner history"
+        } else {
+            "Retry workshop"
+        },
+        true,
+    );
+    if is_chat && (creation_uncertain || !workshop_available) && !owner.is_empty() {
         world.remove::<Hidden>(retry.root);
     } else {
         world.insert(retry.root, Hidden);

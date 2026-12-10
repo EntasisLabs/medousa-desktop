@@ -653,13 +653,20 @@ pub(super) fn pick_source_fixture(w: &mut World, owner: Option<&str>) {
         .source_menu
         .as_ref()
         .expect("source menu mounted");
-    let root = menu.handle.root;
+    let handle = menu.handle;
     let item = menu
         .choices
         .iter()
         .position(|o| o.as_deref() == owner)
         .unwrap() as u64;
-    send(w, MenuPicked { menu: root, item });
+    handle.close(w);
+    send(
+        w,
+        MenuPicked {
+            menu: handle.root,
+            item,
+        },
+    );
     source_input(w);
 }
 pub(super) fn source_input(w: &mut World) {

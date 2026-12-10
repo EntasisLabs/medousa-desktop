@@ -201,7 +201,7 @@ pub(crate) fn install_fixture(
         catalogs: HashMap::new(),
         bindings: HashMap::new(),
         destination: None,
-        initial_id: None,
+        initial_id: (sources.len() == 1).then(|| "fixture-0".into()),
         restore_defaults: true,
         source_view: SurfaceId::Chat,
         notice: String::new(),
@@ -214,6 +214,7 @@ pub(crate) fn install_fixture(
         preferences: crate::source_preferences::Store::new(path, None),
         aliases: HashMap::new(),
     });
+    seed_defaults(w);
     receivers
 }
 #[cfg(test)]
@@ -255,6 +256,7 @@ pub(crate) fn recover_fixture(w: &mut World, owner: &str) -> mpsc::UnboundedRece
         .unwrap()
         .commands
         .insert(owner.into(), tx);
+    crate::ui::workshop_ready(w, owner);
     rx
 }
 pub fn install(w: &mut World) {
@@ -791,6 +793,12 @@ pub(crate) fn dispatch_list(w: &mut World, query: String, more: bool) -> bool {
     }
     publish_history(w);
     true
+}
+/// Reconcile one owner without changing the sidebar filter or touching drafts.
+pub(crate) fn refresh_chat_history(w: &mut World, owner: &str) {
+    if let Some(s) = w.resource_mut::<Workshops>() {
+        request_page(s, owner, false);
+    }
 }
 fn request_page(s: &mut Workshops, owner: &str, more: bool) {
     if !connected(s, owner) {
