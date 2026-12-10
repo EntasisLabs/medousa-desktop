@@ -62,6 +62,12 @@ impl NativeHost for Smoke {
         let mut detail = String::new();
         if context.visible {
             match self.step {
+                // RNDR may poll the native host against the pending window
+                // before the first update runs the app's Startup systems.
+                Step::Start if crate::surfaces::rail(world).is_none() => {
+                    detail = "Waiting for the app surfaces to mount".into();
+                    context.request_redraw();
+                }
                 Step::Start => {
                     if !crate::browser::open(world, &self.url) {
                         self.finish(context, Err("Could not activate Web surface".into()));
