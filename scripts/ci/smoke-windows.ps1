@@ -129,6 +129,9 @@ server.serve_forever()
     $env:MEDOUSA_CONFIG_DIR = $config
     $env:MEDOUSA_DATA_DIR = $data
     $app = Start-Process -FilePath $exe -ArgumentList @('--windows-smoke', ('"' + $evidence + '"'), "http://127.0.0.1:$port/smoke") -WorkingDirectory $extract -RedirectStandardOutput "$report/stdout.log" -RedirectStandardError "$report/stderr.log" -PassThru
+    # Windows PowerShell can lose ExitCode after the process disappears unless
+    # we open and retain its handle while the fixture is still running.
+    $null = $app.Handle
     Wait-Receipt 'browser'
     Wait-MedousaWindow $app 5 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$evidence/fixture-window.json"
     Capture-Window 'browser'
