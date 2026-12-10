@@ -116,6 +116,10 @@ pub enum Update {
         summaries: Vec<medousa_types::SessionHistorySummary>,
     },
     Sessions(Vec<(String, String)>),
+    ChatListFailed {
+        query: String,
+        revision: Option<u64>,
+    },
     SessionsPage {
         query: String,
         rows: Vec<(String, String)>,
@@ -860,7 +864,7 @@ pub(crate) async fn serve(
             incoming,
         )))
     };
-    {
+    if tx.authority.is_empty() {
         let client = client.clone();
         let tx = tx.clone();
         let pages = pages.clone();
@@ -1128,7 +1132,10 @@ pub(crate) async fn serve(
             });
             continue;
         }
-        let metadata = matches!(command, Command::List(_) | Command::More { .. });
+        let list_query = match &command {
+            Command::List(query) | Command::More { query, .. } => Some(query.trim().to_owned()),
+            _ => None,
+        };
         let mutation = matches!(
             command,
             Command::Rename { .. } | Command::Delete(_) | Command::Fork(..)
@@ -1155,7 +1162,15 @@ pub(crate) async fn serve(
                             ..Default::default()
                         };
                         let Ok(page) = client.sessions().list_page(&request).await else {
-                            break;
+                            emit(
+                                &tx,
+                                generation,
+                                Update::ChatListFailed {
+                                    query,
+                                    revision: Some(revision),
+                                },
+                            );
+                            return;
                         };
                         if page.sessions.is_empty() {
                             break;
@@ -1256,8 +1271,8 @@ pub(crate) async fn serve(
         };
         // Avoid raw server response bodies: they can carry sensitive diagnostics.
         let update = result.unwrap_or_else(|_| {
-            if metadata {
-                Update::Notice("Chat list/search unavailable. Check the local daemon connection and retry.".into())
+            if let Some(query) = list_query {
+                Update::ChatListFailed { query, revision: None }
             } else if mutation {
                 Update::Notice("Session change failed; outcome may be unknown. Reload to reconcile before retrying; no automatic replay.".into())
             } else {

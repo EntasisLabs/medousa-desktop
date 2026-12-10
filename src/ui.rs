@@ -69,6 +69,10 @@ const RELOAD: u64 = 3;
 const SEND: u64 = 4;
 const STOP: u64 = 5;
 const MODEL_PICKER: u64 = 10;
+const CHAT_SOURCE: u64 = 206;
+const CHAT_OWNER: u64 = 207;
+const CHAT_HISTORY_RETRY: u64 = 208;
+const CHAT_OWNER_RETRY: u64 = 209;
 const SESSION: u64 = 1000;
 const MORE: u64 = 8;
 const PIN: u64 = 22;
@@ -82,6 +86,7 @@ pub struct Model {
     generation: u64,
     requested_session: Option<String>,
     loading: bool,
+    creation_uncertain: bool,
     models: Vec<(String, String)>,
     selected: Option<usize>,
     defaults: Option<medousa_types::TuiDefaults>,
@@ -135,6 +140,7 @@ impl Model {
             generation: 0,
             requested_session: None,
             loading: false,
+            creation_uncertain: false,
             models: vec![],
             selected: None,
             defaults: None,
@@ -1303,7 +1309,15 @@ fn dispatch(world: &mut World, command: Command) {
         let target = command
             .session_owner()
             .unwrap_or_else(|| world.resource::<Model>().unwrap().owner.clone());
-        let tx = crate::workshops::commands(world, &target);
+        let tx = if matches!(
+            command,
+            Command::New | Command::NewWithMode(_) | Command::Open(_) | Command::Send(_)
+        ) && !crate::workshops::chat_available(world, &target)
+        {
+            None
+        } else {
+            crate::workshops::commands(world, &target)
+        };
         let m = world.resource_mut::<Model>().unwrap();
         if tx.is_none_or(|tx| {
             tx.send(Request {
@@ -1429,6 +1443,9 @@ fn update(world: &mut World) {
         conversations::focus_from_input(world);
     }
     let ui = *world.resource::<Ui>().unwrap();
+    if chat_active && crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat {
+        chat_sidebar::source_input(world);
+    }
     if !chat_active {
         close_popup(world, ui.behavior, false);
     }
@@ -1661,6 +1678,15 @@ fn action(world: &mut World, id: u64) {
     }
     let ui = *world.resource::<Ui>().unwrap();
     match id {
+        CHAT_SOURCE | CHAT_OWNER => chat_sidebar::open_sources(world, id == CHAT_OWNER),
+        CHAT_HISTORY_RETRY => {
+            let source = chat_history_source(world);
+            crate::workshops::retry_chat_sources(world, source.as_deref());
+        }
+        CHAT_OWNER_RETRY => {
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            crate::workshops::retry_chat_sources(world, Some(&owner));
+        }
         BEHAVIOR => {
             if world.has::<Hidden>(ui.behavior) {
                 if open_popup(world, ui.behavior) {
@@ -1684,7 +1710,7 @@ fn action(world: &mut World, id: u64) {
         }
         RUNTIME => {
             let m = world.resource::<Model>().unwrap();
-            if m.loading || m.chat.busy() || m.chat.uncertain {
+            if m.loading || m.creation_uncertain || m.chat.busy() || m.chat.uncertain {
                 return;
             }
             let session = world
@@ -1751,7 +1777,7 @@ fn action(world: &mut World, id: u64) {
             m.folder_refs.remove(&m.document);
         }
         SEND => {
-            if world.has::<Hidden>(ui.exchange.main) {
+            if world.has::<Hidden>(ui.exchange.main) || !chat_transport_available(world) {
                 return;
             }
             let session = world
@@ -1848,7 +1874,7 @@ fn composer_file_drops(world: &mut World) {
 }
 fn admit_composer_files(world: &mut World, files: Vec<std::path::PathBuf>) {
     let m = world.resource::<Model>().unwrap();
-    if m.loading || m.chat.uncertain {
+    if m.loading || m.chat.uncertain || m.creation_uncertain || !chat_transport_available(world) {
         world.resource_mut::<Model>().unwrap().chat.status =
             "Wait for the conversation to finish connecting, then drop the files again.".into();
         return;
@@ -1896,8 +1922,11 @@ fn open_pending_runtime_picker(world: &mut World) {
 // Runtime choice also needs a server session, but never implies sending a draft.
 // Reuse the initial route, editor and selected mode rather than opening a new tab.
 fn create_initial_conversation(world: &mut World, runtime_picker: bool) {
+    if !chat_transport_available(world) {
+        return;
+    }
     let m = world.resource_mut::<Model>().unwrap();
-    if m.loading || m.commands.is_none() || m.requested_session.is_some() {
+    if m.loading || m.creation_uncertain || m.commands.is_none() || m.requested_session.is_some() {
         return;
     }
     m.pending_runtime_picker = runtime_picker;
@@ -1942,11 +1971,8 @@ pub(crate) fn ask_about(
     reference: Option<medousa_types::TurnResourceReference>,
 ) -> bool {
     use crate::surfaces::SurfaceId;
-    if let Some(owner) = crate::workshops::binding(world, surface)
-        && !crate::workshops::navigate_binding(world, SurfaceId::Chat, &owner.authority)
-    {
-        return false;
-    }
+    let project_owner = crate::workshops::binding(world, surface).map(|b| b.authority);
+    let previous = conversations::current(world);
     crate::surfaces::select(world, SurfaceId::Chat);
     if crate::surfaces::active(world) != SurfaceId::Chat {
         return false;
@@ -1959,9 +1985,9 @@ pub(crate) fn ask_about(
                 .and_then(|d| d.get(m.document))
                 .is_some_and(|d| d.text().trim().is_empty())
     };
-    if !fresh(world) {
-        conversations::workspace_new(world);
-        if !fresh(world) {
+    if project_owner.is_some() || !fresh(world) {
+        conversations::open_on(world, None, project_owner);
+        if conversations::current(world) == previous || !fresh(world) {
             return false;
         }
     }
@@ -2008,10 +2034,28 @@ pub(crate) fn composer_draft(world: &World) -> (String, Vec<medousa_types::TurnR
         .and_then(|d| d.get(m.document))
         .map(|d| d.text().to_owned())
         .unwrap_or_default();
-    (text, m.folder_refs.get(&m.document).cloned().unwrap_or_default())
+    (
+        text,
+        m.folder_refs.get(&m.document).cloned().unwrap_or_default(),
+    )
 }
 
+fn chat_transport_available(world: &World) -> bool {
+    world.resource::<crate::workshops::Workshops>().is_none()
+        || crate::workshops::chat_available(world, &world.resource::<Model>().unwrap().owner)
+}
+fn draft_owner_editable(m: &Model) -> bool {
+    !m.loading
+        && !m.chat.busy()
+        && !m.chat.uncertain
+        && !m.creation_uncertain
+        && m.chat.session().is_none()
+        && m.requested_session.is_none()
+}
 fn send_native(world: &mut World) {
+    if !chat_transport_available(world) {
+        return;
+    }
     let m = world.resource::<Model>().unwrap();
     if m.defaults_pending {
         return;
@@ -2109,6 +2153,7 @@ pub(crate) fn workshop_unavailable(world: &mut World) {
 }
 /// Called only when an exact saved connection has advertised its authority.
 pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
+    conversations::reconnect(world, owner);
     if crate::workshops::owner(world, None).as_deref() != Some(owner) {
         return;
     }
@@ -2117,7 +2162,8 @@ pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
     let defaults_pending = crate::workshops::chat_defaults(world, owner).is_none();
     let chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, owner);
     let model = world.resource_mut::<Model>().unwrap();
-    if model.owner.is_empty() && model.chat.session().is_none() {
+    if model.owner.is_empty() && model.chat.session().is_none() && model.requested_session.is_none()
+    {
         model.owner = owner.into();
         model.commands = commands;
         model.models = models;
@@ -2144,12 +2190,22 @@ pub(crate) fn workshop_catalog(
     owner: &str,
     models: Vec<(String, String)>,
     modes: Vec<(String, String, bool)>,
+) {
+    conversations::catalog(world, owner, models, modes);
+}
+pub(crate) fn workshop_history(
+    world: &mut World,
     rows: Vec<(String, String)>,
     summaries: Vec<medousa_types::SessionHistorySummary>,
     cursor: Option<String>,
 ) {
-    conversations::catalog(world, owner, models, modes, rows, cursor);
+    let m = world.resource_mut::<Model>().unwrap();
+    m.sessions = rows;
+    m.session_cursor = cursor;
     chat_sidebar::receive(world, summaries, false);
+}
+pub(crate) fn chat_history_source(world: &World) -> Option<String> {
+    chat_sidebar::source(world).map(str::to_owned)
 }
 pub(crate) fn chat_list_visible(world: &World) -> bool {
     world.resource::<Model>().is_some_and(|m| m.sidebar_open)
@@ -2246,6 +2302,10 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         }
         Update::Collaboration { session, result } => {
             collaboration::receive(world, &session, result);
+        }
+        Update::ChatListFailed { .. } => {
+            world.resource_mut::<Model>().unwrap().chat.status =
+                "Chat history unavailable. Retry the connection.".into();
         }
         Update::SessionFamily(_) | Update::SidebarSnapshot { .. } => {} // Applied only on the owning workshop catalog route.
         Update::SessionsPage {
@@ -2455,6 +2515,13 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         }
         Update::Failure(message) => {
             let m = world.resource_mut::<Model>().unwrap();
+            if m.loading
+                && m.chat.session().is_none()
+                && m.requested_session.is_none()
+                && !m.owner.is_empty()
+            {
+                m.creation_uncertain = true;
+            }
             m.chat.fail(message);
             m.loading = false;
             m.pending_draft = None;
@@ -2559,6 +2626,7 @@ fn sync(world: &mut World) {
     }
     // Borrow presentation data, temporarily moving only the core adapter. RNDR
     // World deliberately has no resource removal API. No parallel state owner.
+    let workshop_available = chat_transport_available(world);
     let (chat, loading, models, selected, sessions, modes, mode, depth, document, connected) = {
         let m = world.resource_mut::<Model>().unwrap();
         (
@@ -2617,11 +2685,21 @@ fn sync(world: &mut World) {
                 .collect::<Vec<_>>()
                 .join(", ")
         });
+    let owner = world.resource::<Model>().unwrap().owner.clone();
+    let owner_label = crate::workshops::source_label(world, &owner);
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let status = if is_chat && !workshop_available && !owner.is_empty() {
+        format!("{owner_label} unavailable · sending paused")
+    } else if is_chat && !workshop_available && crate::workshops::chat_source_count(world) > 1 {
+        "Select a chat destination to send".into()
+    } else {
+        m.chat.status.clone()
+    };
     world.get_mut::<Label>(ui.status).unwrap().text =
         if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
-            format!("{} · Attached: {refs}", m.chat.status)
+            format!("{status} · Attached: {refs}")
         } else {
-            m.chat.status.clone()
+            status
         };
     // A healthy connection needs no standing announcement; problems and
     // transient outcomes still appear in the footer.
@@ -2640,7 +2718,7 @@ fn sync(world: &mut World) {
             !m.loading && !m.chat.busy(),
         );
     }
-    if m.chat.status == "Connected" && !has_folder_refs {
+    if m.chat.status == "Connected" && workshop_available && !has_folder_refs {
         world.insert(ui.status, Hidden);
     } else {
         world.remove::<Hidden>(ui.status);
@@ -2748,6 +2826,8 @@ fn sync(world: &mut World) {
         .get(m.document)
         .unwrap();
     let send_enabled = available
+        && workshop_available
+        && !world.resource::<Model>().unwrap().creation_uncertain
         && !m.chat.uncertain
         && m.connected
         && (external || m.selected.is_some())
@@ -2834,15 +2914,50 @@ fn sync(world: &mut World) {
     } else {
         world.insert(stop.root, Hidden);
     }
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let multi = crate::workshops::chat_source_count(world) > 1;
+    let chosen_label = if owner.is_empty() {
+        "Choose workshop"
+    } else {
+        &owner_label
+    };
+    let editable = multi
+        && m.chat.session().is_none()
+        && draft_owner_editable(world.resource::<Model>().unwrap());
+    let title = format!(
+        "Lives on: {chosen_label}{}",
+        if editable { " ⌄" } else { "" }
+    );
+    let owner_button = button(world, ui.controls, CHAT_OWNER, &title, editable);
+    chat_sidebar::mark_owner_anchor(world, owner_button.root);
+    quiet_selector(world, owner_button.root, CHAT_OWNER, &title, editable, 185.);
+    let show_owner = is_chat && (multi || (m.chat.session().is_some() && !owner.is_empty()));
+    if show_owner {
+        world.remove::<Hidden>(owner_button.root);
+    } else {
+        world.insert(owner_button.root, Hidden);
+        world.remove::<CompactDropped>(owner_button.root);
+    }
+    let retry = button(world, ui.footer, CHAT_OWNER_RETRY, "Retry workshop", true);
+    if is_chat && !workshop_available && !owner.is_empty() {
+        world.remove::<Hidden>(retry.root);
+    } else {
+        world.insert(retry.root, Hidden);
+    }
     let selected_session = m.chat.session();
+    let can_page = if world.resource::<crate::workshops::Workshops>().is_some() {
+        crate::workshops::can_page(world, chat_sidebar::source(world))
+    } else {
+        world.resource::<Model>().unwrap().session_cursor.is_some()
+    };
     let more = button(
         world,
         world.get::<Parent>(ui.sessions).unwrap().entity,
         MORE,
         "Load more chats",
-        world.resource::<Model>().unwrap().session_cursor.is_some(),
+        can_page,
     );
-    if world.resource::<Model>().unwrap().session_cursor.is_some() {
+    if can_page {
         world.remove::<Hidden>(more.root);
     } else {
         world.insert(more.root, Hidden);

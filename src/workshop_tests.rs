@@ -93,8 +93,7 @@ fn workshop_setup_visual_acceptance() {
         },
     );
     std::fs::create_dir_all(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/verification-inputs/native"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification-inputs/native"),
     )
     .unwrap();
     let mut exporter = rndr_render::Exporter::new().unwrap();
@@ -291,4 +290,196 @@ fn terminal_destination_has_independent_workshop_and_binding_epoch() {
             .authority,
         "authority-b"
     );
+}
+
+#[test]
+fn chat_destination_and_browse_filter_are_independent() {
+    let (mut app, dir, mut channels) = boot();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    let notes = workshops::binding(app.world(), SurfaceId::Notes);
+    let mut a = channels.remove(0);
+    let mut b = channels.remove(0);
+    action(app.world_mut(), NEW);
+    app.update();
+    assert_eq!(chat_history_source(app.world()), None);
+    let doc = app.world().resource::<Model>().unwrap().document;
+    let source = app
+        .world_mut()
+        .resource_mut::<SourceDocuments>()
+        .unwrap()
+        .get_mut(doc)
+        .unwrap();
+    source
+        .commit(rndr_core::editing::SourceBatch {
+            document: doc,
+            base: source.revision(),
+            origin: rndr_core::editing::EditOrigin::Host(99),
+            changes: vec![rndr_core::editing::SourceChange {
+                range: 0..0,
+                replacement: "Keep this draft".into(),
+            }],
+        })
+        .unwrap();
+    action(app.world_mut(), CHAT_OWNER);
+    chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-b"));
+    app.update();
+    action(app.world_mut(), CHAT_SOURCE);
+    chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-a"));
+    app.update();
+    assert_eq!(
+        chat_history_source(app.world()).as_deref(),
+        Some("authority-a")
+    );
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "authority-b"
+    );
+    assert_eq!(app.world().resource::<Model>().unwrap().document, doc);
+    assert_eq!(workshops::binding(app.world(), SurfaceId::Notes), notes);
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    let saved =
+        crate::source_preferences::Preferences::read(&dir.path().join("sources.json")).unwrap();
+    assert_eq!(saved.new_chat.as_deref(), Some("authority-b"));
+    drop(b);
+    app.update();
+    assert!(!chat_transport_available(app.world()));
+    action(app.world_mut(), SEND);
+    assert!(a.try_recv().is_err());
+    assert_eq!(
+        app.world()
+            .resource::<SourceDocuments>()
+            .unwrap()
+            .get(doc)
+            .unwrap()
+            .text(),
+        "Keep this draft"
+    );
+    let mut b = workshops::recover_fixture(app.world_mut(), "authority-b");
+    create_initial_conversation(app.world_mut(), false);
+    let creation = b.try_recv().unwrap();
+    assert!(matches!(
+        creation.command,
+        Command::New | Command::NewWithMode(_)
+    ));
+    let key = qualify("authority-b", "created");
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: creation.generation,
+            update: Update::History(key.clone(), "New chat".into(), vec![], None),
+        },
+    );
+    conversations::choose_draft_owner(app.world_mut(), "authority-a");
+    let m = app.world().resource::<Model>().unwrap();
+    assert_eq!(m.chat.session(), Some(key.as_str()));
+    assert_eq!(m.owner, "authority-b");
+}
+
+#[test]
+fn history_fences_same_query_and_keeps_other_source_after_failure() {
+    let (mut app, _dir, mut channels) = boot();
+    let mut a = channels.remove(0);
+    let mut b = channels.remove(0);
+    for query in ["same", "different", "same"] {
+        workshops::dispatch_list(app.world_mut(), query.into(), false);
+    }
+    let old = a.try_recv().unwrap();
+    let _ = a.try_recv().unwrap();
+    let new = a.try_recv().unwrap();
+    let _ = b.try_recv().unwrap();
+    let _ = b.try_recv().unwrap();
+    let b = b.try_recv().unwrap();
+    let page = |generation, owner: &str, day| {
+        let session_id = qualify(owner, "s");
+        let summary = serde_json::from_value(serde_json::json!({
+            "session_id": session_id, "display_name": "Same title", "preview": "", "turns": 1,
+            "verification_runs": 0, "last_timestamp": format!("2026-12-{day:02}T00:00:00Z")
+        }))
+        .unwrap();
+        Reply {
+            generation,
+            update: Update::SessionsPage {
+                query: "same".into(),
+                rows: vec![(session_id, "Same title".into())],
+                summaries: vec![summary],
+                cursor: Some("next".into()),
+                append: false,
+            },
+        }
+    };
+    apply_reply(app.world_mut(), page(b.generation, "authority-b", 4));
+    apply_reply(app.world_mut(), page(new.generation, "authority-a", 7));
+    apply_reply(app.world_mut(), page(old.generation, "authority-a", 1));
+    assert_eq!(
+        app.world()
+            .resource::<Model>()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|r| r.0.clone())
+            .collect::<Vec<_>>(),
+        vec![qualify("authority-a", "s"), qualify("authority-b", "s")]
+    );
+    workshops::dispatch_list(app.world_mut(), "same".into(), false);
+    let retry = a.try_recv().unwrap();
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: retry.generation,
+            update: Update::ChatListFailed {
+                query: "same".into(),
+                revision: None,
+            },
+        },
+    );
+    assert_eq!(
+        workshops::missing_history(app.world(), None),
+        vec!["Studio"]
+    );
+    assert!(!workshops::can_page(app.world(), Some("authority-b"))); // refresh outstanding
+    assert!(
+        app.world()
+            .resource::<Model>()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|r| r.0 == qualify("authority-b", "s"))
+    );
+    assert!(!workshops::chat_available(app.world(), "authority-a"));
+    assert!(workshops::chat_available(app.world(), "authority-b"));
+}
+
+#[test]
+#[ignore = "Offscreen GPU native Chat smoke"]
+fn multi_workshop_chat_visual_smoke() {
+    let (mut app, _dir, mut channels) = boot();
+    let engine: std::sync::Arc<dyn TextEngine> =
+        std::sync::Arc::new(rndr_render::ParleyText::new());
+    app.world_mut().insert_resource(engine);
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let output =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification-inputs/native");
+    std::fs::create_dir_all(&output).unwrap();
+    for (name, offline) in [("all", false), ("partial", true)] {
+        if offline {
+            drop(channels.pop());
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        let (_, frame) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, 1280, 900, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            output.join(format!("multi-workshop-chat-{name}.png")),
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
 }

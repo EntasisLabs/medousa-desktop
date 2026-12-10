@@ -64,7 +64,7 @@ fn id(route: u64) -> String {
 fn route(id: &str) -> Option<u64> {
     id.strip_prefix("chat-")?.parse().ok()
 }
-fn current(world: &World) -> u64 {
+pub(super) fn current(world: &World) -> u64 {
     world.resource::<Model>().unwrap().generation
 }
 fn shared(ui: Ui) -> Shared {
@@ -251,7 +251,13 @@ pub(crate) fn workspace_focus(world: &mut World, route: u64) -> bool {
     current(world) == route
 }
 pub(crate) fn workspace_new(world: &mut World) {
-    open(world, None);
+    let m = world.resource::<Model>().unwrap();
+    let destination = m
+        .chat
+        .session()
+        .filter(|session| chat_context::has_project(world, session))
+        .map(|_| m.owner.clone());
+    open_on(world, None, destination);
 }
 /// Visibility and parent ownership remain with the mixed workspace coordinator.
 pub(crate) fn workspace_show(world: &mut World, routes: &[u64]) {
@@ -490,7 +496,8 @@ pub(super) fn navigate(world: &mut World, action: u64) {
             world.resource_mut::<Model>().unwrap().loading = true;
             dispatch(world, Command::Open(s));
         } else {
-            dispatch(world, Command::List(String::new()));
+            let query = world.resource::<Model>().unwrap().search_query.clone();
+            dispatch(world, Command::List(query));
         }
     } else {
         let session = if action == NEW {
@@ -506,10 +513,17 @@ pub(super) fn navigate(world: &mut World, action: u64) {
         if action != NEW && session.is_none() {
             return;
         }
-        open(world, session);
+        if session.is_none() {
+            workspace_new(world);
+        } else {
+            open(world, session);
+        }
     }
 }
 pub(super) fn open(world: &mut World, session: Option<String>) {
+    open_on(world, session, None);
+}
+pub(super) fn open_on(world: &mut World, session: Option<String>, destination: Option<String>) {
     if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Bots
         && !session
             .as_deref()
@@ -579,17 +593,16 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
     }
     let m = world.resource::<Model>().unwrap();
     if world.resource::<crate::workshops::Workshops>().is_some() {
-        let Some(owner) = crate::workshops::owner(world, session.as_deref()) else {
+        if let Some(owner) =
+            destination.or_else(|| crate::workshops::owner(world, session.as_deref()))
+        {
+            configure_owner(world, &mut next, &owner);
+        } else if session.is_some() {
+            world
+                .resource_mut::<SourceDocuments>()
+                .unwrap()
+                .close(document);
             return;
-        };
-        next.owner = owner.clone();
-        next.commands = crate::workshops::commands(world, &owner);
-        (next.models, next.modes) = crate::workshops::catalog(world, &owner);
-        next.selected = (!next.models.is_empty()).then_some(0);
-        next.chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, &owner);
-        next.defaults_pending = crate::workshops::chat_defaults(world, &owner).is_none();
-        if let Some(defaults) = crate::workshops::chat_defaults(world, &owner) {
-            apply_defaults(&mut next, defaults);
         }
     } else {
         next.owner = m.owner.clone();
@@ -610,8 +623,14 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
     world.resource_mut::<Deck>().unwrap().next += 1;
     next.generation = r;
     next.requested_session = session.clone();
-    next.loading = true;
-    next.chat.status = "Loading conversation…".into();
+    let draft = session.is_none() && world.resource::<crate::workshops::Workshops>().is_some();
+    next.loading = !draft;
+    next.chat.status = if draft {
+        "Connected"
+    } else {
+        "Loading conversation…"
+    }
+    .into();
     let model = std::mem::replace(world.resource_mut::<Model>().unwrap(), next);
     let old = model.generation;
     let parent = world.resource::<Deck>().unwrap().bodies[0];
@@ -623,8 +642,101 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
         .parked
         .insert(old, Parked { model, ui });
     world.insert(ui.content, Hidden);
-    dispatch(world, session.map(Command::Open).unwrap_or(Command::New));
+    if draft {
+        register(world);
+    } else {
+        dispatch(world, session.map(Command::Open).unwrap_or(Command::New));
+        if world
+            .resource::<Model>()
+            .unwrap()
+            .requested_session
+            .is_some()
+        {
+            register(world);
+        }
+    }
     world.resource_mut::<Focus>().unwrap().entity = None;
+}
+fn configure_owner(world: &World, m: &mut Model, owner: &str) {
+    m.owner = owner.into();
+    m.commands = crate::workshops::commands(world, owner);
+    (m.models, m.modes) = crate::workshops::catalog(world, owner);
+    m.selected = (!m.models.is_empty()).then_some(0);
+    m.chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, owner);
+    m.defaults = crate::workshops::chat_defaults(world, owner);
+    m.defaults_pending = m.defaults.is_none();
+    m.mode = Some("assistant".into());
+    m.depth = 1;
+    m.model_chosen = false;
+    m.depth_chosen = false;
+    if let Some(defaults) = m.defaults.clone() {
+        apply_defaults(m, defaults);
+    }
+}
+pub(super) fn choose_draft_owner(world: &mut World, owner: &str) {
+    let m = world.resource::<Model>().unwrap();
+    if !draft_owner_editable(m)
+        || m.owner == owner
+        || !crate::workshops::owners(world).iter().any(|o| o == owner)
+    {
+        return;
+    }
+    // Only copy destination-dependent state. Preserve the mounted document,
+    // its revision, and route identity (including callbacks for parked chats).
+    let mut choice = Model::new(m.document);
+    configure_owner(world, &mut choice, owner);
+    let m = world.resource_mut::<Model>().unwrap();
+    m.owner = choice.owner;
+    m.commands = choice.commands;
+    m.models = choice.models;
+    m.modes = choice.modes;
+    m.selected = choice.selected;
+    m.defaults = choice.defaults;
+    m.defaults_pending = choice.defaults_pending;
+    m.chatgpt_catalog_known = choice.chatgpt_catalog_known;
+    m.model_chosen = false;
+    m.depth_chosen = false;
+    m.depth = choice.depth;
+    m.mode = choice.mode;
+    m.chat.status = "Connected".into();
+    crate::workshops::remember_chat_destination(world, owner);
+}
+pub(super) fn reconnect(world: &mut World, owner: &str) {
+    let commands = crate::workshops::commands(world, owner);
+    let m = world.resource_mut::<Model>().unwrap();
+    if m.owner == owner {
+        m.commands = commands.clone();
+    }
+    let routes: Vec<_> = world
+        .resource_mut::<Deck>()
+        .unwrap()
+        .parked
+        .iter_mut()
+        .filter_map(|(&r, p)| {
+            if p.model.owner == owner {
+                p.model.commands = commands.clone();
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let old = current(world);
+    for r in std::iter::once(old).chain(routes) {
+        swap(world, r);
+        let m = world.resource_mut::<Model>().unwrap();
+        if m.owner != owner {
+            continue;
+        }
+        if !m.loading
+            && m.chat.session().is_none()
+            && let Some(session) = m.requested_session.clone()
+        {
+            m.loading = true;
+            dispatch(world, Command::Open(session));
+        }
+    }
+    swap(world, old);
 }
 pub(super) fn defaults(world: &mut World, owner: &str, defaults: medousa_types::TuiDefaults) {
     let m = world.resource_mut::<Model>().unwrap();
@@ -670,35 +782,16 @@ pub(super) fn catalog(
     owner: &str,
     models: Vec<(String, String)>,
     modes: Vec<(String, String, bool)>,
-    rows: Vec<(String, String)>,
-    cursor: Option<String>,
 ) {
-    fn update(
-        m: &mut Model,
-        owner: &str,
-        models: &[(String, String)],
-        modes: &[(String, String, bool)],
-        rows: &[(String, String)],
-        cursor: &Option<String>,
-    ) {
-        m.sessions = rows.into();
-        m.session_cursor = cursor.clone();
-        m.sidebar_key.clear();
-        if m.owner == owner {
-            apply_models(m, models);
-            m.modes = modes.into();
+    let update = |m: &mut Model| {
+        if m.owner == owner && (m.models != models || m.modes != modes) {
+            apply_models(m, &models);
+            m.modes.clone_from(&modes);
         }
-    }
-    update(
-        world.resource_mut::<Model>().unwrap(),
-        owner,
-        &models,
-        &modes,
-        &rows,
-        &cursor,
-    );
+    };
+    update(world.resource_mut::<Model>().unwrap());
     for parked in world.resource_mut::<Deck>().unwrap().parked.values_mut() {
-        update(&mut parked.model, owner, &models, &modes, &rows, &cursor);
+        update(&mut parked.model);
     }
 }
 pub(super) fn remember_bot_session(world: &mut World, session: String) {
@@ -707,12 +800,17 @@ pub(super) fn remember_bot_session(world: &mut World, session: String) {
         .unwrap()
         .bot_sessions
         .insert(session.clone());
+    let routes: Vec<_> = workspace_items(world)
+        .into_iter()
+        .filter(|i| i.session.as_deref() == Some(&session))
+        .map(|i| id(i.route))
+        .collect();
     let tabs: Vec<_> = snapshot(world)
         .layout
         .tabs
         .iter()
         .filter_map(|tab| match tab {
-            ShellTab::Chat { id, session_id, .. } if session_id == &session => Some(id.clone()),
+            ShellTab::Chat { id, .. } if routes.contains(id) => Some(id.clone()),
             _ => None,
         })
         .collect();
@@ -774,17 +872,21 @@ fn register(world: &mut World) {
         return;
     }
     let m = world.resource::<Model>().unwrap();
-    let Some(session) = m.chat.session().map(str::to_owned) else {
-        return;
-    };
+    let r = current(world);
+    let session = m
+        .chat
+        .session()
+        .map(str::to_owned)
+        .or_else(|| m.requested_session.clone());
+    let draft = session.is_none();
+    let session = session.unwrap_or_else(|| format!("pending:{r}"));
     let title = m
         .sessions
         .iter()
         .find(|x| x.0 == session)
         .map(|x| x.1.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "Untitled chat".into());
-    let r = current(world);
+        .unwrap_or_else(|| if draft { "New chat" } else { "Untitled chat" }.into());
     let snap = snapshot(world);
     if !snap.layout.tabs.iter().any(|t| t.id() == id(r)) {
         command(

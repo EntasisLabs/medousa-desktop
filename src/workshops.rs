@@ -46,6 +46,9 @@ const CONNECT: u64 = 0x5753_1000;
 const START: u64 = 0x5753_2000;
 #[derive(Default, Clone)]
 struct Catalog {
+    page_query: String,
+    page_request: Option<u64>,
+    history_failed: bool,
     sidebar_checked: Option<std::time::Instant>,
     sidebar_pending: bool,
     sidebar_revision: u64,
@@ -63,6 +66,7 @@ struct Entry {
     owner: Option<String>,
     status: String,
     connecting: bool,
+    ready: bool,
     catalog_route: u64,
 }
 pub struct Workshops {
@@ -83,6 +87,7 @@ pub struct Workshops {
     _backend_feed: feed::Feed<Reply>,
     _setup_feed: feed::Feed<Setup>,
     query: String,
+    next_page_request: u64,
     preferences: crate::source_preferences::Store,
     aliases: HashMap<String, String>,
 }
@@ -181,6 +186,7 @@ pub(crate) fn install_fixture(
             owner: Some((*owner).into()),
             status: "Fixture".into(),
             connecting: false,
+            ready: true,
             catalog_route: u64::MAX - i as u64,
         });
         let (tx, rx) = mpsc::unbounded_channel();
@@ -204,6 +210,7 @@ pub(crate) fn install_fixture(
         _backend_feed: backend_feed,
         _setup_feed: setup_feed,
         query: String::new(),
+        next_page_request: 1 << 63,
         preferences: crate::source_preferences::Store::new(path, None),
         aliases: HashMap::new(),
     });
@@ -307,6 +314,7 @@ fn restore(w: &mut World, path: std::path::PathBuf, registry: Result<WorkshopReg
         _backend_feed: backend_feed,
         _setup_feed: setup_feed,
         query: String::new(),
+        next_page_request: 1 << 63,
         preferences: crate::source_preferences::Store::new(path, error),
         aliases: prefs.aliases,
     });
@@ -371,6 +379,7 @@ fn load_registry(w: &mut World, result: Result<WorkshopRegistry, String>) {
                 saved,
                 status: "Not connected".into(),
                 connecting: false,
+                ready: false,
                 catalog_route: u64::MAX - n,
             });
         }
@@ -451,7 +460,12 @@ fn connect(w: &mut World, id: &str, start: bool) {
     let catalog_route = entry.catalog_route;
     let id = id.to_string();
     let expected_owner = entry.owner.clone();
-    let existing = entry.owner.as_ref().and_then(|o| s.clients.get(o)).cloned();
+    let existing = entry
+        .owner
+        .as_ref()
+        .filter(|o| s.commands.get(*o).is_some_and(|tx| !tx.is_closed()))
+        .and_then(|o| s.clients.get(o))
+        .cloned();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -681,35 +695,152 @@ pub(crate) fn navigate_binding(w: &mut World, surface: SurfaceId, owner: &str) -
     }
     true
 }
+/// Chat availability only; other surfaces keep their own connection contracts.
+pub(crate) fn chat_available(w: &World, owner: &str) -> bool {
+    w.resource::<Workshops>().is_some_and(|s| {
+        connected(s, owner) && !s.catalogs.get(owner).is_some_and(|c| c.history_failed)
+    })
+}
+fn connected(s: &Workshops, owner: &str) -> bool {
+    s.commands.get(owner).is_some_and(|tx| !tx.is_closed())
+        && s.entries
+            .iter()
+            .any(|e| e.ready && e.owner.as_deref() == Some(owner))
+}
+pub(crate) fn chat_source_count(w: &World) -> usize {
+    owners(w).len()
+        + w.resource::<Workshops>().map_or(0, |s| {
+            s.entries.iter().filter(|e| e.owner.is_none()).count()
+        })
+}
+pub(crate) fn missing_history(w: &World, filter: Option<&str>) -> Vec<String> {
+    let mut missing: Vec<_> = owners(w)
+        .into_iter()
+        .filter(|owner| filter.is_none_or(|f| f == owner) && !chat_available(w, owner))
+        .map(|owner| source_label(w, &owner))
+        .collect();
+    if filter.is_none()
+        && let Some(s) = w.resource::<Workshops>()
+    {
+        missing.extend(
+            s.entries
+                .iter()
+                .filter(|e| e.owner.is_none())
+                .map(|e| e.saved.label.clone()),
+        );
+    }
+    missing
+}
+pub(crate) fn retry_chat_sources(w: &mut World, filter: Option<&str>) {
+    let Some(s) = w.resource::<Workshops>() else {
+        return;
+    };
+    let ids: Vec<_> = s
+        .entries
+        .iter()
+        .filter(|e| {
+            !e.connecting
+                && match &e.owner {
+                    Some(owner) => filter.is_none_or(|f| f == owner) && !chat_available(w, owner),
+                    None => filter.is_none(),
+                }
+        })
+        .map(|e| e.saved.id.clone())
+        .collect();
+    for id in ids {
+        connect(w, &id, false);
+    }
+}
+pub(crate) fn remember_chat_destination(w: &mut World, owner: &str) {
+    if let Some(s) = w.resource_mut::<Workshops>() {
+        s.destination = Some(owner.into());
+        persist(w);
+        if let Some(t) = w.resource_mut::<Toolbar>() {
+            t.dirty = true;
+        }
+    }
+}
+pub(crate) fn can_page(w: &World, filter: Option<&str>) -> bool {
+    w.resource::<Workshops>().is_some_and(|s| {
+        s.catalogs.iter().any(|(owner, c)| {
+            filter.is_none_or(|f| f == owner)
+                && chat_available(w, owner)
+                && c.page_query == s.query
+                && c.page_request.is_none()
+                && c.cursor.is_some()
+        })
+    })
+}
 pub(crate) fn dispatch_list(w: &mut World, query: String, more: bool) -> bool {
+    let filter = more.then(|| crate::ui::chat_history_source(w)).flatten();
+    let owners = owners(w);
     let Some(s) = w.resource_mut::<Workshops>() else {
         return false;
     };
-    s.query = query.clone();
-    for entry in &s.entries {
-        let Some(owner) = &entry.owner else {
-            continue;
-        };
-        let Some(tx) = s.commands.get(owner) else {
-            continue;
-        };
-        let command = if more {
-            match s.catalogs.get(owner).and_then(|c| c.cursor.clone()) {
-                Some(cursor) => Command::More {
-                    query: query.clone(),
-                    cursor,
-                },
-                None => continue,
-            }
-        } else {
-            Command::List(query.clone())
-        };
-        let _ = tx.send(Request {
-            generation: entry.catalog_route,
-            command,
-        });
+    let query = query.trim().to_owned();
+    if !more {
+        s.query.clone_from(&query);
+    } else if query != s.query {
+        return true;
     }
+    for owner in owners {
+        if filter.as_ref().is_some_and(|f| f != &owner) {
+            continue;
+        }
+        request_page(s, &owner, more);
+    }
+    publish_history(w);
     true
+}
+fn request_page(s: &mut Workshops, owner: &str, more: bool) {
+    if !connected(s, owner) {
+        return;
+    }
+    let c = s.catalogs.entry(owner.into()).or_default();
+    let command = if more {
+        if c.history_failed || c.page_request.is_some() || c.page_query != s.query {
+            return;
+        }
+        let Some(cursor) = c.cursor.clone() else {
+            return;
+        };
+        Command::More {
+            query: s.query.clone(),
+            cursor,
+        }
+    } else {
+        Command::List(s.query.clone())
+    };
+    // Fences even A -> B -> A searches and repeated refreshes for the same query.
+    let generation = s.next_page_request;
+    s.next_page_request += 1;
+    c.page_request = Some(generation);
+    c.sidebar_revision = c.sidebar_revision.wrapping_add(1);
+    let _ = s.commands[owner].send(Request {
+        generation,
+        command,
+    });
+}
+fn publish_history(w: &mut World) {
+    let s = w.resource::<Workshops>().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut summaries = Vec::new();
+    let mut rows = Vec::new();
+    let mut cursor = false;
+    for owner in owners(w) {
+        let Some(c) = s.catalogs.get(&owner).filter(|c| c.page_query == s.query) else {
+            continue;
+        };
+        rows.extend(c.rows.iter().filter(|r| seen.insert(r.0.clone())).cloned());
+        summaries.extend(c.summaries.iter().cloned());
+        cursor |= c.cursor.is_some();
+    }
+    let dates: HashMap<_, _> = summaries
+        .iter()
+        .map(|r| (&r.session_id, r.last_timestamp))
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(dates.get(&r.0).copied().flatten()));
+    crate::ui::workshop_history(w, rows, summaries, cursor.then(|| "per-source".into()));
 }
 /// Catalogs are combined here, not by borrowing a focused conversation's client.
 pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
@@ -736,11 +867,16 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
     let Some(s) = w.resource::<Workshops>() else {
         return false;
     };
-    let owner = s
-        .entries
+    let page = s
+        .catalogs
         .iter()
-        .find(|e| e.catalog_route == reply.generation)
-        .and_then(|e| e.owner.clone());
+        .find(|(_, c)| c.page_request == Some(reply.generation));
+    let owner = page.map(|(owner, _)| owner.clone()).or_else(|| {
+        s.entries
+            .iter()
+            .find(|e| e.catalog_route == reply.generation)
+            .and_then(|e| e.owner.clone())
+    });
     let Some(owner) = owner else {
         return false;
     };
@@ -750,6 +886,7 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
     }
     let s = w.resource_mut::<Workshops>().unwrap();
     let c = s.catalogs.entry(owner.clone()).or_default();
+    let recovering = c.history_failed;
     match &reply.update {
         Update::SessionsPage {
             query,
@@ -758,9 +895,12 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
             cursor,
             append,
         } => {
+            c.page_request = None;
             if query != &s.query {
                 return true;
             }
+            c.page_query.clone_from(query);
+            c.history_failed = false;
             c.sidebar_revision = c.sidebar_revision.wrapping_add(1);
             c.sidebar_checked = Some(std::time::Instant::now());
             if !append {
@@ -787,6 +927,16 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
             }
             c.cursor = cursor.clone();
         }
+        Update::ChatListFailed { query, revision } => {
+            if revision.is_some() {
+                c.sidebar_pending = false;
+            } else {
+                c.page_request = None;
+            }
+            if query == &s.query && revision.is_none_or(|r| r == c.sidebar_revision) {
+                c.history_failed = true;
+            }
+        }
         Update::SidebarSnapshot {
             query,
             summaries,
@@ -796,6 +946,7 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
             if *revision != c.sidebar_revision || query != &s.query {
                 return true;
             }
+            c.history_failed = false;
             let fresh: HashMap<_, _> = summaries.iter().map(|r| (&r.session_id, r)).collect();
             let mut changed = false;
             for previous in &mut c.summaries {
@@ -817,7 +968,7 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
                     f.decision_children = 0;
                 }
             }
-            if !changed {
+            if !changed && !recovering {
                 return true;
             }
         }
@@ -843,27 +994,12 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
         }
         _ => return false,
     }
-    let mut seen = std::collections::HashSet::new();
-    let rows = s
-        .entries
-        .iter()
-        .filter_map(|e| e.owner.as_ref())
-        .filter_map(|o| s.catalogs.get(o))
-        .flat_map(|c| c.rows.clone())
-        .filter(|r| seen.insert(r.0.clone()))
-        .collect();
-    let summaries = s
-        .catalogs
-        .values()
-        .flat_map(|c| c.summaries.clone())
-        .collect();
-    let cursor = s
-        .catalogs
-        .values()
-        .any(|c| c.cursor.is_some())
-        .then(|| "per-source".into());
-    let models = catalog(w, &owner);
-    crate::ui::workshop_catalog(w, &owner, models.0, models.1, rows, summaries, cursor);
+    let (models, modes) = catalog(w, &owner);
+    crate::ui::workshop_catalog(w, &owner, models, modes);
+    publish_history(w);
+    if recovering && chat_available(w, &owner) {
+        crate::ui::workshop_ready(w, &owner);
+    }
     if let Some(defaults) = chat_defaults(w, &owner) {
         crate::ui::workshop_defaults(w, &owner, defaults);
     }
@@ -888,14 +1024,21 @@ pub fn tick(w: &mut World) {
     }
     if crate::ui::chat_list_visible(w) {
         let s = w.resource_mut::<Workshops>().unwrap();
+        let mut seen = std::collections::HashSet::new();
         for entry in &s.entries {
-            let Some(owner) = entry.owner.as_ref() else {
+            let Some(owner) = entry
+                .owner
+                .as_ref()
+                .filter(|o| entry.ready && seen.insert(*o))
+            else {
                 continue;
             };
             let (Some(c), Some(tx)) = (s.catalogs.get_mut(owner), s.commands.get(owner)) else {
                 continue;
             };
-            if c.sidebar_pending
+            if c.page_query != s.query
+                || c.page_request.is_some()
+                || c.sidebar_pending
                 || c.sidebar_checked
                     .is_some_and(|t| t.elapsed().as_secs() < 20)
                 || !c.summaries.iter().any(|r| r.sidebar.is_some())
@@ -930,8 +1073,9 @@ pub fn tick(w: &mut World) {
                 let duplicate = w
                     .resource::<Workshops>()
                     .unwrap()
-                    .clients
-                    .contains_key(&owner);
+                    .commands
+                    .get(&owner)
+                    .is_some_and(|tx| !tx.is_closed());
                 if !duplicate {
                     let aux = Auxiliary::start(client.clone(), w);
                     let s = w.resource_mut::<Workshops>().unwrap();
@@ -944,6 +1088,7 @@ pub fn tick(w: &mut World) {
                     e.connecting = false;
                     e.owner = Some(owner.clone());
                     e.status = "Connected".into();
+                    e.ready = true;
                 }
                 s.aliases.insert(id.clone(), owner.clone());
                 seed_defaults(w);
@@ -952,6 +1097,7 @@ pub fn tick(w: &mut World) {
                 {
                     bind_terminal(w, &owner);
                 }
+                request_page(w.resource_mut::<Workshops>().unwrap(), &owner, false);
                 persist(w);
                 crate::ui::workshop_ready(w, &owner);
             }
@@ -959,6 +1105,7 @@ pub fn tick(w: &mut World) {
                 let s = w.resource_mut::<Workshops>().unwrap();
                 if let Some(e) = s.entries.iter_mut().find(|e| e.saved.id == id) {
                     e.connecting = false;
+                    e.ready = false;
                     e.status = error;
                 }
                 let is_default = s
@@ -977,10 +1124,20 @@ pub fn tick(w: &mut World) {
                 let s = w.resource_mut::<Workshops>().unwrap();
                 if let Some(e) = s.entries.iter_mut().find(|e| e.saved.id == id) {
                     e.connecting = false;
+                    e.ready = result
+                        .as_ref()
+                        .is_ok_and(|owner| e.owner.as_ref() == Some(owner));
                     e.status=match result {Ok(owner) if e.owner.as_ref()==Some(&owner)=>"Connected".into(),Ok(_)=>"Authority changed. Existing items remain pinned; repair pairing before reconnecting.".into(),Err(e)=>e};
                 }
-                let query = s.query.clone();
-                dispatch_list(w, query, false);
+                if let Some(owner) = s
+                    .entries
+                    .iter()
+                    .find(|e| e.saved.id == id && e.ready)
+                    .and_then(|e| e.owner.clone())
+                {
+                    request_page(s, &owner, false);
+                    crate::ui::workshop_ready(w, &owner);
+                }
             }
             Setup::Paired(result) => {
                 if let Some(t) = w.resource_mut::<Toolbar>() {
@@ -1142,12 +1299,11 @@ fn chosen(w: &World, view: SurfaceId) -> Option<String> {
     }
 }
 /// Workshops that have said who they are, in saved order.
-fn owners(w: &World) -> Vec<String> {
+pub(crate) fn owners(w: &World) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     w.resource::<Workshops>()
-        .unwrap()
-        .entries
-        .iter()
+        .into_iter()
+        .flat_map(|s| &s.entries)
         .filter_map(|e| e.owner.clone())
         .filter(|o| seen.insert(o.clone()))
         .collect()
