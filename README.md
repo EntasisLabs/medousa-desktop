@@ -87,7 +87,9 @@ HTML previews use an ephemeral guest with an opaque origin, no workshop bridge,
 response-level CSP, and native navigation/permission denials. Unlike macOS,
 Linux hides the guest under overlapping app popups instead of compositing them
 above it. Browser downloads and file inputs are denied on Linux; no equivalent
-of the macOS confirmation flow is offered yet.
+of the macOS confirmation flow is offered yet. See the [Linux web compatibility
+notes](docs/linux-web-compatibility.md) for display, sandbox, and packaging
+verification and remaining gaps.
 
 ## License
 
