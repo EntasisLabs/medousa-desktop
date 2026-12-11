@@ -289,7 +289,6 @@ fn restore(w: &mut World, path: std::path::PathBuf, registry: Result<WorkshopReg
     for surface in [
         SurfaceId::Notes,
         SurfaceId::Code,
-        SurfaceId::Create,
         SurfaceId::Reviews,
         SurfaceId::Calendar,
         SurfaceId::Peers,
@@ -349,10 +348,12 @@ fn seed_defaults(w: &mut World) {
         return;
     };
     s.destination.get_or_insert_with(|| owner.clone());
-    for surface in VIEWS
-        .into_iter()
-        .filter(|v| !matches!(v, SurfaceId::Chat | SurfaceId::Artifacts))
-    {
+    for surface in VIEWS.into_iter().filter(|v| {
+        !matches!(
+            v,
+            SurfaceId::Chat | SurfaceId::Artifacts | SurfaceId::Create
+        )
+    }) {
         s.bindings
             .entry(surface)
             .or_insert_with(|| Binding::new(owner.clone()));
@@ -1616,8 +1617,9 @@ fn redraw(w: &mut World) {
         "Each view keeps its own workshop. Changing one leaves the others alone.",
     );
     for (i, (view, (shown, changeable))) in VIEWS.into_iter().zip(views).enumerate() {
-        if view == SurfaceId::Artifacts {
-            kit::fact(w, card, "Artifacts", "Browse workshops in Artifacts");
+        if matches!(view, SurfaceId::Artifacts | SurfaceId::Create) {
+            let title = format!("{view:?}");
+            kit::fact(w, card, &title, &format!("Browse workshops in {title}"));
             continue;
         }
         let name = if view == SurfaceId::Chat {

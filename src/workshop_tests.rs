@@ -333,27 +333,20 @@ fn colliding_chat_ids_keep_owners_replies_actions_and_offline_recovery_separate(
     admit(&mut app, ga, "Reply after reconnect");
 }
 #[test]
-fn vault_and_canvas_destinations_are_view_local_and_epoch_fenced() {
+fn create_browse_does_not_use_or_change_the_notes_binding() {
     let (mut app, _dir, _channels) = boot();
     choose(&mut app, SurfaceId::Notes, 0);
     let notes = workshops::binding(app.world(), SurfaceId::Notes).unwrap();
     assert_eq!(notes.authority, "authority-a");
-    choose(&mut app, SurfaceId::Create, 1);
-    let old = workshops::binding(app.world(), SurfaceId::Create).unwrap();
-    assert_eq!(old.authority, "authority-b");
-    assert_eq!(
-        workshops::binding(app.world(), SurfaceId::Notes).unwrap(),
-        notes
-    );
-    choose(&mut app, SurfaceId::Create, 0);
-    let now = workshops::binding(app.world(), SurfaceId::Create).unwrap();
-    assert_eq!(now.authority, "authority-a");
-    assert!(!now.accepts(&old));
+    crate::surfaces::select(app.world_mut(), SurfaceId::Create);
+    app.update();
+    assert!(workshops::binding(app.world(), SurfaceId::Create).is_none());
     assert_eq!(
         workshops::binding(app.world(), SurfaceId::Notes).unwrap(),
         notes
     );
 }
+
 #[test]
 fn saved_settings_defaults_reach_next_chat_without_restart() {
     let (mut app, _dir, _channels) = boot();

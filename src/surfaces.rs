@@ -75,7 +75,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
     let safe = initial
         || match target {
             SurfaceId::Notes => crate::notes::can_rebind(world),
-            SurfaceId::Create => crate::create::can_rebind(world),
             SurfaceId::Reviews => crate::reviews::can_rebind(world),
             SurfaceId::Code => crate::code::can_rebind(world),
             SurfaceId::Terminal => crate::terminal::can_rebind(world),
@@ -88,7 +87,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
     if !matches!(
         target,
         SurfaceId::Notes
-            | SurfaceId::Create
             | SurfaceId::Reviews
             | SurfaceId::Code
             | SurfaceId::Terminal
@@ -105,11 +103,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
         SurfaceId::Notes => {
             crate::notes::mount(world, root);
             crate::notes::activate(world);
-        }
-        SurfaceId::Create => {
-            crate::create::reset_source(world);
-            crate::create::mount(world, root);
-            crate::create::activate(world);
         }
         SurfaceId::Reviews => {
             crate::reviews::mount(world, root);

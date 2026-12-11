@@ -304,6 +304,18 @@ pub fn dispatch(world: &mut World) {
             );
         }
     }
+    // Create's editor and sidebar address saved authorities directly, including
+    // failed dispatch when all workshops are offline, not the current view scope.
+    for c in crate::create::take_dispatch_commands(world) {
+        let (owner, route) = c.target();
+        let sent = browse_route(world, owner, route)
+            .is_some_and(|aux| aux.tx.send((None, Command::Create(c.clone()))).is_ok());
+        if sent {
+            crate::create::dispatched(world, c);
+        } else {
+            crate::create::undelivered(world, c);
+        }
+    }
     // Preview lifetime is a UI concern, including when every source is offline.
     crate::artifact_preview::tick(world);
     if world
@@ -337,15 +349,6 @@ pub fn dispatch(world: &mut World) {
         })
         .into_iter()
         .map(Command::Settings),
-    )
-    .chain(
-        (if available(world, crate::surfaces::SurfaceId::Create) {
-            crate::create::take_commands(world)
-        } else {
-            vec![]
-        })
-        .into_iter()
-        .map(Command::Create),
     )
     .chain(
         (if available(world, crate::surfaces::SurfaceId::Peers) {
@@ -449,14 +452,7 @@ pub fn dispatch(world: &mut World) {
     .collect::<Vec<_>>();
     for command in commands {
         if let Command::Library(c) = command {
-            let aux = if let Some(s) = world.resource::<crate::workshops::Workshops>() {
-                crate::workshops::browse_auxiliary(s, c.owner())
-            } else if c.owner().is_empty() {
-                world.resource::<Auxiliary>()
-            } else {
-                None
-            };
-            if let Some(aux) = aux.filter(|aux| aux.route() == Some(c.route())) {
+            if let Some(aux) = browse_route(world, c.owner(), Some(c.route())) {
                 match aux.tx.send((None, Command::Library(c))) {
                     Ok(()) => continue,
                     Err(e) => {
@@ -473,6 +469,17 @@ pub fn dispatch(world: &mut World) {
             send(world, command);
         }
     }
+}
+fn browse_route<'a>(world: &'a World, owner: &str, route: Option<u64>) -> Option<&'a Auxiliary> {
+    let route = route?;
+    let aux = if let Some(s) = world.resource::<crate::workshops::Workshops>() {
+        crate::workshops::browse_auxiliary(s, owner)
+    } else if owner.is_empty() {
+        world.resource::<Auxiliary>()
+    } else {
+        None
+    }?;
+    (aux.route() == Some(route)).then_some(aux)
 }
 /// Capture one session owner or one view's immutable binding for this request.
 pub(crate) fn send(world: &World, mut command: Command) {
@@ -491,7 +498,6 @@ pub(crate) fn send(world: &World, mut command: Command) {
         }
         let view = match &command {
             Command::Note(_) => Some(V::Notes),
-            Command::Create(_) => Some(V::Create),
             Command::Code(_) => Some(V::Code),
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),

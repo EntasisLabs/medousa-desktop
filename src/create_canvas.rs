@@ -756,9 +756,12 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     else {
         return;
     };
+    let owner = s.open.as_ref().map(|key| key.owner.as_str()).unwrap_or("");
+    let label = s.label(owner).to_owned();
+    let online = s.route(owner).is_some();
     let c = &s.chrome;
     let signature = format!(
-        "{n:?}|{}{}{}|{}|{:?}|{}|{}",
+        "{n:?}|{label}|{online}|{}{}{}|{}|{:?}|{}|{}",
         c.palette_open,
         c.shapes_open,
         c.details_open,
@@ -776,7 +779,12 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     let root = s.chrome.title;
     draw(w, s, root, |d| {
         d.icon(Icon::Layers, "Layers", Do::Details, on(details_open), true);
-        d.word(&n.title, Do::Project, Look::Plain, true);
+        let title = if label.is_empty() {
+            n.title.clone()
+        } else {
+            format!("{} · {label}", n.title)
+        };
+        d.word(&title, Do::Project, Look::Plain, true);
     });
     let (saving, stalled) = s.status;
     let mut note = hint(&n);
@@ -794,11 +802,14 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     s.chrome.noted = !note.is_empty();
     let root = s.chrome.notice;
     let message = s.message.clone();
-    show(w, root, stalled || !message.is_empty());
+    show(w, root, stalled || !online || !message.is_empty());
     draw(w, s, root, |d| {
-        let text = match stalled {
-            true => "Not saved. Your edits are kept here.",
-            false => &message,
+        let text = if stalled {
+            "Not saved. Your edits are kept here."
+        } else if !online {
+            "Canvas workshop unavailable. Edits stay with this canvas."
+        } else {
+            &message
         };
         let e = d.caption("notice", text);
         let wide = visual::FitLabel {
@@ -809,9 +820,9 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         };
         d.w.insert(e, wide);
         d.w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Wrap;
-        if stalled || d.s.creating.is_some() {
-            d.word("Retry", Do::Retry, Look::Plain, true);
-        } else {
+        if stalled {
+            d.word("Retry save", Do::Retry, Look::Plain, online);
+        } else if online && d.s.creating.is_none() {
             d.icon(Icon::X, "Dismiss", Do::Dismiss, Look::Plain, true);
         }
     });
@@ -1196,9 +1207,7 @@ pub(super) fn place(w: &mut World, s: &mut State) {
     if let Some(v) = w.resource_mut::<CanvasView>() {
         v.minimap = overview;
     }
-    let open = w
-        .resource::<CanvasView>()
-        .is_some_and(|v| s.open.as_deref() == Some(v.editor.document_id()));
+    let open = s.editor_loaded(w);
     if open && s.chrome.fit && w.get::<Rect>(s.slot).is_some_and(|r| r.w > 0.) {
         s.chrome.fit = false;
         let to = fitted(w, s, false);
@@ -1389,6 +1398,9 @@ fn align_menu(w: &World) -> Menu {
 }
 
 pub(super) fn run(w: &mut World, s: &mut State, a: Do) {
+    if !s.editor_loaded(w) {
+        return;
+    }
     // After a click the keys are the canvas's again; a keyboard user keeps
     // their place.
     let clicked = w.resource::<FocusVisible>().is_some_and(|v| !v.0);
@@ -1427,10 +1439,27 @@ pub(super) fn run(w: &mut World, s: &mut State, a: Do) {
             if let Some(session) = s.ask.view.as_ref().map(|v| v.session.clone())
                 && !session.is_empty()
             {
-                crate::ui::open_conversation(w, session);
+                if let Some(key) = &s.open {
+                    if key.owner.is_empty() {
+                        crate::ui::open_conversation(w, session);
+                    } else if s.route(&key.owner).is_some() {
+                        crate::ui::open_conversation(
+                            w,
+                            crate::routing::qualify(&key.owner, &session),
+                        );
+                    }
+                }
             }
         }
-        Do::Retry => retry(w, s),
+        Do::Retry => {
+            if s.open
+                .as_ref()
+                .is_some_and(|key| s.route(&key.owner).is_some())
+                && let Some(v) = w.resource_mut::<CanvasView>()
+            {
+                v.editor.retry();
+            }
+        }
         Do::Dismiss => {
             s.message.clear();
             s.redraw = true;

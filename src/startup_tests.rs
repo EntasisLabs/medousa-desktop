@@ -309,12 +309,8 @@ fn persisted_view_preferences_override_migration_seed_without_changing_existing_
             .authority,
         "owner-notes"
     );
-    assert_eq!(
-        workshops::binding(app.world(), SurfaceId::Create)
-            .unwrap()
-            .authority,
-        "owner-studio"
-    );
+    // A legacy single-source preference cannot restrict Create's All scope.
+    assert!(workshops::binding(app.world(), SurfaceId::Create).is_none());
     assert_eq!(
         workshops::owner(app.world(), Some(&key("owner-retained"))).as_deref(),
         Some("owner-retained")

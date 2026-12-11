@@ -2,6 +2,10 @@
 //! RNDR's canvas editor edits a remote session of one, so strokes and moves
 //! show at once while the worker saves them in order. Scenes are the same
 //! `medousa-create` v3 JSON medousa-home reads, so both shells edit one file.
+use crate::{
+    sidebar_sources as sidebar,
+    workshops::{self, BrowseSource},
+};
 use medousa_sdk::MedousaClient;
 use medousa_types::{
     CreativeAssetData, CreativeCreateRequest, CreativeHistoryRequest, CreativeListQuery,
@@ -31,6 +35,37 @@ const SLOT: u64 = 0x4352_0001;
 /// How often an idle open project is re-read for edits made elsewhere
 /// (medousa-home, another window, or Medousa accepting a proposal).
 const POLL: std::time::Duration = std::time::Duration::from_secs(4);
+/// The daemon pages in id order, not recency order. Read the full catalog
+/// before presenting or searching a snapshot; each request may return at most 100.
+async fn list_projects(client: &MedousaClient) -> Result<CreativeListResponse, CanvasError> {
+    let api = client.creative();
+    let mut cursor = None;
+    let mut projects = Vec::new();
+    loop {
+        let page = api
+            .list(&CreativeListQuery {
+                cursor: cursor.clone(),
+                limit: Some(100),
+            })
+            .await
+            .map_err(canvas_error)?;
+        projects.extend(page.projects);
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        if cursor.as_ref().is_some_and(|previous| previous >= &next) {
+            return Err(CanvasError::Storage(
+                "Canvas list cursor did not advance".into(),
+            ));
+        }
+        cursor = Some(next);
+    }
+    Ok(CreativeListResponse {
+        projects,
+        next_cursor: None,
+    })
+}
+
 /// medousa-home's import limit.
 const MAX_IMAGE: u64 = 25 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0x4352_1000);
@@ -147,6 +182,9 @@ fn uuid() -> String {
 #[derive(Clone, Debug)]
 pub struct Command {
     serial: u64,
+    owner: String,
+    route: Option<u64>,
+    editor_epoch: Option<u64>,
     kind: Kind,
 }
 #[derive(Clone, Debug)]
@@ -193,10 +231,50 @@ pub struct Imported {
     document: Mutation,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProjectKey {
+    owner: String,
+    id: String,
+}
+impl ProjectKey {
+    fn new(owner: &str, id: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            id: id.into(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+struct Project {
+    owner: String,
+    summary: CreativeProjectSummary,
+}
+impl Project {
+    fn key(&self) -> ProjectKey {
+        ProjectKey::new(&self.owner, &self.id)
+    }
+}
+impl std::ops::Deref for Project {
+    type Target = CreativeProjectSummary;
+    fn deref(&self) -> &Self::Target {
+        &self.summary
+    }
+}
+#[derive(Clone)]
+struct Creation {
+    owner: String,
+    label: String,
+    request: CreativeCreateRequest,
+    pending: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 enum Action {
-    Open(String),
+    Open(ProjectKey),
     New(Starter),
+    Scope,
+    Availability,
+    CancelCreation,
     /// The starters, under the New button.
     Starters,
     Refresh,
@@ -209,7 +287,14 @@ pub(crate) struct State {
     search: Entity,
     query: String,
     /// The New button.
-    new: u64,
+    new: (u64, Entity),
+    header: Entity,
+    scope: Option<String>,
+    sources: Vec<BrowseSource>,
+    failures: HashMap<String, String>,
+    /// Requests dispatched on particular workshop connections.
+    inflight: HashMap<u64, Command>,
+    create_denied: HashMap<String, u64>,
     list_body: Entity,
     /// What the sidebar and landing last drew.
     shown: String,
@@ -219,11 +304,12 @@ pub(crate) struct State {
     empty: Entity,
     slot: Entity,
     chrome: canvas::Chrome,
-    projects: Vec<CreativeProjectSummary>,
-    open: Option<String>,
+    projects: Vec<Project>,
+    open: Option<ProjectKey>,
+    editor_epoch: u64,
     queue: Vec<Command>,
-    list: Option<u64>,
-    creating: Option<(u64, CreativeCreateRequest)>,
+    lists: HashMap<String, u64>,
+    creating: Option<Creation>,
     opening: Option<u64>,
     /// Asset ids already asked for in the open project, and their textures.
     assets: HashSet<String>,
@@ -281,6 +367,12 @@ pub fn mount(w: &mut World, parent: Entity) {
         search: parts.search,
         query: String::new(),
         new: parts.new,
+        header: parts.header,
+        scope: None,
+        sources: workshops::browse_sources(w),
+        failures: HashMap::new(),
+        inflight: HashMap::new(),
+        create_denied: HashMap::new(),
         list_body: parts.list,
         shown: String::new(),
         rename: None,
@@ -290,12 +382,13 @@ pub fn mount(w: &mut World, parent: Entity) {
         chrome: parts.chrome,
         projects: vec![],
         open: None,
+        editor_epoch: 0,
         queue: vec![],
-        list: None,
+        lists: HashMap::new(),
         creating: None,
         opening: None,
         assets: HashSet::new(),
-        actions: HashMap::from([(parts.new, Action::Starters)]),
+        actions: HashMap::from([(parts.new.0, Action::Starters)]),
         message: String::new(),
         started: false,
         redraw: true,
@@ -308,52 +401,61 @@ pub fn mount(w: &mut World, parent: Entity) {
 }
 
 /// The canonical open canvas, without destination navigation chrome.
-pub(crate) fn workspace_item(w: &World) -> Option<(String, Entity)> {
+pub(crate) fn workspace_item(w: &World) -> Option<(String, String, Entity)> {
     let s = state(w)?;
-    Some((s.open.clone()?, s.editor))
+    let key = s.open.as_ref()?;
+    s.editor_loaded(w)
+        .then(|| (key.owner.clone(), key.id.clone(), s.editor))
 }
-/// Create has one canonical canvas. Switching it must not abandon edits or requests.
-/// A successful return means the exact Get was accepted, not that it exists remotely.
-pub(crate) fn workspace_open(w: &mut World, document_id: &str) -> bool {
-    if document_id.is_empty() || state(w).is_none() {
+/// Workspace links have an exact owner, independent of the browse scope.
+pub(crate) fn workspace_open(w: &mut World, owner: &str, document_id: &str) -> bool {
+    if document_id.is_empty() {
         return false;
     }
-    if state(w).is_some_and(|s| s.open.as_deref() == Some(document_id)) {
-        return true;
-    }
-    if !can_rebind(w) {
-        return false;
-    }
-    with_state(w, |_, s| s.open(document_id.to_owned())).is_some()
+    let key = ProjectKey::new(owner, document_id);
+    let can_switch = can_rebind(w);
+    with_state(w, |w, s| {
+        s.observe_sources(w);
+        if s.open.as_ref() == Some(&key) {
+            return true;
+        }
+        if !can_switch || s.route(owner).is_none() {
+            return false;
+        }
+        s.open(w, key);
+        true
+    })
+    .unwrap_or(false)
 }
 pub fn activate(w: &mut World) {
-    if let Some(s) = state_mut(w) {
-        // Every return re-lists: projects may have been made or renamed in
-        // medousa-home meanwhile.
+    with_state(w, |w, s| {
+        s.observe_sources(w);
         s.started = true;
-        if s.list.is_none() {
-            s.refresh();
-        }
+        s.refresh();
         s.redraw = true;
-    }
+    });
 }
 
 pub(crate) fn can_rebind(w: &World) -> bool {
     can_deactivate(w)
         && w.resource::<CanvasView>()
             .is_none_or(|v| !v.editor.is_saving() && !v.editor.is_stalled())
-        && state(w).is_none_or(|s| {
-            s.creating.is_none()
-                && s.importing.is_none()
-                && !s.ask.sending()
-                && s.ask.pending.is_none()
-                && s.ask.decision.is_none()
-                && s.ask.draft.trim().is_empty()
-                && s.ask
-                    .field
-                    .and_then(|e| w.get::<Label>(e))
-                    .is_none_or(|l| l.text.trim().is_empty())
-        })
+        && state(w).is_none_or(|s| s.can_switch(w))
+}
+impl State {
+    fn can_switch(&self, w: &World) -> bool {
+        let s = self;
+        s.creating.as_ref().is_none_or(|c| c.pending.is_none())
+            && s.importing.is_none()
+            && !s.ask.sending()
+            && s.ask.pending.is_none()
+            && s.ask.decision.is_none()
+            && s.ask.draft.trim().is_empty()
+            && s.ask
+                .field
+                .and_then(|e| w.get::<Label>(e))
+                .is_none_or(|l| l.text.trim().is_empty())
+    }
 }
 pub fn can_deactivate(w: &World) -> bool {
     // A text node mid-edit commits on the next click; leaving would strand it.
@@ -362,26 +464,194 @@ pub fn can_deactivate(w: &World) -> bool {
 }
 
 impl State {
-    fn enqueue(&mut self, kind: Kind) -> u64 {
+    fn route(&self, owner: &str) -> Option<u64> {
+        self.sources
+            .iter()
+            .find(|s| s.owner.as_deref() == Some(owner))?
+            .route
+    }
+    // Connected saved owners are candidates. The daemon does not advertise its
+    // credential's effective ContentWrite grant; honor a known denial on this route.
+    fn can_create(&self, owner: &str) -> bool {
+        self.route(owner)
+            .is_some_and(|route| self.create_denied.get(owner) != Some(&route))
+    }
+    fn label<'a>(&'a self, owner: &'a str) -> &'a str {
+        self.sources
+            .iter()
+            .find(|s| s.owner.as_deref() == Some(owner))
+            .map_or(owner, |s| s.label.as_str())
+    }
+    fn single_owner(&self) -> Option<&str> {
+        match self.sources.as_slice() {
+            [source] => source.owner.as_deref(),
+            _ => None,
+        }
+    }
+    fn editor_loaded(&self, w: &World) -> bool {
+        self.opening.is_none()
+            && self.open.as_ref().is_some_and(|k| {
+                w.resource::<CanvasView>()
+                    .is_some_and(|v| v.editor.document_id() == k.id)
+            })
+    }
+    fn enqueue_for(&mut self, owner: String, editor_epoch: Option<u64>, kind: Kind) -> u64 {
         let serial = next();
-        self.queue.push(Command { serial, kind });
+        let route = self.route(&owner);
+        self.queue.push(Command {
+            serial,
+            owner,
+            route,
+            editor_epoch,
+            kind,
+        });
         serial
     }
-    fn refresh(&mut self) {
-        self.list = Some(self.enqueue(Kind::List));
+    fn enqueue(&mut self, kind: Kind) -> u64 {
+        let owner = self
+            .open
+            .as_ref()
+            .expect("editor command requires a canvas")
+            .owner
+            .clone();
+        self.enqueue_for(owner, Some(self.editor_epoch), kind)
     }
-    /// The project list follows what was saved.
-    fn saved(&mut self, m: &Mutation) {
+    fn list_owner(&mut self, owner: String, supersede: bool) {
+        if self.route(&owner).is_some() && (supersede || !self.lists.contains_key(&owner)) {
+            let serial = self.enqueue_for(owner.clone(), None, Kind::List);
+            self.lists.insert(owner, serial);
+        }
+    }
+    fn refresh(&mut self) {
+        let owners: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|source| sidebar::scope_contains(self.scope.as_deref(), source))
+            .filter_map(|source| source.owner.clone())
+            .collect();
+        for owner in owners {
+            self.list_owner(owner, false);
+        }
+    }
+    fn warning_details(&self) -> Vec<String> {
+        let mut details: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|source| sidebar::scope_contains(self.scope.as_deref(), source))
+            .filter_map(|source| {
+                let issue = if source.connecting {
+                    "Connecting…"
+                } else if source.route.is_none() {
+                    "Disconnected"
+                } else {
+                    self.failures.get(source.owner.as_ref()?)?.as_str()
+                };
+                Some(format!("{}: {issue}", source.label))
+            })
+            .collect();
+        if self.sources.is_empty() {
+            details.push("No saved workshops".into());
+        }
+        details
+    }
+    fn observe_sources(&mut self, w: &mut World) {
+        let sources = workshops::browse_sources(w);
+        if sources == self.sources {
+            return;
+        }
+        let before = std::mem::replace(&mut self.sources, sources);
+        let saved: HashSet<_> = self
+            .sources
+            .iter()
+            .filter_map(|source| source.owner.clone())
+            .collect();
+        self.projects.retain(|p| saved.contains(&p.owner));
+        self.failures.retain(|owner, _| saved.contains(owner));
+        let widened = self
+            .scope
+            .as_ref()
+            .is_some_and(|owner| !saved.contains(owner));
+        if widened {
+            self.scope = None;
+        }
+        let invalid: Vec<_> = self
+            .inflight
+            .values()
+            .filter(|c| self.route(&c.owner) != c.route)
+            .map(|c| c.serial)
+            .collect();
+        for serial in invalid {
+            let command = self.inflight.remove(&serial).unwrap();
+            apply_update(w, self, disconnected(command));
+        }
+        if self.started {
+            let arrived: Vec<_> = self
+                .sources
+                .iter()
+                .filter_map(|s| {
+                    let owner = s.owner.as_ref()?;
+                    let route = s.route?;
+                    (!before
+                        .iter()
+                        .any(|b| b.owner.as_ref() == Some(owner) && b.route == Some(route)))
+                    .then(|| owner.clone())
+                })
+                .collect();
+            for owner in arrived {
+                self.list_owner(owner, true);
+            }
+            if widened {
+                self.refresh();
+            }
+        }
+        if let Some(key) = self.open.as_ref()
+            && self.route(&key.owner).is_some()
+            && !before.iter().any(|s| {
+                s.owner.as_deref() == Some(&key.owner)
+                    && s.route.is_some()
+                    && s.route == self.route(&key.owner)
+            })
+        {
+            self.assets.clear();
+            self.polled = std::time::Instant::now() - POLL;
+            if self.editor_loaded(w) {
+                ask::refresh(w, self);
+            }
+        }
+        self.redraw = true;
+        self.chrome.redraw();
+    }
+    /// The catalog follows authoritative saves, regardless of the browse scope.
+    fn saved(&mut self, owner: &str, m: &Mutation) {
         let d = &m.document;
-        if let Some(p) = self.projects.iter_mut().find(|p| p.id == d.id) {
-            (p.title, p.updated_at) = (d.title.clone(), d.updated_at.clone());
-            (p.revision, p.pinned) = (d.revision, d.pinned);
+        if let Some(p) = self
+            .projects
+            .iter_mut()
+            .find(|p| p.owner == owner && p.id == d.id)
+            && p.revision <= d.revision
+        {
+            (p.summary.title, p.summary.updated_at) = (d.title.clone(), d.updated_at.clone());
+            (p.summary.revision, p.summary.pinned) = (d.revision, d.pinned);
         }
         projects::sort(&mut self.projects);
+        if self.lists.contains_key(owner) {
+            self.list_owner(owner.into(), true);
+        }
     }
-    fn open(&mut self, id: String) {
-        self.open = Some(id.clone());
-        self.opening = Some(self.enqueue(Kind::Get(id)));
+    fn open(&mut self, w: &mut World, key: ProjectKey) {
+        self.editor_epoch = next();
+        // Reads of the previous editor cannot install into a canvas with the same local id.
+        reset_source(w);
+        self.poll = None;
+        self.status = (false, false);
+        self.assets.clear();
+        self.ask = ask::Ask {
+            open: self.ask.open,
+            ..Default::default()
+        };
+        self.message.clear();
+        self.open = Some(key.clone());
+        self.opening = Some(self.enqueue(Kind::Get(key.id)));
         self.redraw = true;
     }
 }
@@ -406,41 +676,174 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     true
 }
 
-fn perform(w: &mut World, a: Action) {
+fn pick_scope(w: &mut World, owner: Option<String>) {
     with_state(w, |w, s| {
+        s.observe_sources(w);
+        if owner
+            .as_ref()
+            .is_none_or(|o| s.sources.iter().any(|src| src.owner.as_ref() == Some(o)))
+        {
+            s.scope = owner;
+            s.refresh();
+            s.redraw = true;
+        }
+    });
+}
+fn retry_sources(w: &mut World) {
+    with_state(w, |w, s| {
+        s.observe_sources(w);
+        workshops::retry_browse_connections(w, s.scope.as_deref());
+        let owners: Vec<_> = s
+            .failures
+            .keys()
+            .filter(|owner| s.scope.as_ref().is_none_or(|scope| scope == *owner))
+            .cloned()
+            .collect();
+        for owner in owners {
+            s.list_owner(owner, false);
+        }
+    });
+}
+fn start_create(w: &mut World, owner: String, starter: Starter) {
+    let can_switch = can_rebind(w);
+    with_state(w, |w, s| {
+        s.observe_sources(w);
+        if s.creating.is_some() {
+            return;
+        }
+        if !can_switch {
+            s.message = "Finish the current canvas edits first.".into();
+        } else if !s.can_create(&owner) {
+            s.message = format!("{} is unavailable for creation.", s.label(&owner));
+        } else {
+            let request = CreativeCreateRequest {
+                id: uuid(),
+                title: starter.title().into(),
+                scene: convert(&starter.scene()).expect("starter scenes are valid"),
+            };
+            let serial = s.enqueue_for(owner.clone(), None, Kind::Create(request.clone()));
+            let label = s.label(&owner).to_owned();
+            s.message = format!("Creating canvas in {}…", destination_name(&label));
+            s.creating = Some(Creation {
+                owner,
+                label,
+                request,
+                pending: Some(serial),
+            });
+        }
+        s.redraw = true;
+    });
+}
+fn destination_name(label: &str) -> &str {
+    if label.is_empty() {
+        "this workshop"
+    } else {
+        label
+    }
+}
+fn create_menu(s: &State, starter: Option<Starter>) -> crate::menus::Menu {
+    use crate::menus::Menu;
+    let starters = |owner: &str| {
+        Starter::ALL
+            .into_iter()
+            .fold(Menu::default(), |menu, starter| {
+                let owner = owner.to_owned();
+                menu.item(starter.label(), move |w| {
+                    start_create(w, owner.clone(), starter)
+                })
+            })
+    };
+    let mut menu = Menu::default();
+    if let Some(owner) = s.scope.as_deref().or_else(|| s.single_owner()) {
+        let label = destination_name(s.label(owner));
+        menu = menu.heading(format!("New canvas in {label}"));
+        if !s.can_create(owner) {
+            return menu.item("Workshop unavailable", |_| {}).enabled(false);
+        }
+        return if let Some(starter) = starter {
+            let owner = owner.to_owned();
+            menu.item(format!("Create in {label}"), move |w| {
+                start_create(w, owner.clone(), starter)
+            })
+        } else {
+            Starter::ALL.into_iter().fold(menu, |menu, starter| {
+                let owner = owner.to_owned();
+                menu.item(starter.label(), move |w| start_create(w, owner, starter))
+            })
+        };
+    }
+    menu = menu.heading("Choose destination for new canvas");
+    for source in &s.sources {
+        if let Some(owner) = source.owner.as_ref().filter(|owner| s.can_create(owner)) {
+            if let Some(starter) = starter {
+                let owner = owner.clone();
+                menu = menu.item(source.label.clone(), move |w| {
+                    start_create(w, owner.clone(), starter)
+                });
+            } else {
+                menu = menu.submenu(&source.label, starters(owner));
+            }
+        } else {
+            menu = menu
+                .item(format!("{} (unavailable)", source.label), |_| {})
+                .enabled(false);
+        }
+    }
+    if s.sources.is_empty() {
+        menu = menu.item("No connected workshops", |_| {}).enabled(false);
+    }
+    menu
+}
+fn perform(w: &mut World, a: Action) {
+    let can_switch = can_rebind(w);
+    with_state(w, |w, s| {
+        s.observe_sources(w);
         match a {
-            Action::Open(id) => {
-                if s.open.as_deref() != Some(id.as_str()) {
-                    s.open(id);
+            Action::Open(key) => {
+                if s.open.as_ref() == Some(&key) {
+                    return None;
+                }
+                if s.route(&key.owner).is_none() {
+                    s.message = format!("{} is unavailable.", s.label(&key.owner));
+                } else if !can_switch {
+                    s.message = "Finish the current canvas edits first.".into();
+                } else {
+                    s.open(w, key);
                 }
             }
             Action::New(starter) => {
-                if s.creating.is_none() {
-                    let request = CreativeCreateRequest {
-                        id: uuid(),
-                        title: starter.title().into(),
-                        scene: convert(&starter.scene()).expect("starter scenes are valid"),
-                    };
-                    let serial = s.enqueue(Kind::Create(request.clone()));
-                    s.creating = Some((serial, request));
-                    s.message.clear();
+                if s.creating.is_some() {
+                    return None;
                 }
+                if let Some(owner) = s
+                    .scope
+                    .as_deref()
+                    .or_else(|| s.single_owner())
+                    .map(str::to_owned)
+                {
+                    // Leave the state borrow before executing the action.
+                    return Some((owner, starter));
+                }
+                crate::menus::open_below(w, s.new.1, create_menu(s, Some(starter)));
             }
             Action::Starters => {
-                let button = children_of(w, s.sidebar)
-                    .first()
-                    .and_then(|top| children_of(w, *top).last().copied());
-                let Some((button, r)) = button.and_then(|e| Some((e, w.get::<Rect>(e).copied()?)))
-                else {
-                    return;
-                };
-                let mut menu = crate::menus::Menu::default();
-                for starter in Starter::ALL {
-                    menu = menu
-                        .item(starter.label(), move |w| perform(w, Action::New(starter)))
-                        .enabled(s.creating.is_none());
+                if s.creating.is_none() {
+                    crate::menus::open_below(w, s.new.1, create_menu(s, None));
                 }
-                crate::menus::open_at(w, button, [r.x, r.y + r.h + 4.], menu);
+            }
+            Action::Scope => {
+                crate::menus::open_below(
+                    w,
+                    children_of(w, s.header)[0],
+                    sidebar::scope_menu(&s.sources, s.scope.as_deref(), pick_scope),
+                );
+            }
+            Action::Availability => {
+                crate::menus::open_below(
+                    w,
+                    *children_of(w, s.header).last().unwrap(),
+                    sidebar::warning_menu(&s.warning_details(), retry_sources),
+                );
             }
             Action::Refresh => {
                 s.message.clear();
@@ -448,23 +851,38 @@ fn perform(w: &mut World, a: Action) {
             }
             Action::Canvas(a) => {
                 canvas::run(w, s, a);
-                return;
+                return None;
             }
-            Action::Retry => retry(w, s),
+            Action::Retry => retry_creation(s),
+            Action::CancelCreation => {
+                if s.creating.as_ref().is_some_and(|c| c.pending.is_none()) {
+                    s.creating = None;
+                    s.message.clear();
+                    s.refresh();
+                }
+            }
         }
         s.redraw = true;
-    });
+        None
+    })
+    .flatten()
+    .map(|(owner, starter)| start_create(w, owner, starter));
 }
 
-fn retry(w: &mut World, s: &mut State) {
-    if let Some(v) = w.resource_mut::<CanvasView>() {
-        v.editor.retry();
+fn retry_creation(s: &mut State) {
+    if let Some(c) = s.creating.clone().filter(|c| c.pending.is_none()) {
+        if s.can_create(&c.owner) {
+            let serial = s.enqueue_for(c.owner, None, Kind::Create(c.request));
+            s.creating.as_mut().unwrap().pending = Some(serial);
+            s.message = format!("Creating canvas in {}…", destination_name(&c.label));
+        } else {
+            s.message = format!(
+                "{} is unavailable for creation. Reconnect it to retry.",
+                destination_name(&c.label)
+            );
+        }
     }
-    if let Some((_, request)) = s.creating.clone() {
-        // Same id: a create that did land is returned, not doubled.
-        let serial = s.enqueue(Kind::Create(request.clone()));
-        s.creating = Some((serial, request));
-    }
+    s.redraw = true;
 }
 
 /// Canvas input only while Create is showing, and keys only while nothing
@@ -478,12 +896,7 @@ pub fn take_wheel(w: &mut World) {
 
 pub fn sync(w: &mut World) {
     let active = crate::surfaces::effective(w) == crate::surfaces::SurfaceId::Create;
-    if active
-        && state(w).and_then(|s| s.open.as_deref()).is_some_and(|id| {
-            w.resource::<CanvasView>()
-                .is_some_and(|v| v.editor.document_id() == id)
-        })
-    {
+    if active && state(w).is_some_and(|s| s.editor_loaded(w)) {
         // A press on the canvas itself takes keyboard focus from the
         // sidebar. Not a press on the controls floating over it: clearing
         // focus there cancels the button's own press before it activates.
@@ -529,9 +942,10 @@ pub fn sync(w: &mut World) {
         }
     }
     with_state(w, |w, s| {
-        if let Some(v) = w.resource_mut::<CanvasView>()
-            && s.open.as_deref() == Some(v.editor.document_id())
-        {
+        s.observe_sources(w);
+        let loaded = s.editor_loaded(w);
+        let online = s.open.as_ref().is_some_and(|k| s.route(&k.owner).is_some());
+        if loaded && let Some(v) = w.resource_mut::<CanvasView>() {
             let id = v.editor.document_id().to_string();
             for request in v.editor.take_outgoing() {
                 let kind = match request {
@@ -547,12 +961,13 @@ pub fn sync(w: &mut World) {
                 .document
                 .assets
                 .keys()
-                .filter(|a| !s.assets.contains(*a))
+                .filter(|a| online && !s.assets.contains(*a))
                 .cloned()
                 .collect();
             // Pick up edits made elsewhere while this one has nothing unsaved;
             // RNDR keeps a newer read under any edit made meanwhile.
             if active
+                && online
                 && !v.editor.is_saving()
                 && v.editor.editing_text().is_none()
                 && s.poll.is_none()
@@ -592,13 +1007,25 @@ pub fn sync(w: &mut World) {
             if sent {
                 ask::start(w, s);
             }
-            ask::tick(w, s);
+            if loaded && online {
+                ask::tick(w, s);
+            }
             ask::sync_preview(w, s);
             projects::tick(w, s);
             canvas::render(w, s);
             canvas::place(w, s);
         }
     });
+}
+
+pub(crate) fn take_dispatch_commands(w: &mut World) -> Vec<Command> {
+    #[cfg(test)]
+    if w.resource::<workshops::Workshops>().is_none()
+        && w.resource::<crate::auxiliary::Auxiliary>().is_none()
+    {
+        return vec![];
+    }
+    take_commands(w)
 }
 
 pub fn take_commands(w: &mut World) -> Vec<Command> {
@@ -665,14 +1092,7 @@ fn mutation(response: CreativeMutationResponse) -> Result<Response, CanvasError>
 pub async fn execute(client: &MedousaClient, command: Command) -> Update {
     let api = client.creative();
     let result = match &command.kind {
-        Kind::List => api
-            .list(&CreativeListQuery {
-                cursor: None,
-                limit: Some(200),
-            })
-            .await
-            .map_err(canvas_error)
-            .map(Response::Listed),
+        Kind::List => list_projects(client).await.map(Response::Listed),
         Kind::Create(request) => api
             .create(request)
             .await
@@ -835,11 +1255,8 @@ fn decode(data: &CreativeAssetData) -> Result<Response, CanvasError> {
 }
 
 /// GPU textures are cached by id, so each project's asset gets its own.
-fn scoped_texture_id(w: &World, project: &str, asset: &str) -> u64 {
-    let Some(binding) = crate::workshops::binding(w, crate::surfaces::SurfaceId::Create) else {
-        return texture_id(project, asset);
-    };
-    let key = serde_json::to_string(&(binding.authority, project)).expect("texture key");
+fn scoped_texture_id(owner: &str, project: &str, asset: &str) -> u64 {
+    let key = serde_json::to_string(&(owner, project)).expect("texture key");
     texture_id(&key, asset)
 }
 fn texture_id(project: &str, asset: &str) -> u64 {
@@ -871,58 +1288,157 @@ fn install(w: &mut World, s: &mut State, document: Mutation) {
     ask::refresh(w, s);
 }
 
+impl Command {
+    pub(crate) fn target(&self) -> (&str, Option<u64>) {
+        (&self.owner, self.route)
+    }
+}
+pub(crate) fn dispatched(w: &mut World, command: Command) {
+    if let Some(s) = state_mut(w) {
+        s.inflight.insert(command.serial, command);
+    }
+}
+fn disconnected(command: Command) -> Update {
+    Update {
+        command,
+        result: Err(CanvasError::Storage(
+            "Workshop connection unavailable".into(),
+        )),
+    }
+}
+pub(crate) fn undelivered(w: &mut World, command: Command) {
+    with_state(w, |w, s| apply_update(w, s, disconnected(command)));
+}
 pub fn apply(w: &mut World, u: Update) {
-    with_state(w, |w, s| apply_update(w, s, u));
+    with_state(w, |w, s| {
+        s.observe_sources(w);
+        let command = &u.command;
+        if !s.inflight.get(&command.serial).is_some_and(|sent| {
+            sent.owner == command.owner
+                && sent.route == command.route
+                && sent.editor_epoch == command.editor_epoch
+        }) {
+            return;
+        }
+        s.inflight.remove(&command.serial);
+        apply_update(w, s, u);
+    });
+}
+
+fn exact_document(
+    result: Result<Response, CanvasError>,
+    id: &str,
+) -> Result<Response, CanvasError> {
+    match result {
+        Ok(Response::Document(m)) if m.document.id != id => {
+            Err(CanvasError::Storage("Unexpected canvas identity".into()))
+        }
+        other => other,
+    }
 }
 
 fn apply_update(w: &mut World, s: &mut State, u: Update) {
     let Update { command, result } = u;
+    let owner = command.owner;
+    if command
+        .editor_epoch
+        .is_some_and(|epoch| epoch != s.editor_epoch)
+        || (command.editor_epoch.is_some() && s.open.as_ref().is_none_or(|key| key.owner != owner))
+    {
+        return;
+    }
     match command.kind {
         Kind::List => {
-            if s.list != Some(command.serial) {
+            if s.lists.get(&owner) != Some(&command.serial) {
                 return;
             }
-            s.list = None;
-            match result {
-                Ok(Response::Listed(r)) => {
-                    s.projects = r.projects;
-                    projects::sort(&mut s.projects);
+            s.lists.remove(&owner);
+            if s.sources
+                .iter()
+                .any(|src| src.owner.as_deref() == Some(&owner))
+            {
+                match result {
+                    Ok(Response::Listed(r)) => {
+                        s.failures.remove(&owner);
+                        let mut projects = HashMap::<String, CreativeProjectSummary>::new();
+                        for p in r.projects {
+                            if projects.get(&p.id).is_none_or(|old| {
+                                (old.revision, &old.updated_at) <= (p.revision, &p.updated_at)
+                            }) {
+                                projects.insert(p.id.clone(), p);
+                            }
+                        }
+                        s.projects.retain(|p| p.owner != owner);
+                        s.projects
+                            .extend(projects.into_values().map(|summary| Project {
+                                owner: owner.clone(),
+                                summary,
+                            }));
+                        projects::sort(&mut s.projects);
+                    }
+                    Err(e) => {
+                        s.failures
+                            .insert(owner, format!("Could not load canvases: {e}"));
+                    }
+                    _ => {}
                 }
-                Err(e) => s.message = format!("Projects could not be loaded: {e}"),
-                _ => {}
             }
         }
-        Kind::Create(_) => {
-            if s.creating.as_ref().map(|c| c.0) != Some(command.serial) {
+        Kind::Create(request) => {
+            if s.creating.as_ref().and_then(|c| c.pending) != Some(command.serial) {
                 return;
             }
             match result {
-                Ok(Response::Created(id)) => {
-                    s.creating = None;
-                    s.open(id);
-                    s.refresh();
+                Ok(Response::Created(id)) if id == request.id => {
+                    let c = s.creating.take().unwrap();
+                    if can_deactivate(w)
+                        && s.can_switch(w)
+                        && w.resource::<CanvasView>()
+                            .is_none_or(|v| !v.editor.is_saving() && !v.editor.is_stalled())
+                    {
+                        s.open(w, ProjectKey::new(&owner, id));
+                    } else {
+                        s.message = format!(
+                            "Canvas created in {}. Your current canvas remains open.",
+                            destination_name(&c.label)
+                        );
+                    }
+                    s.list_owner(owner, true);
                 }
-                Err(e) => {
-                    s.message = format!("The project was not created: {e}");
+                result => {
+                    if let Err(CanvasError::Invalid(error)) = &result
+                        && (error.starts_with("403") || error.contains("http error: 403"))
+                        && let Some(route) = command.route
+                    {
+                        s.create_denied.insert(owner, route);
+                    }
+                    let c = s.creating.as_mut().unwrap();
+                    c.pending = None;
+                    let error = result
+                        .err()
+                        .map_or_else(|| "Unexpected reply".into(), |e| e.to_string());
+                    s.message = format!(
+                        "Could not confirm creation in {}: {error}",
+                        destination_name(&c.label)
+                    );
                 }
-                _ => {}
             }
         }
         Kind::Get(id) => {
             if s.poll == Some(command.serial) {
                 s.poll = None;
-                // A failed background read is not worth a message; the
-                // next one tries again.
                 if result.is_err() {
                     return;
                 }
             }
-            if s.open.as_deref() != Some(id.as_str()) {
+            if s.open.as_ref() != Some(&ProjectKey::new(&owner, &id)) {
                 return;
             }
-            let fresh = s.opening == Some(command.serial)
-                || w.resource::<CanvasView>()
-                    .is_none_or(|v| v.editor.document_id() != id);
+            if s.opening.is_some_and(|serial| serial != command.serial) {
+                return;
+            }
+            let fresh = s.opening == Some(command.serial);
+            let result = exact_document(result, &id);
             match result {
                 Ok(Response::Document(m)) => {
                     s.opening = None;
@@ -931,7 +1447,9 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
                     } else if let Some(v) = w.resource_mut::<CanvasView>() {
                         v.editor.replace(*m);
                     }
-                    s.message.clear();
+                    if s.creating.is_none() {
+                        s.message.clear();
+                    }
                 }
                 Err(e) => {
                     if fresh {
@@ -953,9 +1471,9 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
             if v.editor.document_id() != id {
                 return;
             }
-            match result {
+            match exact_document(result, &id) {
                 Ok(Response::Document(m)) => {
-                    s.saved(&m);
+                    s.saved(&owner, &m);
                     v.editor.confirm(&request, *m);
                 }
                 Err(e) => {
@@ -964,8 +1482,8 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
                 _ => {}
             }
         }
-        Kind::Change(..) => match result {
-            Ok(Response::Document(m)) => s.saved(&m),
+        Kind::Change(id, _) => match exact_document(result, &id) {
+            Ok(Response::Document(m)) => s.saved(&owner, &m),
             Err(e) => {
                 s.message = format!("The project was not changed: {e}");
                 s.refresh();
@@ -974,9 +1492,13 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
         },
         Kind::Delete(id, _) => match result {
             Ok(_) => {
-                s.projects.retain(|p| p.id != id);
-                if s.open.as_deref() == Some(id.as_str()) {
+                s.projects.retain(|p| p.owner != owner || p.id != id);
+                if s.lists.contains_key(&owner) {
+                    s.list_owner(owner.clone(), true);
+                }
+                if s.open.as_ref() == Some(&ProjectKey::new(&owner, &id)) {
                     s.open = None;
+                    s.opening = None;
                     s.ask = ask::Ask::default();
                     reset_source(w);
                 }
@@ -1000,7 +1522,9 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
             }
             s.importing = None;
             let imported = match result {
-                Ok(Response::Imported(imported)) => *imported,
+                Ok(Response::Imported(imported)) if imported.document.document.id == id => {
+                    *imported
+                }
                 Ok(_) => return,
                 Err(e) => {
                     s.message = format!("The image was not added: {e}");
@@ -1015,7 +1539,7 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
                 rgba,
                 document,
             } = imported;
-            let texture = scoped_texture_id(w, &id, &asset);
+            let texture = scoped_texture_id(&owner, &id, &asset);
             let loaded = rndr_render::load_rgba(w, texture, width, height, rgba).is_ok();
             let Some(v) = w.resource_mut::<CanvasView>() else {
                 return;
@@ -1057,7 +1581,7 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
                 // on the next reopen is enough.
                 return;
             };
-            let texture = scoped_texture_id(w, &id, &asset);
+            let texture = scoped_texture_id(&owner, &id, &asset);
             if rndr_render::load_rgba(w, texture, width, height, rgba).is_ok()
                 && let Some(v) = w.resource_mut::<CanvasView>()
                 && v.editor.document_id() == id
@@ -1082,7 +1606,7 @@ mod workspace_open_tests {
         app.update();
         let w = app.world_mut();
         let before = crate::surfaces::active(w);
-        assert!(workspace_open(w, "exact-document"));
+        assert!(workspace_open(w, "", "exact-document"));
         assert_eq!(crate::surfaces::active(w), before);
         assert!(
             state(w)
@@ -1092,8 +1616,11 @@ mod workspace_open_tests {
                 .any(|c| matches!(&c.kind, Kind::Get(id) if id == "exact-document"))
         );
         state_mut(w).unwrap().ask.draft = "unsent prompt".into();
-        assert!(!workspace_open(w, "different-document"));
-        assert_eq!(state(w).unwrap().open.as_deref(), Some("exact-document"));
-        assert!(workspace_open(w, "exact-document"));
+        assert!(!workspace_open(w, "", "different-document"));
+        assert_eq!(
+            state(w).unwrap().open.as_ref(),
+            Some(&ProjectKey::new("", "exact-document"))
+        );
+        assert!(workspace_open(w, "", "exact-document"));
     }
 }
