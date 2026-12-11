@@ -39,6 +39,10 @@ pub(super) fn sidebar_header(w: &mut World, n: &mut Notes, header: Entity) {
     w.remove::<Hidden>(header);
     w.insert(row, Hidden);
     w.insert(search, Hidden);
+    if n.sources.enabled {
+        merged_header(w, n, header);
+        return;
+    }
     let root = n
         .roots
         .iter()
@@ -131,6 +135,25 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
                 ));
             }
         }
+        Picker::Mode if n.sources.enabled => {
+            entries.push(entry(
+                "Recent notes",
+                Action::Browse(Browse::Recent),
+                Some(n.browse == Browse::Recent),
+                true,
+            ));
+            for (vault, _) in n
+                .sources
+                .vaults()
+                .filter(|(v, _)| n.sources.scope.as_ref().is_none_or(|o| o == &v.owner))
+                .take(200)
+            {
+                let label = n.sources.label(&vault);
+                let selected = n.sources.folder.as_ref() == Some(&vault);
+                entries.push(entry(&label, Action::Folder(vault), Some(selected), true));
+            }
+            entries.push(entry("Refresh", Action::Refresh, None, true));
+        }
         Picker::Mode => {
             for mode in [Browse::Recent, Browse::Folders, Browse::All] {
                 entries.push(entry(
@@ -182,4 +205,93 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
     if let Ok(menu) = open_menu(w, anchor, MenuAt::Below, &entries) {
         n.menu = Some((menu, actions));
     }
+}
+
+fn merged_header(w: &mut World, n: &mut Notes, header: Entity) {
+    use crate::sidebar_sources as shared;
+    let scope = n
+        .sources
+        .scope
+        .as_deref()
+        .map_or("All workshops", |o| n.sources.workshop_label(o));
+    let id = next();
+    let anchor = shared::scope_button(w, header, id, scope);
+    n.actions.insert(id, Action::ScopeMenu(anchor));
+    icon_button(
+        w,
+        header,
+        n,
+        Icon::Folder,
+        "Choose vault folders",
+        |anchor| Action::Picker(Picker::Mode, anchor),
+        true,
+    );
+    let id = next();
+    visual::icon_action(w, header, id, Icon::Search, "Search notes", true);
+    n.actions.insert(id, Action::SearchList);
+    if !n.sources.details(!n.filter.trim().is_empty()).is_empty() {
+        let id = next();
+        let anchor = shared::warning_button(w, header, id, "Notes workshop availability");
+        n.actions.insert(id, Action::Availability(anchor));
+    }
+}
+
+pub(super) fn scope_menu(w: &mut World, n: &Notes, anchor: Entity) {
+    let menu = crate::sidebar_sources::scope_menu(
+        &n.sources.inventory,
+        n.sources.scope.as_deref(),
+        pick_scope,
+    );
+    crate::menus::open_below(w, anchor, menu);
+}
+fn pick_scope(w: &mut World, scope: Option<String>) {
+    let Some(n) = w.resource_mut::<Notes>() else {
+        return;
+    };
+    if scope.as_ref().is_some_and(|o| {
+        !n.sources
+            .inventory
+            .iter()
+            .any(|s| s.owner.as_ref() == Some(o))
+    }) {
+        return;
+    }
+    n.sources.scope = scope;
+    if n.sources
+        .folder
+        .as_ref()
+        .is_some_and(|v| n.sources.scope.as_ref().is_some_and(|o| o != &v.owner))
+    {
+        n.sources.folder = None;
+        n.browse = Browse::Recent;
+        n.group = None;
+        n.expanded.clear();
+    }
+    n.redraw = true;
+}
+pub(super) fn availability(w: &mut World, n: &Notes, anchor: Entity) {
+    let menu = crate::sidebar_sources::warning_menu(
+        &n.sources.details(!n.filter.trim().is_empty()),
+        retry,
+    );
+    crate::menus::open_below(w, anchor, menu);
+}
+fn retry(w: &mut World) {
+    let scope = w.resource::<Notes>().and_then(|n| n.sources.scope.clone());
+    crate::workshops::retry_browse_connections(w, scope.as_deref());
+    if let Some(n) = w.resource_mut::<Notes>() {
+        sources::refresh(n, false);
+    }
+}
+pub(super) fn select_folder(_w: &mut World, n: &mut Notes, vault: Vault) {
+    if !n.sources.vaults().any(|(v, _)| v == vault)
+        || n.sources.scope.as_ref().is_some_and(|o| o != &vault.owner)
+    {
+        return;
+    }
+    n.sources.folder = Some(vault);
+    n.browse = Browse::Folders;
+    n.group = None;
+    n.expanded.clear();
+    n.redraw = true;
 }

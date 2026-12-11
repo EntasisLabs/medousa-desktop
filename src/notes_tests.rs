@@ -1718,27 +1718,33 @@ fn navigation_rich_editor_link_event_opens_relative_note_without_losing_draft() 
     );
     app.world_mut().insert_resource(Viewport::new(1000., 800.));
     app.update();
-    assert!(crate::workshops::navigate_binding(
-        app.world_mut(),
-        crate::surfaces::SurfaceId::Notes,
-        "authority-a"
-    ));
     crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
-    app.update(); // Publish the newly mounted Notes source binding before input.
-    complete_identity_fixture(app.world_mut());
     let w = app.world_mut();
-    assert_eq!(
-        crate::workshops::binding(w, crate::surfaces::SurfaceId::Notes)
-            .unwrap()
-            .authority,
-        "authority-a"
+    let vault = Vault {
+        owner: "authority-a".into(),
+        root: "first".into(),
+    };
+    let first = vault.key("folder/current.md");
+    click(w, Action::Open(first.clone()));
+    let c = drain_commands(w)
+        .into_iter()
+        .find(|c| matches!(c.operation, Operation::Load(_)))
+        .unwrap();
+    apply_inner(
+        w,
+        NoteUpdate {
+            command: c,
+            result: Ok(Response::Loaded(response(
+                "folder/current.md",
+                "[Next](Next.md)",
+                Some("v1"),
+            ))),
+        },
+        true,
     );
-    load(w, "folder/current.md", "[Next](Next.md)", Some("v1"));
-    edit(w, "folder/current.md", "[Next](Next.md) unsaved");
-    let rich = w.resource::<Notes>().unwrap().views["folder/current.md"]
-        .rich
-        .root;
-    assert_eq!(link_context(w, rich).as_deref(), Some("folder/current.md"));
+    edit(w, &first, "[Next](Next.md) unsaved");
+    let rich = w.resource::<Notes>().unwrap().views[&first].rich.root;
+    assert_eq!(link_context(w, rich).as_deref(), Some(first.as_str()));
     send(
         w,
         LinkActivated {
@@ -1748,8 +1754,8 @@ fn navigation_rich_editor_link_event_opens_relative_note_without_losing_draft() 
     );
     app.update();
     let n = app.world().resource::<Notes>().unwrap();
-    assert_eq!(n.selected.as_deref(), Some("folder/Next.md"));
-    let draft = n.core.get("folder/current.md").unwrap();
+    assert_eq!(n.selected, Some(vault.key("folder/Next.md")));
+    let draft = n.core.get(&first).unwrap();
     assert!(draft.dirty);
     assert_eq!(draft.content, "[Next](Next.md) unsaved");
 }
@@ -2016,4 +2022,326 @@ fn writing_a_note_has_the_text_menu() {
     app.update();
     let copied = &app.world().resource::<Clipboard>().unwrap().text;
     assert_eq!(copied.trim(), "saved");
+}
+
+mod workshops_notes {
+    use super::*;
+    use crate::{auxiliary, workshops};
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<auxiliary::Command>;
+    struct Fixture {
+        app: App,
+        dir: tempfile::TempDir,
+        _chat: Vec<tokio::sync::mpsc::UnboundedReceiver<crate::backend::Request>>,
+        a: Rx,
+        b: Rx,
+    }
+    fn command(rx: &mut Rx) -> NoteCommand {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(auxiliary::Command::Note(c)) => return c,
+                Ok(_) => continue,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                    if std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(e) => panic!("Expected Notes command: {e}"),
+            }
+        }
+    }
+    fn vault(owner: &str, root: &str) -> Vault {
+        Vault {
+            owner: owner.into(),
+            root: root.into(),
+        }
+    }
+    fn catalog(roots: &[(&str, &str, &str)]) -> sources::Catalog {
+        let info = roots.iter().enumerate().map(|(i, (id, _, _))| json!({"id":id,"label":id,"path":format!("/vault/{id}"),"isDefault":i==0,"active":i==0})).collect::<Vec<_>>();
+        sources::Catalog {
+            roots: serde_json::from_value(json!({"activeRootId": roots[0].0,"roots":info}))
+                .unwrap(),
+            notes: roots
+                .iter()
+                .map(|(id, title, date)| {
+                    (id.to_string(), vec![summary("folder/same.md", title, date)])
+                })
+                .collect(),
+            errors: HashMap::new(),
+        }
+    }
+    fn reply(w: &mut World, c: NoteCommand, result: Response) {
+        apply(
+            w,
+            NoteUpdate {
+                command: c,
+                result: Ok(result),
+            },
+        );
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = crate::ui::app();
+            let w = app.world_mut();
+            let _chat = workshops::install_fixture(
+                w,
+                dir.path().join("sources.json"),
+                &[("a", "Studio"), ("b", "Laptop"), ("c", "Field kit")],
+            );
+            let a = workshops::attach_browse_fixture(w, "a", 11);
+            let b = workshops::attach_browse_fixture(w, "b", 22);
+            w.insert_resource(Viewport::new(1200., 850.));
+            app.update();
+            crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
+            let mut f = Self {
+                app,
+                dir,
+                _chat,
+                a,
+                b,
+            };
+            let w = f.app.world_mut();
+            auxiliary::dispatch(w);
+            reply(
+                w,
+                command(&mut f.a),
+                Response::Catalog(catalog(&[
+                    ("Personal", "Studio notes", "2026-11-01T00:00:00Z"),
+                    ("Archive", "Archive notes", "2026-11-02T00:00:00Z"),
+                ])),
+            );
+            reply(
+                w,
+                command(&mut f.b),
+                Response::Catalog(catalog(&[(
+                    "Personal",
+                    "Laptop notes",
+                    "2026-11-03T00:00:00Z",
+                )])),
+            );
+            f
+        }
+    }
+    #[test]
+    fn recent_uses_timestamps_and_preserves_same_paths_and_vault_ids() {
+        let mut f = Fixture::new();
+        let n = f.app.world_mut().resource_mut::<Notes>().unwrap();
+        let rows = n.sources.rows(false, "");
+        assert_eq!(
+            rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["Laptop notes", "Archive notes", "Studio notes"]
+        );
+        assert_eq!(rows[0].path, vault("b", "Personal").key("folder/same.md"));
+        assert_eq!(n.sources.details(false), ["Field kit — Disconnected"]);
+        let (rows, _) = library_model(n);
+        assert!(
+            rows.iter()
+                .any(|r| r.secondary.contains("Studio · Archive"))
+        );
+    }
+    #[test]
+    fn folder_selection_and_saved_workspace_reference_do_not_rebind_editor() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        let key = vault("b", "Personal").key("folder/same.md");
+        assert!(!workspace_open_owned(w, "b", None, "folder/same.md"));
+        assert!(workspace_open_owned(
+            w,
+            "b",
+            Some("Personal"),
+            "folder/same.md"
+        ));
+        auxiliary::dispatch(w);
+        let read = command(&mut f.b);
+        assert_eq!(read.target(), Some(("b", Some(22))));
+        click(w, Action::Folder(vault("a", "Archive")));
+        reply(
+            w,
+            read,
+            Response::Loaded(response(
+                "folder/same.md",
+                "Laptop original",
+                Some("version"),
+            )),
+        );
+        edit(w, &key, "Laptop draft");
+        click(w, Action::Save);
+        auxiliary::dispatch(w);
+        let save = command(&mut f.b);
+        assert!(
+            matches!(save.operation,Operation::Save { path, content, .. } if path == key && content == "Laptop draft")
+        );
+        assert!(f.a.try_recv().is_err());
+        let n = w.resource::<Notes>().unwrap();
+        assert_eq!(n.sources.rows(true, "").len(), 1);
+        assert_eq!(n.sources.rows(true, "")[0].title, "Archive notes");
+        assert_eq!(n.selected.as_deref(), Some(key.as_str()));
+        assert_ne!(
+            workspace_resource(&key, None),
+            workspace_resource(&vault("a", "Personal").key("folder/same.md"), None)
+        );
+    }
+    #[test]
+    fn reconnect_rejects_old_save_and_removal_never_switches_draft() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        let key = vault("b", "Personal").key("folder/same.md");
+        click(w, Action::Open(key.clone()));
+        auxiliary::dispatch(w);
+        reply(
+            w,
+            command(&mut f.b),
+            Response::Loaded(response("folder/same.md", "Original", Some("old"))),
+        );
+        edit(w, &key, "Draft");
+        click(w, Action::Save);
+        auxiliary::dispatch(w);
+        let save = command(&mut f.b);
+        f.b = workshops::attach_browse_fixture(w, "b", 23);
+        sources::sync(w);
+        reply(
+            w,
+            save,
+            Response::Saved(write("folder/same.md", Some("Draft"), Some("not current"))),
+        );
+        assert!(w.resource::<Notes>().unwrap().uncertain.contains(&key));
+        click(w, Action::Check);
+        auxiliary::dispatch(w);
+        let _refresh = command(&mut f.b);
+        let read = command(&mut f.b);
+        assert_eq!(read.target(), Some(("b", Some(23))));
+        workshops::remove_browse_fixture(w, "b");
+        sources::sync(w);
+        reply(
+            w,
+            read,
+            Response::Loaded(response("folder/same.md", "Wrong snapshot", Some("late"))),
+        );
+        let n = w.resource::<Notes>().unwrap();
+        assert_eq!(n.core.get(&key).unwrap().content, "Draft");
+        assert_eq!(n.selected.as_deref(), Some(key.as_str()));
+        assert!(
+            n.sources
+                .rows(false, "")
+                .iter()
+                .all(|r| sources::reference(&r.path).unwrap().0.owner == "a")
+        );
+    }
+    #[test]
+    fn failed_root_retains_healthy_and_cached_rows_and_late_search_is_ignored() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        for query in ["older", "latest"] {
+            let field = w.resource::<Notes>().unwrap().search.unwrap();
+            w.get_mut::<Label>(field).unwrap().text = query.into();
+            tick(w);
+            auxiliary::dispatch(w);
+        }
+        let old = command(&mut f.a);
+        let new = command(&mut f.a);
+        let mut partial = catalog(&[
+            ("Personal", "Latest result", "2026-11-02T00:00:00Z"),
+            ("Archive", "ignored", "2026-11-01T00:00:00Z"),
+        ]);
+        partial.notes.remove("Archive");
+        partial
+            .errors
+            .insert("Archive".into(), "Unavailable".into());
+        reply(w, new, Response::Catalog(partial));
+        reply(
+            w,
+            old,
+            Response::Catalog(catalog(&[("Personal", "Stale", "2026-11-01T00:00:00Z")])),
+        );
+        let n = w.resource::<Notes>().unwrap();
+        assert!(
+            n.sources
+                .details(true)
+                .iter()
+                .any(|line| line.contains("Archive — Unavailable"))
+        );
+        assert_eq!(n.sources.rows(false, "latest")[0].title, "Latest result");
+        assert_eq!(n.sources.rows(false, "").len(), 3);
+    }
+    #[test]
+    fn version_requires_exact_daemon_root_not_unqualified_content_hash() {
+        use base64::Engine;
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode("v1\n/vault/Personal\nuser\n1\ndigest");
+        assert!(sources::version_matches(Some(&token), "/vault/Personal"));
+        assert!(!sources::version_matches(Some(&token), "/vault/Archive"));
+        assert!(!sources::version_matches(Some("digest"), "/vault/Personal"));
+    }
+    #[test]
+    #[ignore = "Offscreen Notes workspace acceptance"]
+    fn notes_workshop_visual_smoke() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        w.insert_resource(rndr_ui::InteractionMotion::snap());
+        w.insert_resource(
+            std::sync::Arc::new(rndr_render::ParleyText::new()) as std::sync::Arc<dyn TextEngine>
+        );
+        publish_system_appearance(
+            w,
+            SystemAppearance {
+                dark: Some(true),
+                ..Default::default()
+            },
+        );
+        click(
+            w,
+            Action::Open(vault("a", "Personal").key("folder/same.md")),
+        );
+        auxiliary::dispatch(w);
+        reply(
+            w,
+            command(&mut f.a),
+            Response::Loaded(response(
+                "folder/same.md",
+                "# Studio notes\n\nA stored Markdown note.",
+                Some("version"),
+            )),
+        );
+        let out = std::env::var_os("NOTES_SMOKE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| f.dir.path().join("verification"));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut exporter = rndr_render::Exporter::new().unwrap();
+        let mut shoot = |app: &mut App, name| {
+            for _ in 0..4 {
+                rndr_paint::frame(app);
+            }
+            let (_, frame) = rndr_paint::frame_with_snapshot_frame(app, |world, frame| {
+                exporter
+                    .render_frame(Some(world), frame, 1200, 850, 1.)
+                    .unwrap()
+            });
+            image::save_buffer(
+                out.join(name),
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        };
+        shoot(&mut f.app, "notes-workshops.png");
+        let w = f.app.world_mut();
+        let warning = w
+            .resource::<Notes>()
+            .unwrap()
+            .actions
+            .values()
+            .find(|a| matches!(a, Action::Availability(_)))
+            .unwrap()
+            .clone();
+        click(w, warning);
+        shoot(&mut f.app, "notes-workshop-availability.png");
+        assert!(
+            crate::menus::tests::labels(f.app.world())
+                .iter()
+                .any(|s| s.contains("Retry"))
+        );
+    }
 }

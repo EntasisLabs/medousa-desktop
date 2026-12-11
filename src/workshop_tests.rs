@@ -333,18 +333,15 @@ fn colliding_chat_ids_keep_owners_replies_actions_and_offline_recovery_separate(
     admit(&mut app, ga, "Reply after reconnect");
 }
 #[test]
-fn create_browse_does_not_use_or_change_the_notes_binding() {
+fn create_and_notes_browse_without_a_surface_binding() {
     let (mut app, _dir, _channels) = boot();
-    choose(&mut app, SurfaceId::Notes, 0);
-    let notes = workshops::binding(app.world(), SurfaceId::Notes).unwrap();
-    assert_eq!(notes.authority, "authority-a");
+    crate::surfaces::select(app.world_mut(), SurfaceId::Notes);
+    app.update();
+    assert!(workshops::binding(app.world(), SurfaceId::Notes).is_none());
     crate::surfaces::select(app.world_mut(), SurfaceId::Create);
     app.update();
     assert!(workshops::binding(app.world(), SurfaceId::Create).is_none());
-    assert_eq!(
-        workshops::binding(app.world(), SurfaceId::Notes).unwrap(),
-        notes
-    );
+    assert!(workshops::binding(app.world(), SurfaceId::Notes).is_none());
 }
 
 #[test]

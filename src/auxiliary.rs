@@ -316,6 +316,29 @@ pub fn dispatch(world: &mut World) {
             crate::create::undelivered(world, c);
         }
     }
+    let notes = if crate::notes::merged(world)
+        || world.resource::<Auxiliary>().is_some()
+            && world.resource::<crate::workshops::Workshops>().is_none()
+    {
+        crate::notes::dispatch(world)
+    } else {
+        vec![]
+    };
+    for c in notes {
+        if c.target().is_none() && world.resource::<crate::workshops::Workshops>().is_none() {
+            send(world, Command::Note(c));
+            continue;
+        }
+        let sent = c.target().is_some_and(|(owner, route)| {
+            browse_route(world, owner, route)
+                .is_some_and(|aux| aux.tx.send((None, Command::Note(c.clone()))).is_ok())
+        });
+        if sent {
+            crate::notes::dispatched(world, c);
+        } else {
+            crate::notes::disconnected(world, c);
+        }
+    }
     // Preview lifetime is a UI concern, including when every source is offline.
     crate::artifact_preview::tick(world);
     if world
@@ -325,22 +348,13 @@ pub fn dispatch(world: &mut World) {
         return;
     }
     media_preview::tick(world);
-    let commands = (if available(world, crate::surfaces::SurfaceId::Notes) {
-        crate::notes::drain_commands(world)
+    let commands = (if available(world, crate::surfaces::SurfaceId::Calendar) {
+        crate::calendar::take_commands(world)
     } else {
         vec![]
     })
     .into_iter()
-    .map(Command::Note)
-    .chain(
-        (if available(world, crate::surfaces::SurfaceId::Calendar) {
-            crate::calendar::take_commands(world)
-        } else {
-            vec![]
-        })
-        .into_iter()
-        .map(Command::Calendar),
-    )
+    .map(Command::Calendar)
     .chain(
         (if available(world, crate::surfaces::SurfaceId::Settings) {
             crate::settings::take_commands(world)
@@ -497,7 +511,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             return;
         }
         let view = match &command {
-            Command::Note(_) => Some(V::Notes),
+            Command::Note(_) => return, // only dispatched above with an exact target
             Command::Code(_) => Some(V::Code),
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),

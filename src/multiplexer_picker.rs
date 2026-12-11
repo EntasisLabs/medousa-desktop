@@ -244,20 +244,21 @@ fn catalog(w: &World, only: Option<SurfaceId>) -> (Vec<PaletteCommand>, Vec<Pick
                 }
             }
             SurfaceId::Notes => {
-                if let Some(owner) = owner(w, SurfaceId::Notes) {
-                    for (path, title) in crate::notes::workspace_catalog(w) {
-                        let title = if title.trim().is_empty() {
-                            base(&path)
-                        } else {
-                            title
-                        };
-                        known.push((
-                            title,
-                            Resource::Note {
-                                path,
-                                workshop_id: owner.clone(),
-                            },
-                        ));
+                for (key, title) in crate::notes::workspace_catalog(w) {
+                    let mut title = if title.trim().is_empty() {
+                        base(&crate::notes::local_path(&key))
+                    } else {
+                        title
+                    };
+                    let context = crate::notes::location(w, &key);
+                    if !context.is_empty() {
+                        title = format!("{title} · {context}");
+                    }
+                    if let Some(resource) = crate::notes::workspace_resource(
+                        &key,
+                        owner(w, SurfaceId::Notes).as_deref(),
+                    ) {
+                        known.push((title, resource));
                     }
                 }
             }

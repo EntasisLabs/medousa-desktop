@@ -322,13 +322,12 @@ fn items(w: &World) -> Vec<Item> {
             });
         }
     }
-    if let Some(workshop_id) = owner(w, SurfaceId::Notes) {
-        for n in crate::notes::workspace_items(w) {
+    for n in crate::notes::workspace_items(w) {
+        if let Some(resource) =
+            crate::notes::workspace_resource(&n.path, owner(w, SurfaceId::Notes).as_deref())
+        {
             out.push(Item {
-                resource: Resource::Note {
-                    path: n.path.clone(),
-                    workshop_id: workshop_id.clone(),
-                },
+                resource,
                 title: n.title,
                 entity: n.entity,
                 local: Local::Note(n.path),
@@ -1026,8 +1025,10 @@ fn reopen(w: &mut World, r: &Resource) {
         Resource::Browser => return,
     };
     let target = surface(r);
-    if !matches!(target, SurfaceId::Chat | SurfaceId::Create)
-        && owner(w, target).as_deref() != Some(owner_id)
+    if !matches!(
+        target,
+        SurfaceId::Chat | SurfaceId::Create | SurfaceId::Notes
+    ) && owner(w, target).as_deref() != Some(owner_id)
     {
         w.resource_mut::<State>().unwrap().notice="Open this resource from its owning workshop in the focused view, then return to Workspace. Its reference has been preserved.".into();
         return;
@@ -1047,7 +1048,9 @@ fn reopen(w: &mut World, r: &Resource) {
             session_id.clone(),
         )
         .is_some(),
-        Resource::Note { path, .. } => crate::notes::workspace_open(w, path),
+        Resource::Note { path, root_id, .. } => {
+            crate::notes::workspace_open_owned(w, owner_id, root_id.as_deref(), path)
+        }
         Resource::Code { work_id, path, .. } => crate::code::workspace_open(w, work_id, path),
         Resource::FolderCode {
             folder_id, path, ..

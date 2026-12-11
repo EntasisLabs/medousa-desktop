@@ -1121,7 +1121,7 @@ fn a_view_changes_workshop_from_its_own_menu() {
     );
     show_connection_fixture(app.world_mut());
     app.update();
-    click(&mut app, "Notes: Choose a workshop");
+    click(&mut app, "Code: Choose a workshop");
     assert!(crate::workshops::choosing(app.world()));
     with_state(app.world_mut(), |_, s| s.redraw = true);
     app.update();
@@ -1134,12 +1134,12 @@ fn a_view_changes_workshop_from_its_own_menu() {
     let r = *w.get::<Rect>(item).unwrap();
     press(&mut app, r);
     app.update();
-    let bound = crate::workshops::binding(app.world(), crate::surfaces::SurfaceId::Notes);
+    let bound = crate::workshops::binding(app.world(), crate::surfaces::SurfaceId::Code);
     assert_eq!(bound.unwrap().authority, "owner-b");
     let w = app.world();
     let shown = w.entities_with::<Semantics>().into_iter().any(|e| {
         let name = w.get::<Semantics>(e).unwrap().name.as_deref();
-        name.is_some_and(|n| n.starts_with("Notes: Laptop"))
+        name.is_some_and(|n| n.starts_with("Code: Laptop"))
     });
     assert!(shown, "the row says so");
 }

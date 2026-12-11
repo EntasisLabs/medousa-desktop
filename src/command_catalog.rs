@@ -588,13 +588,15 @@ fn gather(world: &mut World) -> Vec<Entry> {
         ));
     }
     for note in crate::notes::recent_notes(world) {
-        let name = note.path.rsplit('/').next().unwrap_or(&note.path);
+        let path = crate::notes::local_path(&note.path);
+        let name = path.rsplit('/').next().unwrap_or(&path);
         let title = Some(note.title.trim())
             .filter(|t| !t.is_empty())
             .unwrap_or(name);
         let subtitle = format!(
-            "{} · {}",
-            note.path,
+            "{} · {} · {}",
+            path,
+            crate::notes::location(world, &note.path),
             visual::relative_day(note.modified_at_utc)
         );
         out.push(E::new(
@@ -683,7 +685,8 @@ pub(super) fn showing(world: &World) -> Option<(Target, String)> {
     if surface == SurfaceId::Notes
         && let Some(path) = crate::notes::selected_path(world)
     {
-        let title = path.rsplit('/').next().unwrap_or(&path);
+        let local = crate::notes::local_path(&path);
+        let title = local.rsplit('/').next().unwrap_or(&local);
         let title = title.trim_end_matches(".md").to_owned();
         return Some((Target::Note(path), title));
     }
@@ -1021,16 +1024,13 @@ pub(super) fn step_rows(
                 if rows.iter().any(|(_, e)| e.target == target) {
                     continue;
                 }
+                let local = crate::notes::local_path(&hit.note.path);
                 let title = Some(hit.note.title.trim())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or(&hit.note.path);
+                    .unwrap_or(&local);
                 let snippet = hit.snippet.unwrap_or_default();
                 let words = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let about = if words.is_empty() {
-                    &hit.note.path
-                } else {
-                    &words
-                };
+                let about: &str = if words.is_empty() { &local } else { &words };
                 let e = Entry::new(target, Kind::Note, Icon::Book, title, about);
                 rows.push(("In your notes".into(), e));
             }

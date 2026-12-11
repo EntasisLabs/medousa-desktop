@@ -1617,7 +1617,9 @@ fn redraw(w: &mut World) {
         "Each view keeps its own workshop. Changing one leaves the others alone.",
     );
     for (i, (view, (shown, changeable))) in VIEWS.into_iter().zip(views).enumerate() {
-        if matches!(view, SurfaceId::Artifacts | SurfaceId::Create) {
+        if matches!(view, SurfaceId::Artifacts | SurfaceId::Create)
+            || view == SurfaceId::Notes && crate::notes::merged(w)
+        {
             let title = format!("{view:?}");
             kit::fact(w, card, &title, &format!("Browse workshops in {title}"));
             continue;

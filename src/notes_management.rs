@@ -135,7 +135,18 @@ pub(super) fn initialize(n: &mut Notes) {
 }
 fn enqueue(n: &mut Notes, command: Command) {
     if n.management.pending.is_none() {
-        n.management.pending = Some(n.enqueue(Operation::Manage(command)));
+        let target = if n.sources.enabled {
+            let Command::Move { from, .. } = &command else {
+                return;
+            };
+            let Some(target) = n.note_target(from) else {
+                return;
+            };
+            Some(target)
+        } else {
+            None
+        };
+        n.management.pending = Some(n.enqueue_target(Operation::Manage(command), target));
         n.redraw = true;
     }
 }
@@ -182,12 +193,27 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
     if !can_deactivate_views(w, n) || !idle(n) {
         return;
     }
+    if n.sources.enabled
+        && !matches!(
+            &a,
+            Action::Move(_) | Action::SubmitMove(_) | Action::Close | Action::CloseNote(_)
+        )
+    {
+        message(
+            w,
+            n,
+            "This daemon does not provide an exact-vault route for that action. No active-vault fallback.",
+        );
+        return;
+    }
     match a {
         Action::Move(path) => {
             if clean(n, &path) {
-                if let Some(p) = panel(w, n, &format!("Rename or move {path} within this vault")) {
+                let location = sources::path(&path);
+                let context = n.context(&path);
+                if let Some(p) = panel(w, n, &format!("Rename or move {location} · {context}")) {
                     let input = prompt(w, p, "New folder/name.md");
-                    prefill(w, input, &path);
+                    prefill(w, input, &location);
                     n.management.input = Some(input);
                     control(w, p, n, "Move note", Action::SubmitMove(path), true);
                 }
@@ -195,10 +221,14 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
         }
         Action::SubmitMove(from) => {
             let to = text_input(w, n.management.input);
-            if !clean(n, &from) || !valid_path(&to) || from == to {
+            if !clean(n, &from) || !valid_path(&to) || sources::path(&from) == to {
                 return;
             }
-            let root = n.core.workshop_scope_id().to_owned();
+            let (root, to) = if let Some((vault, _)) = sources::reference(&from) {
+                (vault.root.clone(), vault.key(&to))
+            } else {
+                (n.core.workshop_scope_id().to_owned(), to)
+            };
             if root == "connected-workshop" {
                 message(
                     w,
@@ -319,12 +349,31 @@ pub(super) fn create_pending(n: &mut Notes) {
         enqueue(n, Command::Create(path));
     }
 }
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     path.ends_with(".md")
         && !path.contains(['\\', '\0', ':'])
         && path
             .split('/')
             .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+pub(super) async fn execute_target(
+    client: &MedousaClient,
+    c: &Command,
+    target_root: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(root) = target_root {
+        match c {
+            Command::Move {
+                root: requested,
+                from,
+                to,
+            } if requested == root
+                && matches!((sources::reference(from), sources::reference(to)), (Some((a, _)), Some((b, _))) if a == b && a.root == root) =>
+                {}
+            _ => return Err("No matching root-qualified management route".into()),
+        }
+    }
+    execute(client, c).await
 }
 pub(super) async fn execute(client: &MedousaClient, c: &Command) -> Result<Value, String> {
     async fn run(client: &MedousaClient, c: &Command) -> Result<Value, medousa_sdk::SdkError> {
@@ -371,8 +420,8 @@ pub(super) async fn execute(client: &MedousaClient, c: &Command) -> Result<Value
                 .vault()
                 .move_note(&medousa_types::VaultMoveRequest {
                     root_id: root.clone(),
-                    from_path: from.clone(),
-                    to_path: to.clone(),
+                    from_path: sources::path(from).into_owned(),
+                    to_path: sources::path(to).into_owned(),
                 })
                 .await
                 .and_then(|v| {
@@ -448,7 +497,7 @@ pub(super) fn apply(
         },
         Command::Move { from, to, .. } => match serde_json::from_value::<VaultWriteResponse>(value)
         {
-            Ok(r) if r.note.path == *to && !r.created => {
+            Ok(r) if r.note.path == sources::path(to) && !r.created => {
                 let open = n.views.contains_key(from) || n.selected.as_ref() == Some(from);
                 if clean(n, from) {
                     forget(w, n, from);

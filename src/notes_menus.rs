@@ -16,7 +16,7 @@ fn manage(menu: Menu, label: &str, a: Manage) -> Menu {
     menu.item(label, move |w| act(w, Action::Manage(a)))
 }
 fn copy_path(menu: Menu, path: &str) -> Menu {
-    let path = path.to_owned();
+    let path = sources::path(path).into_owned();
     menu.item("Copy path", move |w| menus::copy(w, path))
 }
 fn new_beside(n: &Notes, menu: Menu, folder: &str) -> Menu {
@@ -35,8 +35,18 @@ pub(super) fn note(n: &Notes, path: &str) -> Menu {
     }
     // A draft stays where it is until it is saved.
     let free = idle(n) && clean(n, path);
-    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let local = sources::path(path);
+    let folder = local.rsplit_once('/').map_or("", |(folder, _)| folder);
     menu = copy_path(menu, path).separator();
+    if n.sources.enabled {
+        let online =
+            sources::reference(path).is_some_and(|(v, _)| n.sources.route(&v.owner).is_some());
+        menu = manage(menu, "Rename or move…", Manage::Move(path.into())).enabled(free && online);
+        if n.views.contains_key(path) {
+            menu = manage(menu, "Close note", Manage::CloseNote(path.into())).enabled(free);
+        }
+        return menu;
+    }
     menu = new_beside(n, menu, folder);
     menu = manage(menu, "Rename or move…", Manage::Move(path.into())).enabled(free);
     if n.views.contains_key(path) {
@@ -75,7 +85,11 @@ pub(super) fn row(w: &mut World, n: &Notes, tree: Entity, id: NodeId, at: [f32; 
                     .flatten()
             });
             let Some(folder) = folder else { return };
-            copy_path(new_beside(n, Menu::default(), &folder), &folder)
+            if n.sources.enabled {
+                copy_path(Menu::default(), &folder)
+            } else {
+                copy_path(new_beside(n, Menu::default(), &folder), &folder)
+            }
         }
     };
     menus::open_at(w, tree, at, menu);

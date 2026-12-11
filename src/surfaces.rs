@@ -71,6 +71,9 @@ impl SurfaceId {
 /// Rebinding clears only this view, after all edits/mutations are safe. In-flight
 /// reads are fenced by the captured binding epoch in the auxiliary dispatcher.
 pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
+    if target == SurfaceId::Notes && crate::notes::merged(world) {
+        return false;
+    }
     let initial = crate::workshops::binding(world, target).is_none();
     let safe = initial
         || match target {
