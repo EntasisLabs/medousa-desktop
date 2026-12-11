@@ -64,8 +64,15 @@ struct Library {
     search_error: Option<(String, String)>,
     // Search never replaces the ordinary recent snapshot.
     recent: Vec<ArtifactSummary>,
-    results: Option<(String, Vec<ArtifactSummary>)>,
+    recent_serial: u64,
+    results: Option<SearchSnapshot>,
     error: Option<String>,
+}
+#[derive(Clone)]
+struct SearchSnapshot {
+    query: String,
+    serial: u64,
+    rows: Vec<ArtifactSummary>,
 }
 #[derive(Clone, Debug)]
 enum Kind {
@@ -294,10 +301,30 @@ fn queue(s: &mut State, owner: String, query: String) {
 }
 fn update_sources(w: &mut World) {
     let sources = workshops::browse_sources(w);
+    let search = w.resource::<State>().unwrap().search;
+    let query = w
+        .get::<Label>(search)
+        .map(|field| field.text.clone())
+        .unwrap_or_default();
     let s = w.resource_mut::<State>().unwrap();
+    if s.query != query {
+        s.query = query;
+        s.dirty = true;
+    }
     if s.sources == sources {
         return;
     }
+    // Scope follows saved authority membership, not label or connectivity.
+    // The open artifact has its own owner and must not follow browse scope.
+    let scope_lost = s.scope.as_ref().is_some_and(|owner| {
+        !sources
+            .iter()
+            .any(|source| source.owner.as_ref() == Some(owner))
+    });
+    if scope_lost {
+        s.scope = None;
+    }
+    let query = s.query.trim().to_owned();
     s.libraries.retain(|owner, _| {
         sources
             .iter()
@@ -313,9 +340,11 @@ fn update_sources(w: &mut World) {
             lib.searching = None;
             if s.started && source.route.is_some() {
                 queue(s, owner.clone(), String::new());
-                let q = s.query.trim().to_owned();
-                if !q.is_empty() && sidebar::scope_contains(s.scope.as_deref(), source) {
-                    queue(s, owner.clone(), q);
+                if !scope_lost
+                    && !query.is_empty()
+                    && sidebar::scope_contains(s.scope.as_deref(), source)
+                {
+                    queue(s, owner.clone(), query.clone());
                 }
             }
         }
@@ -330,6 +359,9 @@ fn update_sources(w: &mut World) {
         s.notice = "The workshop connection changed. Check whether the copy was saved.".into();
     }
     s.sources = sources;
+    if scope_lost && s.started && !query.is_empty() {
+        request(s, &query);
+    }
     s.dirty = true;
 }
 fn request(s: &mut State, query: &str) {
@@ -357,7 +389,16 @@ pub fn take_commands(w: &mut World) -> Vec<Command> {
         .unwrap_or_default()
 }
 fn set_scope(w: &mut World, owner: Option<String>) {
+    update_sources(w);
     let s = w.resource_mut::<State>().unwrap();
+    // A menu opened before an inventory change can still offer a removed source.
+    if owner.as_ref().is_some_and(|owner| {
+        !s.sources
+            .iter()
+            .any(|source| source.owner.as_ref() == Some(owner))
+    }) {
+        return;
+    }
     s.scope = owner;
     let q = s.query.trim().to_owned();
     if !q.is_empty() {
@@ -433,6 +474,10 @@ fn refresh(w: &mut World, failed_only: bool) {
         }
     } else {
         request(s, "");
+        let query = s.query.trim().to_owned();
+        if !query.is_empty() {
+            request(s, &query);
+        }
     }
     workshops::retry_browse_connections(w, scope.as_deref());
 }
@@ -586,13 +631,18 @@ fn visible_rows(s: &State) -> Vec<OwnedArtifact> {
         let results = lib
             .results
             .as_ref()
-            .filter(|(q, _)| q.to_lowercase() == query);
+            .filter(|result| result.query.to_lowercase() == query);
+        let mut snapshots = [
+            &lib.recent[..],
+            results.map_or(&[], |result| &result.rows[..]),
+        ];
+        // Prefer the newer requested snapshot for duplicate metadata, regardless
+        // of reply order. A cached snapshot can still supply non-overlapping rows.
+        if results.is_some_and(|result| result.serial > lib.recent_serial) {
+            snapshots.swap(0, 1);
+        }
         let mut seen = std::collections::HashSet::new();
-        for row in results
-            .into_iter()
-            .flat_map(|(_, rows)| rows)
-            .chain(&lib.recent)
-        {
+        for row in snapshots.into_iter().flatten() {
             if !seen.insert((&row.session_id, &row.artifact_id)) {
                 continue;
             }
@@ -639,17 +689,12 @@ pub fn sync(w: &mut World) {
     };
     let s = w.resource::<State>().unwrap();
     let search = s.search;
-    let query = w
-        .get::<Label>(search)
-        .map(|p| p.text.clone())
-        .unwrap_or_default();
     let submitted =
         active && !composing(w) && events::<Submitted>(w).iter().any(|s| s.entity == search);
     let narrow = w.get::<Rect>(s.detail).is_some_and(|r| r.w < 540.);
     let s = w.resource_mut::<State>().unwrap();
-    if s.narrow != narrow || s.query != query || titles.as_ref().is_some_and(|t| t != &s.titles) {
+    if s.narrow != narrow || titles.as_ref().is_some_and(|t| t != &s.titles) {
         s.narrow = narrow;
-        s.query = query;
         if let Some(titles) = titles {
             s.titles = titles;
         }
@@ -721,12 +766,14 @@ pub fn sync(w: &mut World) {
     s.actions.clear();
     let list = s.list;
     let header = s.header;
-    let scope = s.scope.as_deref().map_or_else(
-        || "All workshops".into(),
-        |owner| workshops::source_label(w, owner),
-    );
+    let scope = s.scope.as_ref().and_then(|owner| {
+        s.sources
+            .iter()
+            .find(|source| source.owner.as_ref() == Some(owner))
+    });
+    let label = scope.map_or("All workshops", |source| source.label.as_str());
     let id = next();
-    let scope_button = sidebar::scope_button(w, header, id, &scope);
+    let scope_button = sidebar::scope_button(w, header, id, label);
     w.insert(scope_button, ActionTarget(Action::Scope));
     s.actions.insert(id, Action::Scope);
     panel(
@@ -845,17 +892,27 @@ pub fn sync(w: &mut World) {
         w.get_mut::<Layout>(identity).unwrap().gap = 2.;
         let title = caption(w, identity, title(row), Typography::Emphasis);
         visual::action_hint(w, title, &row.label);
+        let workshop = s.sources.iter().find_map(|source| {
+            (source.owner.as_ref() == Some(&item.owner)).then(|| source.label.as_str())
+        });
+        let retained_label;
+        let workshop = match workshop {
+            Some(label) => label,
+            None => {
+                retained_label = workshops::source_label(w, &item.owner);
+                &retained_label
+            }
+        };
         caption(
             w,
             identity,
             &format!(
                 "{}  ·  {}  ·  {}",
-                s.sources
-                    .iter()
-                    .find(|source| source.owner.as_ref() == Some(&item.owner))
-                    .map(|source| source.label.as_str())
-                    .filter(|label| !label.is_empty())
-                    .unwrap_or("HTML"),
+                if workshop.is_empty() {
+                    "HTML"
+                } else {
+                    workshop
+                },
                 size(row.byte_size),
                 row.stored_at_utc.format("%b %-d, %Y")
             ),
@@ -1027,10 +1084,15 @@ pub fn apply(w: &mut World, u: Update) {
                         item.summary = row.clone();
                     }
                     lib.recent = rows;
+                    lib.recent_serial = serial;
                     lib.error = None;
                 }
                 Ok(Response::Listed(rows)) => {
-                    lib.results = Some((query, rows));
+                    lib.results = Some(SearchSnapshot {
+                        query,
+                        serial,
+                        rows,
+                    });
                     lib.search_error = None;
                 }
                 Err(e) if query.is_empty() => lib.error = Some(e),

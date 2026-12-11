@@ -63,6 +63,8 @@ struct Catalog {
 }
 struct Entry {
     saved: WorkshopServer,
+    // Registry membership is separate from retained connection and view state.
+    saved_for_browse: bool,
     owner: Option<String>,
     status: String,
     connecting: bool,
@@ -183,6 +185,7 @@ pub(crate) fn install_fixture(
         saved.label = (*label).into();
         entries.push(Entry {
             saved,
+            saved_for_browse: true,
             owner: Some((*owner).into()),
             status: "Fixture".into(),
             connecting: false,
@@ -373,14 +376,19 @@ fn load_registry(w: &mut World, result: Result<WorkshopRegistry, String>) {
         }
     };
     let s = w.resource_mut::<Workshops>().unwrap();
+    for entry in &mut s.entries {
+        entry.saved_for_browse = false;
+    }
     for saved in registry.workshops.into_iter().filter(|r| r.kind != "peer") {
         if let Some(entry) = s.entries.iter_mut().find(|e| e.saved.id == saved.id) {
             entry.saved = saved;
+            entry.saved_for_browse = true;
         } else {
             let n = s.entries.len() as u64;
             s.entries.push(Entry {
                 owner: s.aliases.get(&saved.id).cloned(),
                 saved,
+                saved_for_browse: true,
                 status: "Not connected".into(),
                 connecting: false,
                 ready: false,
@@ -623,17 +631,17 @@ pub(crate) fn source_label(w: &World, owner: &str) -> String {
     let Some(s) = w.resource::<Workshops>() else {
         return owner.into();
     };
-    let labels: Vec<_> = s
-        .entries
-        .iter()
-        .filter(|e| e.owner.as_deref() == Some(owner))
-        .map(|e| e.saved.label.as_str())
-        .collect();
-    let label = labels.first().copied().unwrap_or(owner);
-    let duplicate = s
-        .entries
-        .iter()
-        .any(|e| e.saved.label == label && e.owner.as_deref() != Some(owner));
+    source_label_in(s.entries.iter(), owner)
+}
+fn source_label_in<'a>(
+    mut entries: impl Iterator<Item = &'a Entry> + Clone,
+    owner: &str,
+) -> String {
+    let label = entries
+        .clone()
+        .find(|e| e.owner.as_deref() == Some(owner))
+        .map_or(owner, |entry| entry.saved.label.as_str());
+    let duplicate = entries.any(|e| e.saved.label == label && e.owner.as_deref() != Some(owner));
     if duplicate {
         format!(
             "{label} · {}",
@@ -1334,14 +1342,55 @@ pub(crate) fn attach_browse_fixture(
 
 #[cfg(test)]
 pub(crate) fn rename_browse_fixture(w: &mut World, owner: &str, label: &str) {
-    w.resource_mut::<Workshops>()
-        .unwrap()
-        .entries
-        .iter_mut()
-        .find(|e| e.owner.as_deref() == Some(owner))
+    reload_browse_fixture(w, owner, |rows, id| {
+        rows.iter_mut().find(|row| row.id == id).unwrap().label = label.into();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn remove_browse_fixture(w: &mut World, owner: &str) {
+    reload_browse_fixture(w, owner, |rows, id| rows.retain(|row| row.id != id));
+}
+
+#[cfg(test)]
+fn reload_browse_fixture(
+    w: &mut World,
+    owner: &str,
+    edit: impl FnOnce(&mut Vec<WorkshopServer>, &str),
+) {
+    let s = w.resource::<Workshops>().unwrap();
+    let id = saved_browse_entries(s)
+        .find(|entry| entry.owner.as_deref() == Some(owner))
         .unwrap()
         .saved
-        .label = label.into();
+        .id
+        .clone();
+    let mut rows = saved_browse_entries(s)
+        .map(|entry| entry.saved.clone())
+        .collect();
+    edit(&mut rows, &id);
+    load_registry(
+        w,
+        Ok(WorkshopRegistry {
+            version: saved::REGISTRY_VERSION,
+            active_workshop_id: String::new(),
+            workshops: rows,
+        }),
+    );
+}
+
+fn saved_browse_entries(s: &Workshops) -> impl Iterator<Item = &Entry> + Clone {
+    s.entries.iter().filter(|entry| entry.saved_for_browse)
+}
+
+pub(crate) fn browse_auxiliary<'a>(s: &'a Workshops, owner: &str) -> Option<&'a Auxiliary> {
+    if saved_browse_entries(s).any(|entry| entry.owner.as_deref() == Some(owner))
+        && connected(s, owner)
+    {
+        s.auxiliaries.get(owner)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn browse_sources(w: &World) -> Vec<BrowseSource> {
@@ -1357,31 +1406,27 @@ pub(crate) fn browse_sources(w: &World) -> Vec<BrowseSource> {
             connecting: false,
         }];
     };
-    let mut sources: Vec<_> = owners(w)
-        .into_iter()
+    let entries = saved_browse_entries(s);
+    let mut seen = std::collections::HashSet::new();
+    let mut sources: Vec<_> = entries
+        .clone()
+        .filter_map(|entry| entry.owner.as_ref())
+        .filter(|owner| seen.insert(*owner))
         .map(|owner| BrowseSource {
-            label: source_label(w, &owner),
-            route: connected(s, &owner)
-                .then(|| s.auxiliaries.get(&owner)?.route())
-                .flatten(),
-            connecting: s
-                .entries
-                .iter()
-                .any(|e| e.owner.as_ref() == Some(&owner) && e.connecting),
-            owner: Some(owner),
+            label: source_label_in(entries.clone(), owner),
+            route: browse_auxiliary(s, owner).and_then(Auxiliary::route),
+            connecting: entries
+                .clone()
+                .any(|e| e.owner.as_ref() == Some(owner) && e.connecting),
+            owner: Some(owner.clone()),
         })
         .collect();
-    sources.extend(
-        s.entries
-            .iter()
-            .filter(|e| e.owner.is_none())
-            .map(|e| BrowseSource {
-                owner: None,
-                label: e.saved.label.clone(),
-                route: None,
-                connecting: e.connecting,
-            }),
-    );
+    sources.extend(entries.filter(|e| e.owner.is_none()).map(|e| BrowseSource {
+        owner: None,
+        label: e.saved.label.clone(),
+        route: None,
+        connecting: e.connecting,
+    }));
     sources
 }
 
@@ -1389,9 +1434,7 @@ pub(crate) fn retry_browse_connections(w: &mut World, scope: Option<&str>) {
     let Some(s) = w.resource::<Workshops>() else {
         return;
     };
-    let ids: Vec<_> = s
-        .entries
-        .iter()
+    let ids: Vec<_> = saved_browse_entries(s)
         .filter(|e| {
             !e.connecting
                 && scope.is_none_or(|owner| e.owner.as_deref() == Some(owner))

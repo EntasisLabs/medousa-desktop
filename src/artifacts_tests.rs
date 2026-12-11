@@ -1082,3 +1082,236 @@ fn partial_results_retry_and_ignore_superseded_or_reconnected_replies() {
     assert!(missing(s).is_empty());
     assert_eq!(visible_rows(s)[0].summary.label, "Healthy");
 }
+
+#[test]
+fn removed_browse_authority_recovers_all_and_reissues_search_without_redirecting_open_artifact() {
+    let TwoWorkshops {
+        mut app,
+        _dir,
+        mut chat,
+        mut studio,
+        laptop: _laptop,
+    } = two_workshops();
+    let w = app.world_mut();
+    for command in take_commands(w) {
+        let label = match command.owner() {
+            "a" => "Studio report",
+            "b" => "Laptop report",
+            _ => unreachable!(),
+        };
+        listed(w, command, vec![row("same-chat", "same-id", label)]);
+    }
+    let original = crate::routing::qualify("b", "same-chat");
+    trigger(
+        w,
+        |action| matches!(action, Action::Select(key, _) if *key == original),
+    );
+    sync(w);
+    assert!(crate::artifact_preview::inline_snapshot(w).is_some());
+    crate::artifact_preview::drain_commands(w);
+
+    let search = w.resource::<State>().unwrap().search;
+    replace_field_text(w, search, "report");
+    set_scope(w, Some("b".into()));
+    let [pending]: [Command; 1] = take_commands(w).try_into().unwrap();
+    assert!(matches!(&pending.kind, Kind::List(q) if q == "report"));
+    assert_eq!(pending.owner(), "b");
+
+    workshops::rename_browse_fixture(w, "b", "Road kit");
+    sync(w);
+    assert_eq!(w.resource::<State>().unwrap().scope.as_deref(), Some("b"));
+    assert!(workshops::browse_sources(w).iter().any(|source| {
+        source.owner.as_deref() == Some("b") && source.label == "Road kit" && source.route.is_some()
+    }));
+    drop(chat.pop().unwrap());
+    sync(w);
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.scope.as_deref(), Some("b"));
+    assert_eq!(missing(s), ["Road kit · Offline"]);
+    assert_eq!(visible_rows(s)[0].summary.label, "Laptop report");
+    assert!(take_commands(w).is_empty());
+
+    // Remove the saved row while a freshly reconnected transport is still live.
+    chat.push(workshops::recover_fixture(w, "b"));
+    let mut laptop = workshops::attach_browse_fixture(w, "b", 201);
+    sync(w);
+    workshops::remove_browse_fixture(w, "b");
+    sync(w);
+    set_scope(w, Some("b".into())); // Callback from a scope menu opened before removal.
+    let s = w.resource::<State>().unwrap();
+    assert!(s.scope.is_none());
+    assert_eq!(s.query, "report");
+    let selected = s.selected.as_ref().unwrap();
+    assert_eq!(selected.key(), (original.clone(), "same-id".into()));
+    assert_eq!(selected.summary.label, "Laptop report");
+    assert!(route(s, selected).is_none());
+    assert!(crate::artifact_preview::inline_snapshot(w).is_none());
+    assert!(crate::artifact_preview::drain_commands(w).is_empty());
+    assert_eq!(artifact_labels(w), ["Studio report"]);
+    for text in [
+        "Road kit",
+        "Connect this workshop to load the artifact preview.",
+    ] {
+        assert!(
+            w.query::<Label>()
+                .iter()
+                .any(|(_, label)| label.text.contains(text))
+        );
+    }
+
+    let inventory = w.resource::<workshops::Workshops>().unwrap();
+    assert!(workshops::chat_available(w, "b")); // The old Chat transport remains intact.
+    assert!(workshops::browse_auxiliary(inventory, "b").is_none());
+    assert!(
+        w.resource::<State>().unwrap().libraries["a"]
+            .searching
+            .is_some()
+    );
+    crate::auxiliary::dispatch(w);
+    let recovered = receive_library(&mut studio);
+    assert!(laptop.try_recv().is_err());
+    assert_eq!((recovered.owner(), recovered.route()), ("a", 100));
+    assert!(matches!(&recovered.kind, Kind::List(q) if q == "report"));
+    listed(
+        w,
+        recovered,
+        vec![row("older-chat", "older", "Older report")],
+    );
+    listed(
+        w,
+        pending,
+        vec![row("same-chat", "ghost", "Retired report")],
+    );
+    assert_eq!(artifact_labels(w), ["Older report", "Studio report"]);
+
+    trigger(w, |action| matches!(action, Action::Export));
+    assert!(take_commands(w).is_empty());
+    drop(chat.pop().unwrap());
+    trigger(w, |action| matches!(action, Action::Source));
+    assert_eq!(crate::ui::active_chat_session(w), Some(original));
+    while let Ok(request) = chat[0].try_recv() {
+        assert!(!matches!(request.command, crate::backend::Command::Open(_)));
+    }
+}
+
+fn artifact_labels(w: &World) -> Vec<String> {
+    visible_rows(w.resource::<State>().unwrap())
+        .into_iter()
+        .map(|row| row.summary.label)
+        .collect()
+}
+
+#[test]
+fn scoped_refresh_replaces_search_only_rows_and_merges_fresh_duplicate_metadata() {
+    let TwoWorkshops {
+        mut app,
+        _dir,
+        chat: _chat,
+        studio: _studio,
+        laptop: _laptop,
+    } = two_workshops();
+    let w = app.world_mut();
+    for command in take_commands(w) {
+        let rows = if command.owner() == "a" {
+            vec![row("same-chat", "dup", "Recent report")]
+        } else {
+            vec![row("same-chat", "dup", "Laptop report")]
+        };
+        listed(w, command, rows);
+    }
+    let search = w.resource::<State>().unwrap().search;
+    replace_field_text(w, search, "report");
+    set_scope(w, Some("a".into()));
+    let [initial]: [Command; 1] = take_commands(w).try_into().unwrap();
+    listed(
+        w,
+        initial,
+        vec![
+            row("same-chat", "dup", "Cached duplicate report"),
+            row("old-chat", "gone", "Deleted report"),
+        ],
+    );
+    let cached = ["Deleted report", "Cached duplicate report"];
+    assert_eq!(artifact_labels(w), cached);
+
+    let refresh_pair = |w: &mut World| {
+        refresh_all(w);
+        let [recent, search]: [Command; 2] = take_commands(w).try_into().unwrap();
+        assert_eq!((recent.owner(), search.owner()), ("a", "a"));
+        assert!(matches!(&recent.kind, Kind::List(q) if q.is_empty()));
+        assert!(matches!(&search.kind, Kind::List(q) if q == "report"));
+        (recent, search)
+    };
+    let (recent, failed_search) = refresh_pair(w);
+    assert_eq!(artifact_labels(w), cached);
+    listed(
+        w,
+        recent,
+        vec![row("same-chat", "dup", "Updated recent report")],
+    );
+    assert_eq!(
+        artifact_labels(w),
+        ["Deleted report", "Updated recent report"]
+    );
+    undelivered(w, failed_search);
+    assert_eq!(
+        artifact_labels(w),
+        ["Deleted report", "Updated recent report"]
+    );
+    assert_eq!(missing(w.resource::<State>().unwrap()).len(), 1);
+
+    let (stale_recent, stale_search) = refresh_pair(w);
+    let (recent, search) = refresh_pair(w);
+    assert_eq!(
+        artifact_labels(w),
+        ["Deleted report", "Updated recent report"]
+    );
+    // Search can arrive before recents. Its replacement is authoritative for
+    // search-only entries, while recents still supply local matches.
+    listed(
+        w,
+        search,
+        vec![
+            row("archive", "found", "Archive report"),
+            row("same-chat", "dup", "Fresh search report"),
+        ],
+    );
+    assert_eq!(
+        artifact_labels(w),
+        ["Archive report", "Fresh search report"]
+    );
+    listed(
+        w,
+        recent,
+        vec![
+            row("same-chat", "dup", "Fresh recent duplicate report"),
+            row("recent", "new", "New recent report"),
+        ],
+    );
+    listed(
+        w,
+        stale_recent,
+        vec![row("same-chat", "dup", "Stale recent report")],
+    );
+    listed(
+        w,
+        stale_search,
+        vec![row("old-chat", "gone", "Stale search report")],
+    );
+    assert_eq!(
+        artifact_labels(w),
+        ["Archive report", "New recent report", "Fresh search report"]
+    );
+    assert!(missing(w.resource::<State>().unwrap()).is_empty());
+
+    set_scope(w, None);
+    assert_eq!(
+        artifact_labels(w),
+        [
+            "Archive report",
+            "New recent report",
+            "Fresh search report",
+            "Laptop report",
+        ]
+    );
+}

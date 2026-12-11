@@ -450,7 +450,7 @@ pub fn dispatch(world: &mut World) {
     for command in commands {
         if let Command::Library(c) = command {
             let aux = if let Some(s) = world.resource::<crate::workshops::Workshops>() {
-                s.auxiliaries.get(c.owner())
+                crate::workshops::browse_auxiliary(s, c.owner())
             } else if c.owner().is_empty() {
                 world.resource::<Auxiliary>()
             } else {
