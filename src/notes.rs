@@ -48,6 +48,7 @@ pub struct NoteCommand {
 enum Operation {
     Manage(management::Command),
     Catalog(String),
+    LinkRoots,
     List {
         cursor: Option<String>,
         generation: Option<u64>,
@@ -69,6 +70,7 @@ pub struct NoteUpdate {
 enum Response {
     Managed(serde_json::Value),
     Catalog(sources::Catalog),
+    LinkRoots(medousa_types::VaultRootsResponse),
     List(VaultNotesListResponse),
     Found(VaultSearchResponse),
     Loaded(VaultNoteContentResponse),
@@ -163,6 +165,7 @@ struct Notes {
     started: bool,
     initializing: bool,
     pending_navigation: Option<String>,
+    pending_link: Option<PendingLink>,
     pending_create: Option<String>,
     /// The command center's search in flight, and the last one answered.
     finding: Option<(u64, String)>,
@@ -1425,48 +1428,121 @@ pub(crate) fn workspace_open_owned(
 pub(crate) fn link_owner(key: &str) -> Option<String> {
     Some(sources::reference(key)?.0.owner)
 }
+struct PendingLink {
+    serial: u64,
+    path: String,
+    heading: Option<String>,
+    origin: LinkOrigin,
+}
+
+pub(crate) enum LinkOrigin {
+    Note(String),
+    Chat(String),
+    Other,
+}
+
+impl LinkOrigin {
+    fn notice(&self, world: &mut World, message: &str) {
+        match self {
+            Self::Note(key) => link_notice(world, key, message),
+            Self::Chat(session) => crate::ui::link_notice(world, session, message),
+            Self::Other => {}
+        }
+    }
+}
+
+impl Notes {
+    fn cancel_link(&mut self) {
+        if let Some(link) = self.pending_link.take() {
+            self.queue.retain(|c| c.serial != link.serial);
+            self.sources.inflight.remove(&link.serial);
+        }
+    }
+}
+
+pub(crate) fn cancel_link(world: &mut World) {
+    if let Some(n) = world.resource_mut::<Notes>() {
+        n.cancel_link();
+    }
+}
+
+const LINK_UNAVAILABLE: &str =
+    "The note link’s owning workshop is unavailable or its connection changed.";
+const LINK_BLOCKED: &str = "Cannot open the note while Notes navigation is blocked.";
+
 pub(crate) fn open_link(
     world: &mut World,
     owner: &str,
-    emitting: Option<&str>,
+    origin: LinkOrigin,
     path: String,
     heading: Option<String>,
-) -> bool {
-    if !world.resource::<Notes>().is_some_and(|n| n.sources.enabled) {
-        if crate::workshops::navigate_binding(world, crate::surfaces::SurfaceId::Notes, owner) {
+) {
+    use crate::surfaces::{self, SurfaceId};
+    cancel_link(world);
+    if !merged(world) {
+        if crate::workshops::navigate_binding(world, SurfaceId::Notes, owner) {
             open_path(world, path, heading);
-            return true;
+        } else {
+            origin.notice(world, LINK_UNAVAILABLE);
         }
-        return false;
+        return;
     }
-    let from = emitting.and_then(sources::reference).map(|(v, _)| v);
-    // A path-only reference from another surface carries no historical root.
-    // Resolve only when the owning workshop has an unambiguous configured vault.
-    let vault = from.or_else(|| {
-        let roots = world.resource::<Notes>()?.sources.roots(owner)?;
-        let [root] = roots.roots.as_slice() else {
-            return None;
-        };
-        Some(Vault {
-            owner: owner.into(),
-            root: root.id.clone(),
-        })
+    surfaces::select(world, SurfaceId::Notes);
+    if surfaces::effective(world) != SurfaceId::Notes {
+        origin.notice(world, LINK_BLOCKED);
+        return;
+    }
+    sources::sync(world);
+    let n = world.resource_mut::<Notes>().unwrap();
+    let target = n.sources.target(owner, None);
+    if target.route.is_none() {
+        origin.notice(world, LINK_UNAVAILABLE);
+        return;
+    }
+    if !management::valid_path(&path) {
+        origin.notice(world, "This note link does not contain a valid note path.");
+        return;
+    }
+    // Use a fresh roots-only read from the emitting workshop. Sidebar recents
+    // and search may be missing, stale, or scoped to another workshop.
+    let serial = n.enqueue_target(Operation::LinkRoots, Some(target));
+    n.pending_link = Some(PendingLink {
+        serial,
+        path,
+        heading,
+        origin,
     });
-    if let Some(vault) = vault.filter(|v| v.owner == owner) {
-        open_path(world, vault.key(&path), heading);
-        true
-    } else {
-        if let Some(key) = emitting {
-            link_notice(
-                world,
-                key,
-                "This note link has no unambiguous vault identity.",
-            );
-        }
-        crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
-        false
-    }
 }
+
+fn resolve_link(
+    link: &PendingLink,
+    owner: &str,
+    roots: medousa_types::VaultRootsResponse,
+) -> Result<String, &'static str> {
+    let root = if let LinkOrigin::Note(key) = &link.origin {
+        let (vault, _) = sources::reference(key)
+            .filter(|(v, _)| v.owner == owner)
+            .ok_or("This note link does not have a known vault identity.")?;
+        roots.roots.iter().find(|root| root.id == vault.root)
+    } else if let [root] = roots.roots.as_slice() {
+        Some(root)
+    } else if roots.roots.is_empty() {
+        return Err("The note link’s owning workshop has no configured vault.");
+    } else {
+        return Err(
+            "This note link is ambiguous. Open the note from the emitting workshop’s vault catalog.",
+        );
+    };
+    let root = root
+        .filter(|r| !r.id.is_empty())
+        .ok_or("The note link’s vault is not configured on its owning workshop.")?;
+    Ok(Vault {
+        owner: owner.into(),
+        root: root.id.clone(),
+    }
+    .key(&link.path))
+}
+
 pub(crate) fn open_path(world: &mut World, path: String, heading: Option<String>) {
     crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
     if crate::surfaces::effective(world) != crate::surfaces::SurfaceId::Notes {
@@ -1567,6 +1643,7 @@ fn open_path_retained(world: &mut World, path: String, heading: Option<String>) 
     let Some(mut n) = world.resource_mut::<Notes>().map(std::mem::take) else {
         return false;
     };
+    n.cancel_link();
     capture(world, &mut n);
     capture_rich(world, &mut n);
     if n.sources.enabled && sources::reference(&path).is_none() {
@@ -1593,6 +1670,7 @@ fn open_path_retained(world: &mut World, path: String, heading: Option<String>) 
     true
 }
 fn open_note(world: &mut World, n: &mut Notes, path: String) {
+    n.cancel_link();
     if n.management.pending.is_some() || n.sources.enabled && sources::reference(&path).is_none() {
         return;
     }
@@ -1796,6 +1874,7 @@ pub fn tick(world: &mut World) {
             }
             TreeEventKind::Selected(Some(id)) | TreeEventKind::Activated(id) => {
                 if let Some(path) = n.tree_paths.get(&id).cloned() {
+                    n.cancel_link();
                     if n.selected.as_ref() != Some(&path) {
                         open_note(world, &mut n, path);
                         // Restore authoritative selection after a composition or
@@ -2168,6 +2247,14 @@ pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
     NoteUpdate { command: c, result }
 }
 async fn execute_operation(client: &MedousaClient, c: &NoteCommand) -> Result<Response, String> {
+    if matches!(c.operation, Operation::LinkRoots) {
+        return client
+            .vault()
+            .list_roots()
+            .await
+            .map(Response::LinkRoots)
+            .map_err(|e| e.to_string());
+    }
     if let Operation::Catalog(query) = &c.operation {
         return sources::catalog(client, query).await.map(Response::Catalog);
     }
@@ -2187,7 +2274,7 @@ async fn execute_operation(client: &MedousaClient, c: &NoteCommand) -> Result<Re
         }
     }
     let result = match &c.operation {
-        Operation::Manage(_) | Operation::Catalog(_) => unreachable!(),
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => unreachable!(),
         Operation::List { cursor, generation } => client
             .vault()
             .list_notes(&VaultNotesQuery {
@@ -2297,6 +2384,30 @@ fn apply_inner(world: &mut World, u: NoteUpdate, disconnected: bool) {
         *world.resource_mut::<Notes>().unwrap() = n;
         return;
     }
+    if matches!(c.operation, Operation::LinkRoots) {
+        let link = n.pending_link.take_if(|link| link.serial == c.serial);
+        *world.resource_mut::<Notes>().unwrap() = n;
+        if let Some(link) = link
+            && crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes
+        {
+            let target = c.target.as_ref().unwrap();
+            let resolved = match result {
+                _ if disconnected => Err(LINK_UNAVAILABLE),
+                Ok(Response::LinkRoots(roots)) => resolve_link(&link, &target.owner, roots),
+                _ => Err("Could not discover vaults on the note link’s owning workshop."),
+            };
+            match resolved {
+                Ok(key) => {
+                    if !open_path_retained(world, key, link.heading) {
+                        link.origin.notice(world, LINK_BLOCKED);
+                    }
+                    tick(world);
+                }
+                Err(message) => link.origin.notice(world, message),
+            }
+        }
+        return;
+    }
     if let Operation::Catalog(query) = &c.operation {
         sources::apply_catalog(&mut n, &c, query, result);
         *world.resource_mut::<Notes>().unwrap() = n;
@@ -2324,7 +2435,7 @@ fn apply_inner(world: &mut World, u: NoteUpdate, disconnected: bool) {
         return;
     }
     let valid = match &c.operation {
-        Operation::Manage(_) | Operation::Catalog(_) => false,
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => false,
         Operation::List { .. } => n.list_pending == Some(c.serial),
         Operation::Find(_) => n.finding.as_ref().is_some_and(|f| f.0 == c.serial),
         Operation::Load(path) => n.loads.get(path) == Some(&c.serial),
@@ -2335,7 +2446,7 @@ fn apply_inner(world: &mut World, u: NoteUpdate, disconnected: bool) {
         return;
     }
     match c.operation {
-        Operation::Manage(_) | Operation::Catalog(_) => unreachable!(),
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => unreachable!(),
         Operation::List { cursor, .. } => {
             n.list_pending = None;
             match result {

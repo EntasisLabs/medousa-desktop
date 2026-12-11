@@ -673,7 +673,13 @@ fn run(w: &mut World, a: Action) {
             Action::OpenNote(path) => {
                 if let Some(b) = crate::workshops::binding(w, crate::surfaces::SurfaceId::Settings)
                 {
-                    crate::notes::open_link(w, &b.authority, None, path, None);
+                    crate::notes::open_link(
+                        w,
+                        &b.authority,
+                        crate::notes::LinkOrigin::Other,
+                        path,
+                        None,
+                    );
                 } else if !crate::notes::merged(w) {
                     crate::notes::open_path(w, path, None);
                 }

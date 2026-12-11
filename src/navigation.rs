@@ -167,15 +167,12 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
     };
     match target {
         Target::Note(path, fragment) => {
-            if !crate::notes::open_link(world, &owner, note.as_deref(), path, fragment)
-                && let Some(session) = &session
-            {
-                crate::ui::link_notice(
-                    world,
-                    session,
-                    "This note link does not specify a vault. Open it from the emitting workshop’s Notes catalog.",
-                );
-            }
+            let origin = match (note, session) {
+                (Some(key), _) => crate::notes::LinkOrigin::Note(key),
+                (None, Some(session)) => crate::notes::LinkOrigin::Chat(session),
+                _ => crate::notes::LinkOrigin::Other,
+            };
+            crate::notes::open_link(world, &owner, origin, path, fragment);
         }
         Target::Code { work, path, line } => {
             if crate::workshops::navigate_binding(world, SurfaceId::Code, &owner) {

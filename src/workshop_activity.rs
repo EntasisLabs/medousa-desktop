@@ -212,7 +212,13 @@ pub(super) fn open(world: &mut World, target: Open) {
         }
         Open::Note(path) => {
             if let Some(b) = crate::workshops::binding(world, SurfaceId::Settings) {
-                crate::notes::open_link(world, &b.authority, None, path, None);
+                crate::notes::open_link(
+                    world,
+                    &b.authority,
+                    crate::notes::LinkOrigin::Other,
+                    path,
+                    None,
+                );
             } else if !crate::notes::merged(world) {
                 crate::notes::open_path(world, path, None);
             }

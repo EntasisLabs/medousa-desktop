@@ -1708,59 +1708,6 @@ fn a_titled_note_waits_for_the_vault_then_is_created_once() {
 }
 
 #[test]
-fn navigation_rich_editor_link_event_opens_relative_note_without_losing_draft() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = crate::ui::app();
-    let _channels = crate::workshops::install_fixture(
-        app.world_mut(),
-        dir.path().join("sources.json"),
-        &[("authority-a", "A")],
-    );
-    app.world_mut().insert_resource(Viewport::new(1000., 800.));
-    app.update();
-    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
-    let w = app.world_mut();
-    let vault = Vault {
-        owner: "authority-a".into(),
-        root: "first".into(),
-    };
-    let first = vault.key("folder/current.md");
-    click(w, Action::Open(first.clone()));
-    let c = drain_commands(w)
-        .into_iter()
-        .find(|c| matches!(c.operation, Operation::Load(_)))
-        .unwrap();
-    apply_inner(
-        w,
-        NoteUpdate {
-            command: c,
-            result: Ok(Response::Loaded(response(
-                "folder/current.md",
-                "[Next](Next.md)",
-                Some("v1"),
-            ))),
-        },
-        true,
-    );
-    edit(w, &first, "[Next](Next.md) unsaved");
-    let rich = w.resource::<Notes>().unwrap().views[&first].rich.root;
-    assert_eq!(link_context(w, rich).as_deref(), Some(first.as_str()));
-    send(
-        w,
-        LinkActivated {
-            view: rich,
-            href: "Next.md".into(),
-        },
-    );
-    app.update();
-    let n = app.world().resource::<Notes>().unwrap();
-    assert_eq!(n.selected, Some(vault.key("folder/Next.md")));
-    let draft = n.core.get(&first).unwrap();
-    assert!(draft.dirty);
-    assert_eq!(draft.content, "[Next](Next.md) unsaved");
-}
-
-#[test]
 fn navigation_heading_scrolls_to_offscreen_duplicate_in_preview() {
     let mut app = fixture();
     let body = format!(
@@ -2080,7 +2027,7 @@ mod workshops_notes {
         );
     }
     impl Fixture {
-        fn new() -> Self {
+        fn unloaded() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut app = crate::ui::app();
             let w = app.world_mut();
@@ -2093,15 +2040,18 @@ mod workshops_notes {
             let b = workshops::attach_browse_fixture(w, "b", 22);
             w.insert_resource(Viewport::new(1200., 850.));
             app.update();
-            crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
-            let mut f = Self {
+            Self {
                 app,
                 dir,
                 _chat,
                 a,
                 b,
-            };
+            }
+        }
+        fn new() -> Self {
+            let mut f = Self::unloaded();
             let w = f.app.world_mut();
+            crate::surfaces::select(w, crate::surfaces::SurfaceId::Notes);
             auxiliary::dispatch(w);
             reply(
                 w,
@@ -2123,6 +2073,309 @@ mod workshops_notes {
             f
         }
     }
+    const DATE: &str = "2026-11-01T00:00:00Z";
+
+    fn chat_view(w: &mut World, owner: &str) -> Entity {
+        let session = crate::routing::qualify(owner, "link-fixture");
+        let chat = &mut w.resource_mut::<crate::ui::Model>().unwrap().chat;
+        chat.hydrate(session.clone(), owner.into(), vec![], None)
+            .unwrap();
+        chat.status = "Original chat status".into();
+        let parent = w.spawn((Layout::column(),));
+        let root = crate::timeline::setup(w, parent);
+        let snapshot = serde_json::from_value(json!({
+            "sessionId": session, "authorityId": owner, "revision": 1, "items": []
+        }))
+        .unwrap();
+        crate::timeline::sync(w, root, Some(&snapshot));
+        let view = w.spawn((Layout::column(),));
+        set_parent(w, view, root);
+        view
+    }
+
+    #[test]
+    fn navigation_rich_editor_link_event_opens_relative_note_without_losing_draft() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        let v = vault("a", "Personal");
+        let first = v.key("folder/current.md");
+        click(w, Action::Open(first.clone()));
+        auxiliary::dispatch(w);
+        reply(
+            w,
+            command(&mut f.a),
+            Response::Loaded(response("folder/current.md", "[Next](Next.md)", Some("v1"))),
+        );
+        edit(w, &first, "[Next](Next.md) unsaved");
+        let rich = w.resource::<Notes>().unwrap().views[&first].rich.root;
+        assert_eq!(link_context(w, rich).as_deref(), Some(first.as_str()));
+        send(
+            w,
+            LinkActivated {
+                view: rich,
+                href: "Next.md".into(),
+            },
+        );
+        f.app.update();
+        let w = f.app.world_mut();
+        let roots = command(&mut f.a);
+        assert!(matches!(roots.operation, Operation::LinkRoots));
+        assert_eq!(roots.target(), Some(("a", Some(11))));
+        assert_eq!(selected_path(w).as_ref(), Some(&first));
+        reply(
+            w,
+            roots,
+            Response::LinkRoots(
+                catalog(&[
+                    ("Personal", "Emitting vault", DATE),
+                    ("Archive", "Other vault", DATE),
+                ])
+                .roots,
+            ),
+        );
+        let n = w.resource::<Notes>().unwrap();
+        assert_eq!(n.selected, Some(v.key("folder/Next.md")));
+        let draft = n.core.get(&first).unwrap();
+        assert!(draft.dirty);
+        assert_eq!(draft.content, "[Next](Next.md) unsaved");
+    }
+
+    #[test]
+    fn first_chat_link_waits_for_emitter_roots_and_keeps_heading() {
+        let mut f = Fixture::unloaded();
+        let w = f.app.world_mut();
+        let view = chat_view(w, "b");
+        w.resource_mut::<Notes>().unwrap().sources.scope = Some("a".into());
+        crate::navigation::follow(w, view, "medousa://vault/folder/same.md#Deep%20Heading");
+        auxiliary::dispatch(w);
+        assert!(matches!(command(&mut f.a).operation, Operation::Catalog(_)));
+        assert!(matches!(command(&mut f.b).operation, Operation::Catalog(_)));
+        let roots = command(&mut f.b);
+        assert!(matches!(roots.operation, Operation::LinkRoots));
+        assert_eq!(roots.target(), Some(("b", Some(22))));
+        assert!(selected_path(w).is_none());
+        assert!(w.resource::<Notes>().unwrap().sources.roots("b").is_none());
+        assert_eq!(
+            w.resource::<crate::ui::Model>().unwrap().chat.status,
+            "Original chat status"
+        );
+        reply(
+            w,
+            roots,
+            Response::LinkRoots(catalog(&[("Personal", "Laptop", DATE)]).roots),
+        );
+
+        let key = vault("b", "Personal").key("folder/same.md");
+        let n = w.resource::<Notes>().unwrap();
+        assert_eq!(n.selected.as_ref(), Some(&key));
+        assert_eq!(
+            n.pending_heading,
+            Some((key.clone(), "Deep Heading".into()))
+        );
+        assert_eq!(n.sources.scope.as_deref(), Some("a"));
+        assert_eq!(
+            w.resource::<crate::ui::Model>().unwrap().chat.status,
+            "Original chat status"
+        );
+        auxiliary::dispatch(w);
+        let load = command(&mut f.b);
+        assert!(matches!(load.operation, Operation::Load(ref path) if path == &key));
+        assert_eq!(load.target(), Some(("b", Some(22))));
+        assert!(f.a.try_recv().is_err());
+    }
+
+    #[test]
+    fn chat_link_does_not_guess_from_a_stale_single_root_or_other_scope() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        w.resource_mut::<Notes>().unwrap().sources.scope = Some("a".into());
+        let view = chat_view(w, "b");
+        crate::navigation::follow(w, view, "medousa://vault/same.md");
+        auxiliary::dispatch(w);
+        let roots = command(&mut f.b);
+        assert!(matches!(roots.operation, Operation::LinkRoots));
+        reply(
+            w,
+            roots,
+            Response::LinkRoots(
+                catalog(&[
+                    ("Personal", "Laptop", DATE),
+                    ("Archive", "Also configured", DATE),
+                ])
+                .roots,
+            ),
+        );
+        let n = w.resource::<Notes>().unwrap();
+        assert!(n.pending_link.is_none());
+        assert!(n.selected.is_none());
+        assert!(n.loads.is_empty());
+        assert!(n.queue.is_empty());
+        assert!(
+            w.resource::<crate::ui::Model>()
+                .unwrap()
+                .chat
+                .status
+                .contains("ambiguous")
+        );
+        assert!(f.a.try_recv().is_err());
+    }
+
+    #[test]
+    fn deferred_link_replies_cannot_override_newer_navigation_or_surface_exit() {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        let view = chat_view(w, "b");
+        let single = || Response::LinkRoots(catalog(&[("Personal", "Laptop", DATE)]).roots);
+        crate::navigation::follow(w, view, "medousa://vault/old.md#Old");
+        auxiliary::dispatch(w);
+        let old = command(&mut f.b);
+        crate::navigation::follow(w, view, "medousa://vault/new.md#New");
+        auxiliary::dispatch(w);
+        let new = command(&mut f.b);
+        reply(w, old, single());
+        assert!(selected_path(w).is_none());
+        reply(w, new, single());
+        let new_key = vault("b", "Personal").key("new.md");
+        assert_eq!(selected_path(w).as_ref(), Some(&new_key));
+        auxiliary::dispatch(w);
+        assert!(matches!(command(&mut f.b).operation, Operation::Load(_)));
+
+        for leave in [false, true] {
+            crate::navigation::follow(w, view, "medousa://vault/ignored.md");
+            auxiliary::dispatch(w);
+            let old = command(&mut f.b);
+            let sidebar_key = vault("a", "Personal").key("folder/same.md");
+            if leave {
+                crate::surfaces::select(w, crate::surfaces::SurfaceId::Chat);
+                crate::surfaces::select(w, crate::surfaces::SurfaceId::Notes);
+            } else {
+                click(w, Action::Open(sidebar_key.clone()));
+            }
+            reply(w, old, single());
+            assert_eq!(selected_path(w), Some(sidebar_key));
+        }
+    }
+
+    #[test]
+    fn link_discovery_fails_closed_on_removed_owner_changed_route_and_unknown_vault() {
+        for mode in ["removed", "route", "vault"] {
+            let mut f = Fixture::new();
+            let w = f.app.world_mut();
+            let origin = if mode == "vault" {
+                LinkOrigin::Note(vault("b", "Unknown").key("source.md"))
+            } else {
+                LinkOrigin::Other
+            };
+            open_link(w, "b", origin, "same.md".into(), None);
+            auxiliary::dispatch(w);
+            let roots = command(&mut f.b);
+            assert!(matches!(roots.operation, Operation::LinkRoots));
+            match mode {
+                "removed" => workshops::remove_browse_fixture(w, "b"),
+                "route" => f.b = workshops::attach_browse_fixture(w, "b", 23),
+                _ => (),
+            }
+            reply(
+                w,
+                roots,
+                Response::LinkRoots(catalog(&[("Personal", "Laptop", DATE)]).roots),
+            );
+            let n = w.resource::<Notes>().unwrap();
+            assert!(n.pending_link.is_none(), "{mode}");
+            assert!(n.selected.is_none(), "{mode}");
+            assert!(n.loads.is_empty(), "{mode}");
+            if mode == "vault" {
+                assert!(
+                    n.errors[&vault("b", "Unknown").key("source.md")].contains("not configured")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_workshops_clears_missing_folder_but_preserves_draft_and_exact_save() {
+        for remove_owner in [false, true] {
+            let mut f = Fixture::new();
+            let w = f.app.world_mut();
+            let folder = vault("b", "Personal");
+            let key = folder.key("folder/same.md");
+            click(w, Action::Open(key.clone()));
+            auxiliary::dispatch(w);
+            reply(
+                w,
+                command(&mut f.b),
+                Response::Loaded(response("folder/same.md", "Original", Some("version"))),
+            );
+            edit(w, &key, "Unsaved draft");
+            click(w, Action::Folder(folder.clone()));
+            click(w, Action::Save);
+            auxiliary::dispatch(w);
+            let save = command(&mut f.b);
+            assert!(matches!(save.operation, Operation::Save { ref path, .. } if path == &key));
+            assert_eq!(save.target(), Some(("b", Some(22))));
+
+            click(w, Action::Refresh);
+            auxiliary::dispatch(w);
+            let failed = command(&mut f.b);
+            apply(
+                w,
+                NoteUpdate {
+                    command: failed,
+                    result: Err("temporary failure".into()),
+                },
+            );
+            assert_eq!(
+                w.resource::<Notes>().unwrap().sources.folder.as_ref(),
+                Some(&folder)
+            );
+
+            if remove_owner {
+                f._chat[1].close();
+                sources::sync(w);
+                assert_eq!(
+                    w.resource::<Notes>().unwrap().sources.folder.as_ref(),
+                    Some(&folder)
+                );
+                workshops::remove_browse_fixture(w, "b");
+                sources::sync(w);
+            } else {
+                click(w, Action::Refresh);
+                auxiliary::dispatch(w);
+                let stale = command(&mut f.b);
+                click(w, Action::Refresh);
+                auxiliary::dispatch(w);
+                let current = command(&mut f.b);
+                reply(
+                    w,
+                    stale,
+                    Response::Catalog(catalog(&[("Different", "Stale", DATE)])),
+                );
+                assert_eq!(
+                    w.resource::<Notes>().unwrap().sources.folder.as_ref(),
+                    Some(&folder)
+                );
+                reply(
+                    w,
+                    current,
+                    Response::Catalog(catalog(&[("Different", "New vault", DATE)])),
+                );
+            }
+            let n = w.resource::<Notes>().unwrap();
+            assert!(n.sources.scope.is_none());
+            assert!(n.sources.folder.is_none());
+            assert!(matches!(n.browse, Browse::Recent));
+            assert!(n.group.is_none() && n.expanded.is_empty());
+            assert_eq!(n.selected.as_ref(), Some(&key));
+            assert_eq!(n.core.get(&key).unwrap().content, "Unsaved draft");
+            assert!(n.core.get(&key).unwrap().dirty);
+            if remove_owner {
+                assert!(n.uncertain.contains(&key));
+            } else {
+                assert_eq!(n.saves.get(&key), Some(&save.serial));
+            }
+        }
+    }
+
     #[test]
     fn recent_uses_timestamps_and_preserves_same_paths_and_vault_ids() {
         let mut f = Fixture::new();

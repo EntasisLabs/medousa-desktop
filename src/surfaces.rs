@@ -613,6 +613,9 @@ pub fn select(world: &mut World, target: SurfaceId) {
     if composing {
         return;
     }
+    if host.active == SurfaceId::Notes {
+        crate::notes::cancel_link(world);
+    }
     crate::multiplexer::leaving(world, target);
     remember_focus(world);
     let host = world.resource::<SurfaceHost>().unwrap();

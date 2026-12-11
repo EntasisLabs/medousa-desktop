@@ -352,6 +352,13 @@ pub(super) fn refresh(n: &mut Notes, search_only: bool) {
     n.redraw = true;
 }
 
+fn clear_folder(n: &mut Notes) {
+    n.sources.folder = None;
+    n.browse = Browse::Recent;
+    n.group = None;
+    n.expanded.clear();
+}
+
 pub(super) fn apply_catalog(
     n: &mut Notes,
     c: &NoteCommand,
@@ -372,6 +379,15 @@ pub(super) fn apply_catalog(
     }
     match result {
         Ok(Response::Catalog(mut catalog)) => {
+            // Only the canonical (non-search) catalog owns Folders. A failed
+            // request or failed per-root note search is not evidence of removal.
+            if !search
+                && n.sources.folder.as_ref().is_some_and(|v| {
+                    v.owner == target.owner && !catalog.roots.roots.iter().any(|r| r.id == v.root)
+                })
+            {
+                clear_folder(n);
+            }
             n.sources.errors.remove(&key);
             let results = if search {
                 &mut n.sources.searches
@@ -422,9 +438,9 @@ pub(super) fn sync(w: &mut World) {
         .is_some_and(|owner| !exists(owner))
     {
         n.sources.scope = None;
-        n.sources.folder = None;
-        n.browse = Browse::Recent;
-        n.group = None;
+        clear_folder(n);
+    } else if n.sources.folder.as_ref().is_some_and(|v| !exists(&v.owner)) {
+        clear_folder(n);
     }
     // Never transfer an in-flight operation (or its eventual reply) to a new
     // transport. A lost mutation is uncertain and only the original note may
