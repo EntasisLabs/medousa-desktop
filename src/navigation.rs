@@ -13,7 +13,7 @@ enum Target {
     },
     External(String),
 }
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
@@ -175,8 +175,20 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
             crate::notes::open_link(world, &owner, origin, path, fragment);
         }
         Target::Code { work, path, line } => {
-            if crate::workshops::navigate_binding(world, SurfaceId::Code, &owner) {
-                crate::code::open_location(world, &work, &path, line);
+            // Legacy unqualified Notes links may use a bound vault for note
+            // navigation, but cannot name the owner of an undertaking.
+            let code_owner = note
+                .as_deref()
+                .map_or(Some(owner), crate::notes::link_owner);
+            if !code_owner
+                .is_some_and(|owner| crate::code::open_location(world, &owner, &work, &path, line))
+            {
+                let message = "Could not open Code in its owning workshop. Check availability and pending edits.";
+                if let Some(session) = session.as_deref() {
+                    crate::ui::link_notice(world, session, message);
+                } else if let Some(note) = note.as_deref() {
+                    crate::notes::link_notice(world, note, message);
+                }
             }
         }
         Target::External(_) => unreachable!(),

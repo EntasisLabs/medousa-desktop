@@ -228,8 +228,13 @@ pub(super) fn open(world: &mut World, target: Open) {
             crate::reviews::workspace_open(world, &work);
         }
         Open::Project { work, .. } => {
-            crate::surfaces::select(world, SurfaceId::Code);
-            crate::code::open_work(world, &work);
+            let owner = crate::workshops::binding(world, SurfaceId::Settings).map(|b| b.authority);
+            if crate::code::bind_owner(world, owner.as_deref()) {
+                crate::surfaces::select(world, SurfaceId::Code);
+                if crate::surfaces::effective(world) == SurfaceId::Code {
+                    crate::code::open_work(world, &work);
+                }
+            }
         }
     }
 }

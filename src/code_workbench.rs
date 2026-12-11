@@ -1237,3 +1237,7 @@ pub(super) fn apply(
 #[cfg(test)]
 #[path = "code_workbench_tests.rs"]
 mod tests;
+
+pub(super) fn has_uncertain_run(c: &Code) -> bool {
+    !c.workbench.run_uncertain.is_empty()
+}

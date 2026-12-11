@@ -881,6 +881,13 @@ fn rekey(w: &mut World, c: &mut Code, from: &Key, to: &Key) {
     }
 }
 
+pub(super) fn connection_changed(c: &mut Code) {
+    c.plain.autosaves.clear();
+    c.plain.leaving.clear();
+    c.plain.focused = None;
+    c.plain.autosave_wake = None;
+}
+
 pub(super) fn tick(w: &mut World, c: &mut Code) {
     autosave(w, c);
     let now = Instant::now();

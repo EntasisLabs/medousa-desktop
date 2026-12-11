@@ -1028,7 +1028,8 @@ fn reopen(w: &mut World, r: &Resource) {
     if !matches!(
         target,
         SurfaceId::Chat | SurfaceId::Create | SurfaceId::Notes
-    ) && owner(w, target).as_deref() != Some(owner_id)
+    ) && !matches!(r, Resource::Code { .. })
+        && owner(w, target).as_deref() != Some(owner_id)
     {
         w.resource_mut::<State>().unwrap().notice="Open this resource from its owning workshop in the focused view, then return to Workspace. Its reference has been preserved.".into();
         return;
@@ -1051,7 +1052,10 @@ fn reopen(w: &mut World, r: &Resource) {
         Resource::Note { path, root_id, .. } => {
             crate::notes::workspace_open_owned(w, owner_id, root_id.as_deref(), path)
         }
-        Resource::Code { work_id, path, .. } => crate::code::workspace_open(w, work_id, path),
+        Resource::Code { work_id, path, .. } => {
+            crate::code::bind_owner(w, Some(owner_id))
+                && crate::code::workspace_open(w, work_id, path)
+        }
         Resource::FolderCode {
             folder_id, path, ..
         } => crate::code::workspace_open_folder(w, folder_id, path),

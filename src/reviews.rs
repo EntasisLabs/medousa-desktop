@@ -1109,7 +1109,13 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     let open = s.open_code.take();
     w.insert_resource(s);
     if let Some((work, path)) = open {
-        crate::code::open_file(w, &work, &path);
+        let owner =
+            crate::workshops::binding(w, crate::surfaces::SurfaceId::Reviews).map(|b| b.authority);
+        if !crate::code::open_file(w, owner.as_deref(), &work, &path) {
+            let s = w.resource_mut::<State>().unwrap();
+            s.message = "Could not open Code in this review's workshop. Check availability and pending edits.".into();
+            s.redraw = true;
+        }
     }
     true
 }
@@ -1584,7 +1590,13 @@ pub fn apply(w: &mut World, u: Update) {
     let open = s.open_code.take();
     w.insert_resource(s);
     if let Some((work, path)) = open {
-        crate::code::open_file(w, &work, &path);
+        let owner =
+            crate::workshops::binding(w, crate::surfaces::SurfaceId::Reviews).map(|b| b.authority);
+        if !crate::code::open_file(w, owner.as_deref(), &work, &path) {
+            let s = w.resource_mut::<State>().unwrap();
+            s.message.push_str(" Could not open Code in this review’s workshop; check availability and pending edits.");
+            s.redraw = true;
+        }
     }
 }
 fn file_matches(v: &Value, r: &Revision, path: &str) -> bool {

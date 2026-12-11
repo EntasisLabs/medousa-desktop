@@ -75,7 +75,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
         return false;
     }
     let initial = crate::workshops::binding(world, target).is_none();
-    let safe = initial
+    let safe = (initial && target != SurfaceId::Code)
         || match target {
             SurfaceId::Notes => crate::notes::can_rebind(world),
             SurfaceId::Reviews => crate::reviews::can_rebind(world),
