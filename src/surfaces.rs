@@ -78,7 +78,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             SurfaceId::Create => crate::create::can_rebind(world),
             SurfaceId::Reviews => crate::reviews::can_rebind(world),
             SurfaceId::Code => crate::code::can_rebind(world),
-            SurfaceId::Artifacts => crate::artifacts::can_rebind(world),
             SurfaceId::Terminal => crate::terminal::can_rebind(world),
             SurfaceId::Data => crate::data::can_rebind(world),
             _ => false,
@@ -92,7 +91,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             | SurfaceId::Create
             | SurfaceId::Reviews
             | SurfaceId::Code
-            | SurfaceId::Artifacts
             | SurfaceId::Terminal
             | SurfaceId::Data
     ) {
@@ -120,10 +118,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
         SurfaceId::Code => {
             crate::code::mount(world, root);
             crate::code::activate(world);
-        }
-        SurfaceId::Artifacts => {
-            crate::artifacts::mount(world, root);
-            crate::artifacts::activate(world);
         }
         SurfaceId::Terminal => {
             crate::terminal::mount_view(world, root);

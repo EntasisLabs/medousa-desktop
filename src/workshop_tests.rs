@@ -355,20 +355,6 @@ fn vault_and_canvas_destinations_are_view_local_and_epoch_fenced() {
     );
 }
 #[test]
-fn artifact_destination_is_independent_rebindable_and_source_chat_stays_with_owner() {
-    let (mut app, _dir, _channels) = boot();
-    choose(&mut app, SurfaceId::Artifacts, 1);
-    let old = workshops::binding(app.world(), SurfaceId::Artifacts).unwrap();
-    assert_eq!(old.authority, "authority-b");
-    let notes = workshops::binding(app.world(), SurfaceId::Notes);
-    choose(&mut app, SurfaceId::Artifacts, 0);
-    let new = workshops::binding(app.world(), SurfaceId::Artifacts).unwrap();
-    assert_eq!(new.authority, "authority-a");
-    assert!(!new.accepts(&old));
-    assert_eq!(workshops::binding(app.world(), SurfaceId::Notes), notes);
-}
-
-#[test]
 fn saved_settings_defaults_reach_next_chat_without_restart() {
     let (mut app, _dir, _channels) = boot();
     choose(&mut app, SurfaceId::Chat, 0);

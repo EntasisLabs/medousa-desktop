@@ -35,6 +35,7 @@ mod routing;
 mod runtimes;
 mod saved_transport;
 mod settings;
+mod sidebar_sources;
 mod sidebars;
 mod source_preferences;
 mod surfaces;

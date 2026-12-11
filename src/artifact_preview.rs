@@ -15,7 +15,7 @@ struct Source {
 impl Component for Source {}
 pub struct Request {
     pub session: String,
-    id: String,
+    pub(crate) id: String,
     nonce: u64,
 }
 pub struct Update {
@@ -244,16 +244,11 @@ pub fn park_inline(world: &mut World, parking: Entity) {
 
 /// Inline document viewport. Reparenting the same source preserves DOM and scroll.
 pub fn inline(world: &mut World, parent: Entity, session: &str, id: &str, label: &str) {
-    let binding = crate::workshops::binding(world, crate::surfaces::SurfaceId::Artifacts);
     let existing = world
         .resource::<State>()
         .and_then(|s| s.viewer.as_ref())
         .filter(|v| {
-            v.inline
-                && v.source.session == session
-                && v.source.id == id
-                && v.binding == binding
-                && world.is_alive(v.root)
+            v.inline && v.source.session == session && v.source.id == id && world.is_alive(v.root)
         })
         .map(|v| v.root);
     if let Some(root) = existing {
@@ -310,7 +305,7 @@ pub fn inline(world: &mut World, parent: Entity, session: &str, id: &str, label:
         status,
         focus_session,
         surface: crate::surfaces::SurfaceId::Artifacts,
-        binding,
+        binding: None,
         inline: true,
         html: None,
     });
@@ -362,7 +357,7 @@ pub fn tick(world: &mut World) {
         || (v.surface == crate::surfaces::SurfaceId::Chat
             && focus_session(world) != v.focus_session)
         || crate::surfaces::active(world) != v.surface
-        || crate::workshops::binding(world, v.surface) != v.binding
+        || (!v.inline && crate::workshops::binding(world, v.surface) != v.binding)
         || (!v.inline
             && world
                 .entities_with::<Modal>()

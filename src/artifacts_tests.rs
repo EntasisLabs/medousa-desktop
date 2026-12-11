@@ -57,7 +57,7 @@ fn stale_list_cannot_replace_latest_query_or_remounted_library() {
     let mut a = app();
     activate(a.world_mut());
     let old = take_commands(a.world_mut()).pop().unwrap();
-    request(a.world_mut().resource_mut::<State>().unwrap());
+    request(a.world_mut().resource_mut::<State>().unwrap(), "");
     let new = take_commands(a.world_mut()).pop().unwrap();
     apply(
         a.world_mut(),
@@ -66,7 +66,11 @@ fn stale_list_cannot_replace_latest_query_or_remounted_library() {
             result: Ok(Response::Listed(vec![row("s", "old", "Old")])),
         },
     );
-    assert!(a.world().resource::<State>().unwrap().rows.is_empty());
+    assert!(
+        a.world().resource::<State>().unwrap().libraries[""]
+            .recent
+            .is_empty()
+    );
     apply(
         a.world_mut(),
         Update {
@@ -75,7 +79,7 @@ fn stale_list_cannot_replace_latest_query_or_remounted_library() {
         },
     );
     assert_eq!(
-        a.world().resource::<State>().unwrap().rows[0].artifact_id,
+        a.world().resource::<State>().unwrap().libraries[""].recent[0].artifact_id,
         "new"
     );
     let root = crate::surfaces::root(a.world(), SurfaceId::Artifacts).unwrap();
@@ -91,11 +95,16 @@ fn stale_list_cannot_replace_latest_query_or_remounted_library() {
             result: Err("stale failure".into()),
         },
     );
-    assert!(a.world().resource::<State>().unwrap().error.is_none());
+    assert!(
+        a.world().resource::<State>().unwrap().libraries[""]
+            .error
+            .is_none()
+    );
 }
 #[test]
-fn search_retains_input_focus_and_scopes_server_query_across_chats() {
+fn search_retains_input_focus_and_filters_across_chats() {
     let mut a = app();
+    trigger(a.world_mut(), |v| matches!(v, Action::Search));
     load(
         a.world_mut(),
         vec![
@@ -117,8 +126,6 @@ fn search_retains_input_focus_and_scopes_server_query_across_chats() {
         1
     );
     trigger(a.world_mut(), |v| matches!(v, Action::Search));
-    assert!(matches!(&take_commands(a.world_mut())[0].kind,Kind::List(q) if q=="dashboard"));
-    trigger(a.world_mut(), |v| matches!(v, Action::Clear));
     sync(a.world_mut());
     assert_eq!(a.world().get::<Label>(input).unwrap().text, "");
 }
@@ -135,12 +142,17 @@ fn selection_uses_session_and_artifact_identity_and_refresh_preserves_it() {
     );
     sync(a.world_mut());
     assert_eq!(
-        selected(a.world().resource::<State>().unwrap())
+        a.world()
+            .resource::<State>()
             .unwrap()
+            .selected
+            .as_ref()
+            .unwrap()
+            .summary
             .label,
         "Two"
     );
-    trigger(a.world_mut(), |v| matches!(v, Action::Refresh));
+    refresh_all(a.world_mut());
     let command = take_commands(a.world_mut()).pop().unwrap();
     apply(
         a.world_mut(),
@@ -150,8 +162,13 @@ fn selection_uses_session_and_artifact_identity_and_refresh_preserves_it() {
         },
     );
     assert_eq!(
-        selected(a.world().resource::<State>().unwrap())
+        a.world()
+            .resource::<State>()
             .unwrap()
+            .selected
+            .as_ref()
+            .unwrap()
+            .summary
             .label,
         "Updated"
     );
@@ -171,12 +188,12 @@ fn errors_preserve_loaded_rows_and_retry_is_explicit() {
     );
     sync(a.world_mut());
     let s = a.world().resource::<State>().unwrap();
-    assert_eq!(s.rows.len(), 1);
-    assert!(s.error.is_some());
+    assert_eq!(s.libraries[""].recent.len(), 1);
+    assert!(s.libraries[""].error.is_some());
     assert!(take_commands(a.world_mut()).is_empty());
 }
 #[test]
-fn export_is_single_flight_blocks_rebind_and_reports_cancel_or_failure() {
+fn export_is_single_flight_and_reports_cancel_or_failure() {
     let mut a = app();
     load(a.world_mut(), vec![row("s", "a", "Saved")]);
     trigger(a.world_mut(), |v| matches!(v, Action::Select(..)));
@@ -185,7 +202,7 @@ fn export_is_single_flight_blocks_rebind_and_reports_cancel_or_failure() {
     trigger(a.world_mut(), |v| matches!(v, Action::Export));
     let mut commands = take_commands(a.world_mut());
     assert_eq!(commands.len(), 1);
-    assert!(!can_rebind(a.world()));
+    assert!(a.world().resource::<State>().unwrap().exporting.is_some());
     apply(
         a.world_mut(),
         Update {
@@ -193,7 +210,7 @@ fn export_is_single_flight_blocks_rebind_and_reports_cancel_or_failure() {
             result: Ok(Response::Exported(false)),
         },
     );
-    assert!(can_rebind(a.world()));
+    assert!(a.world().resource::<State>().unwrap().exporting.is_none());
     assert!(
         a.world()
             .resource::<State>()
@@ -289,49 +306,69 @@ fn each_artifact_has_its_own_menu_without_being_selected() {
     let second = children_of(a.world(), list)[1];
     let at = middle(a.world(), second);
     right_click(&mut a, at);
-    assert_eq!(labels(a.world()), ["Open", "Open chat", "Export HTML…"]);
+    assert_eq!(
+        labels(a.world()),
+        ["Open", "Open source chat", "Save a copy…"]
+    );
     // A refresh that lands meanwhile leaves the menu up.
     a.world_mut().resource_mut::<State>().unwrap().dirty = true;
     a.update();
     pick(&mut a, "Open");
     let key = Some(("two".into(), "b".into()));
-    assert_eq!(a.world().resource::<State>().unwrap().selected, key);
-
-    a.world_mut().resource_mut::<State>().unwrap().connected = true;
+    assert_eq!(
+        a.world()
+            .resource::<State>()
+            .unwrap()
+            .selected
+            .as_ref()
+            .map(OwnedArtifact::key),
+        key
+    );
     for _ in 0..4 {
         a.update();
     }
     let first = children_of(a.world(), list)[0];
     let at = middle(a.world(), first);
     right_click(&mut a, at);
-    pick(&mut a, "Open chat");
+    pick(&mut a, "Open source chat");
     assert_eq!(crate::surfaces::active(a.world()), SurfaceId::Chat);
     // Only the row it was opened on is exported, whatever is selected.
-    save_copy(a.world_mut(), row("one", "a", "First"));
+    save_copy(
+        a.world_mut(),
+        OwnedArtifact {
+            owner: String::new(),
+            summary: row("one", "a", "First"),
+        },
+    );
     let sent = take_commands(a.world_mut()).pop().unwrap();
     assert!(matches!(sent.kind, Kind::Export(r) if r.artifact_id == "a"));
 }
 #[test]
 #[ignore = "manual GPU visual evidence"]
 fn export_library_visuals() {
-    let mut a = app();
-    crate::surfaces::select(a.world_mut(), SurfaceId::Artifacts);
-    let command = take_commands(a.world_mut()).pop().unwrap();
-    apply(
-        a.world_mut(),
-        Update {
-            command,
-            result: Ok(Response::Listed(vec![
-                row("ses_one", "dashboard", "Workshop pulse"),
+    let TwoWorkshops {
+        app: mut a,
+        _dir,
+        chat: _chat,
+        studio: _studio,
+        laptop: _laptop,
+    } = two_workshops();
+    for command in take_commands(a.world_mut()) {
+        let result = if command.owner() == "a" {
+            Ok(Response::Listed(vec![
+                row("same-chat", "dashboard", "Workshop pulse"),
                 row("ses_two", "diagram", "Native renderer architecture"),
                 row(
                     "ses_three",
                     "long",
                     "A longer artifact title with lots of useful context and more words",
                 ),
-            ])),
-        },
-    );
+            ]))
+        } else {
+            Err("Fixture offline".into())
+        };
+        apply(a.world_mut(), Update { command, result });
+    }
     sync(a.world_mut());
     trigger(
         a.world_mut(),
@@ -387,12 +424,17 @@ fn export_library_visuals() {
     }
     let list = a.world().resource::<State>().unwrap().list;
     let row = children_of(a.world(), list)[1];
-    let at = crate::menus::tests::middle(a.world(), row);
-    crate::menus::tests::right_click(&mut a, at);
+    let row_point = crate::menus::tests::middle(a.world(), row);
+    crate::menus::tests::right_click(&mut a, row_point);
+
     a.update();
     std::thread::sleep(std::time::Duration::from_millis(400));
     crate::ui::visual_tests::render_dark(&mut a, "artifact-menu");
     crate::menus::tests::pick(&mut a, "Open");
+    let warning = at(a.world(), &Action::Warning).unwrap();
+    request_focus(a.world_mut(), warning);
+    enter_focused(&mut a);
+    crate::ui::visual_tests::render_dark(&mut a, "artifacts-workshop-availability");
     for (name, error) in [
         ("empty", None),
         (
@@ -401,10 +443,12 @@ fn export_library_visuals() {
         ),
     ] {
         let state = a.world_mut().resource_mut::<State>().unwrap();
-        state.rows.clear();
+        let library = state.libraries.get_mut("a").unwrap();
+        library.recent.clear();
+        state.scope = Some("a".into());
         state.selected = None;
-        state.error = error;
-        state.loading = None;
+        library.error = error;
+        library.loading = None;
         state.dirty = true;
         a.world_mut().insert_resource(Viewport::new(1000., 800.));
         for _ in 0..8 {
@@ -447,17 +491,9 @@ fn keyboard_selection_keeps_focus_on_equivalent_artifact_row() {
     );
 }
 #[test]
-fn search_command_uses_current_input_not_previous_render_frame() {
+fn ime_preedit_prevents_closing_search() {
     let mut a = app();
-    load(a.world_mut(), vec![]);
-    let input = a.world().resource::<State>().unwrap().search;
-    replace_field_text(a.world_mut(), input, "new query");
     trigger(a.world_mut(), |v| matches!(v, Action::Search));
-    assert!(matches!(&take_commands(a.world_mut())[0].kind,Kind::List(q) if q=="new query"));
-}
-#[test]
-fn ime_preedit_prevents_rebinding_and_clear() {
-    let mut a = app();
     let input = a.world().resource::<State>().unwrap().search;
     a.world_mut().insert(
         input,
@@ -466,9 +502,9 @@ fn ime_preedit_prevents_rebinding_and_clear() {
             cursor: None,
         },
     );
-    assert!(!can_rebind(a.world()));
-    trigger(a.world_mut(), |v| matches!(v, Action::Clear));
+    trigger(a.world_mut(), |v| matches!(v, Action::Search));
     assert!(a.world().has::<ImePreview>(input));
+    assert!(!a.world().has::<Hidden>(input));
 }
 #[test]
 fn preview_survives_resize_and_does_not_lose_its_anchor() {
@@ -557,6 +593,8 @@ async fn library_requests_authenticated_bounded_workshop_wide_metadata() {
         &client,
         Command {
             serial: 1,
+            owner: String::new(),
+            route: 0,
             kind: Kind::List("Diagram".into()),
         },
     )
@@ -589,6 +627,8 @@ async fn library_rejects_oversized_and_invalid_transport_responses() {
                 &client,
                 Command {
                     serial: 1,
+                    owner: String::new(),
+                    route: 0,
                     kind: Kind::List("".into())
                 }
             )
@@ -633,57 +673,6 @@ async fn device_html_save_preserves_exact_bytes_and_reports_unwritable_destinati
             .await
             .is_err()
     );
-}
-#[test]
-fn source_chat_keeps_library_workshop_when_other_chat_has_same_local_id() {
-    let mut a = app();
-    let dir = tempfile::tempdir().unwrap();
-    let mut channels = crate::workshops::install_fixture(
-        a.world_mut(),
-        dir.path().join("sources.json"),
-        &[("owner-a", "Studio"), ("owner-b", "Laptop")],
-    );
-    a.update();
-    crate::surfaces::select(a.world_mut(), SurfaceId::Settings);
-    crate::settings::show_connection_fixture(a.world_mut());
-    a.update();
-    assert!(crate::workshops::action(
-        a.world_mut(),
-        &HostIntent::Command(0x5753_4008)
-    ));
-    assert!(crate::workshops::action(
-        a.world_mut(),
-        &HostIntent::Command(0x5753_3001)
-    ));
-    crate::ui::open_conversation(a.world_mut(), crate::routing::qualify("owner-a", "same"));
-    crate::surfaces::select(a.world_mut(), SurfaceId::Artifacts);
-    let command = take_commands(a.world_mut()).pop().unwrap();
-    apply(
-        a.world_mut(),
-        Update {
-            command,
-            result: Ok(Response::Listed(vec![row("same", "a", "Laptop artifact")])),
-        },
-    );
-    sync(a.world_mut());
-    trigger(a.world_mut(), |v| matches!(v, Action::Select(..)));
-    sync(a.world_mut());
-    assert_eq!(
-        session(a.world(), "same"),
-        crate::routing::qualify("owner-b", "same")
-    );
-    trigger(a.world_mut(), |v| matches!(v, Action::Source));
-    assert_eq!(
-        a.world().resource::<crate::ui::Model>().unwrap().owner,
-        "owner-b"
-    );
-    let mut requested = vec![];
-    while let Ok(request) = channels[1].try_recv() {
-        if let crate::backend::Command::Open(s) = request.command {
-            requested.push(s);
-        }
-    }
-    assert_eq!(requested, vec![crate::routing::qualify("owner-b", "same")]);
 }
 #[test]
 fn hidden_chat_history_update_does_not_close_library_preview() {
@@ -740,7 +729,7 @@ fn automatic_inline_preview_retains_document_across_search_resize_refresh_and_ex
     for _ in 0..8 {
         a.update();
     }
-    request(a.world_mut().resource_mut::<State>().unwrap());
+    request(a.world_mut().resource_mut::<State>().unwrap(), "");
     let command = take_commands(a.world_mut()).pop().unwrap();
     apply(
         a.world_mut(),
@@ -809,7 +798,10 @@ fn compact_toolbar_reserves_document_space_and_keeps_actions_reachable() {
         let w = a.world();
         let s = w.resource::<State>().unwrap();
         let rect = w.get::<Rect>(s.viewport.unwrap()).unwrap();
-        assert!(rect.y <= 56. && rect.y + rect.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN, "{width}: {rect:?}");
+        assert!(
+            rect.y <= 56. && rect.y + rect.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN,
+            "{width}: {rect:?}"
+        );
         let host = crate::ui::chrome::artifact_toolbar_host(w).unwrap();
         assert_eq!(children_of(w, host).len(), 1);
         let toolbar = children_of(w, host)[0];
@@ -862,5 +854,231 @@ fn document_toolbar_is_retained_without_duplicate_rows_and_follows_surface_visib
     assert_eq!(children_of(w, host).len(), 1);
     let s = w.resource::<State>().unwrap();
     let viewport = w.get::<Rect>(s.viewport.unwrap()).unwrap();
-    assert!(viewport.y <= 56. && viewport.y + viewport.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN, "{viewport:?}");
+    assert!(
+        viewport.y <= 56. && viewport.y + viewport.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN,
+        "{viewport:?}"
+    );
+}
+
+struct TwoWorkshops {
+    app: App,
+    _dir: tempfile::TempDir,
+    chat: Vec<tokio::sync::mpsc::UnboundedReceiver<crate::backend::Request>>,
+    studio: tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+    laptop: tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+}
+fn two_workshops() -> TwoWorkshops {
+    let mut app = app();
+    let dir = tempfile::tempdir().unwrap();
+    let w = app.world_mut();
+    let chat = workshops::install_fixture(
+        w,
+        dir.path().join("sources.json"),
+        &[("a", "Studio"), ("b", "Laptop")],
+    );
+    let studio = workshops::attach_browse_fixture(w, "a", 100);
+    let laptop = workshops::attach_browse_fixture(w, "b", 200);
+    for (index, (owner, title)) in [("a", "Budget"), ("b", "Field work")]
+        .into_iter()
+        .enumerate()
+    {
+        workshops::receive(
+            w,
+            &crate::backend::Reply {
+                generation: u64::MAX - index as u64,
+                update: crate::backend::Update::SessionsPage {
+                    query: String::new(),
+                    rows: vec![(crate::routing::qualify(owner, "same-chat"), title.into())],
+                    summaries: vec![],
+                    cursor: None,
+                    append: false,
+                },
+            },
+        );
+    }
+    crate::surfaces::select(w, SurfaceId::Artifacts);
+    TwoWorkshops {
+        app,
+        _dir: dir,
+        chat,
+        studio,
+        laptop,
+    }
+}
+fn receive_library(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+) -> Command {
+    match rx.blocking_recv().unwrap() {
+        crate::auxiliary::Command::Library(c) => c,
+        _ => panic!("expected artifact library command"),
+    }
+}
+fn listed(w: &mut World, command: Command, rows: Vec<ArtifactSummary>) {
+    apply(
+        w,
+        Update {
+            command,
+            result: Ok(Response::Listed(rows)),
+        },
+    );
+    sync(w);
+}
+fn enter_focused(a: &mut App) {
+    a.world_mut().resource_mut::<Input>().unwrap().keys =
+        vec![KeyEvent::named(NamedKey::Enter, Modifiers::default())];
+    a.update();
+}
+
+#[test]
+fn all_workshops_fans_out_and_duplicate_local_ids_keep_exact_actions_when_filtered() {
+    let TwoWorkshops {
+        mut app,
+        _dir,
+        mut chat,
+        mut studio,
+        mut laptop,
+    } = two_workshops();
+    crate::auxiliary::dispatch(app.world_mut());
+    let a = receive_library(&mut studio);
+    let b = receive_library(&mut laptop);
+    assert_eq!((a.owner(), b.owner()), ("a", "b"));
+    let mut latest = row("same-chat", "same-id", "Report");
+    latest.stored_at_utc += chrono::Duration::seconds(1);
+    listed(app.world_mut(), b, vec![latest]);
+    listed(
+        app.world_mut(),
+        a,
+        vec![row("same-chat", "same-id", "Report")],
+    );
+    let s = app.world().resource::<State>().unwrap();
+    let rows = visible_rows(s);
+    assert_eq!(
+        rows.iter().map(|r| r.owner.as_str()).collect::<Vec<_>>(),
+        ["b", "a"]
+    );
+    assert_eq!(context(s, &rows[0]), "Field work · Laptop");
+    assert_eq!(context(s, &rows[1]), "Budget · Studio");
+    let b_key = crate::routing::qualify("b", "same-chat");
+    trigger(
+        app.world_mut(),
+        |v| matches!(v, Action::Select(handle, _) if *handle == b_key),
+    );
+    sync(app.world_mut());
+    crate::auxiliary::dispatch(app.world_mut());
+    if crate::artifact_preview::supported() {
+        match laptop.blocking_recv().unwrap() {
+            crate::auxiliary::Command::Artifact(c) => {
+                assert_eq!((c.session, c.id), (b_key.clone(), "same-id".into()))
+            }
+            _ => panic!("expected preview on Laptop"),
+        }
+    }
+    let preview = crate::artifact_preview::inline_snapshot(app.world()).unwrap();
+    app.update();
+    let scope = at(app.world(), &Action::Scope).unwrap();
+    request_focus(app.world_mut(), scope);
+    enter_focused(&mut app);
+    crate::menus::tests::pick(&mut app, "Studio");
+    assert_eq!(
+        app.world().resource::<State>().unwrap().scope.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        crate::artifact_preview::inline_snapshot(app.world()),
+        Some(preview)
+    );
+    workshops::rename_browse_fixture(app.world_mut(), "b", "Road kit");
+    trigger(app.world_mut(), |v| matches!(v, Action::Search));
+    let search = app.world().resource::<State>().unwrap().search;
+    replace_field_text(app.world_mut(), search, "BUDGET");
+    sync(app.world_mut());
+    assert_eq!(
+        visible_rows(app.world().resource::<State>().unwrap())[0].owner,
+        "a"
+    );
+    replace_field_text(app.world_mut(), search, "road kit");
+    sync(app.world_mut());
+    assert!(visible_rows(app.world().resource::<State>().unwrap()).is_empty());
+    enter_focused(&mut app);
+    let list_a = receive_library(&mut studio);
+    assert!(matches!(list_a.kind, Kind::List(ref q) if q == "road kit"));
+    assert!(laptop.try_recv().is_err());
+    trigger(app.world_mut(), |v| matches!(v, Action::Export));
+    crate::auxiliary::dispatch(app.world_mut());
+    let save = receive_library(&mut laptop);
+    assert_eq!(save.owner(), "b");
+    assert!(
+        matches!(save.kind, Kind::Export(ref r) if r.session_id == "same-chat" && r.artifact_id == "same-id")
+    );
+    trigger(app.world_mut(), |v| matches!(v, Action::Source));
+    assert_eq!(crate::surfaces::active(app.world()), SurfaceId::Chat);
+    let mut read = false;
+    while let Ok(command) = chat[1].try_recv() {
+        read |= matches!(command.command, crate::backend::Command::Open(ref session) if session == "same-chat" || session == &b_key);
+    }
+    assert!(read);
+}
+
+#[test]
+fn partial_results_retry_and_ignore_superseded_or_reconnected_replies() {
+    let TwoWorkshops {
+        mut app,
+        _dir,
+        chat: _chat,
+        studio: _studio,
+        laptop: _laptop,
+    } = two_workshops();
+    let mut requests = take_commands(app.world_mut());
+    requests.sort_by_key(|c| c.owner.clone());
+    let b = requests.pop().unwrap();
+    listed(
+        app.world_mut(),
+        requests.pop().unwrap(),
+        vec![row("a-chat", "a-id", "Healthy")],
+    );
+    apply(
+        app.world_mut(),
+        Update {
+            command: b.clone(),
+            result: Err("Fixture offline".into()),
+        },
+    );
+    app.update();
+    let warning = at(app.world(), &Action::Warning).unwrap();
+    request_focus(app.world_mut(), warning);
+    enter_focused(&mut app);
+    assert!(
+        crate::menus::tests::labels(app.world())
+            .iter()
+            .any(|l| l.contains("Laptop") && l.contains("Fixture offline"))
+    );
+    assert_eq!(
+        visible_rows(app.world().resource::<State>().unwrap()).len(),
+        1
+    );
+    // Select retry while routing through the normal dispatcher.
+    // Keep each fixture channel alive so dispatch cannot mistake it for offline.
+    crate::menus::tests::pick(&mut app, "Retry unavailable workshops");
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.libraries["a"].loading.is_none());
+    let serial = s.libraries["b"].loading.unwrap();
+    listed(app.world_mut(), b.clone(), vec![row("old", "old", "Stale")]);
+    assert_eq!(
+        app.world().resource::<State>().unwrap().libraries["b"].loading,
+        Some(serial)
+    );
+    let _replacement = workshops::attach_browse_fixture(app.world_mut(), "b", 201);
+    sync(app.world_mut());
+    listed(
+        app.world_mut(),
+        Command { serial, ..b },
+        vec![row("old", "old", "Old route")],
+    );
+    let recovered = take_commands(app.world_mut()).pop().unwrap();
+    assert_eq!((recovered.owner(), recovered.route()), ("b", 201));
+    listed(app.world_mut(), recovered, vec![]);
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.libraries["b"].recent.is_empty());
+    assert!(missing(s).is_empty());
+    assert_eq!(visible_rows(s)[0].summary.label, "Healthy");
 }

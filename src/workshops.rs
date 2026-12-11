@@ -291,7 +291,6 @@ fn restore(w: &mut World, path: std::path::PathBuf, registry: Result<WorkshopReg
         SurfaceId::Calendar,
         SurfaceId::Peers,
         SurfaceId::Settings,
-        SurfaceId::Artifacts,
         SurfaceId::Terminal,
         SurfaceId::Data,
     ] {
@@ -347,7 +346,10 @@ fn seed_defaults(w: &mut World) {
         return;
     };
     s.destination.get_or_insert_with(|| owner.clone());
-    for surface in VIEWS.into_iter().filter(|v| *v != SurfaceId::Chat) {
+    for surface in VIEWS
+        .into_iter()
+        .filter(|v| !matches!(v, SurfaceId::Chat | SurfaceId::Artifacts))
+    {
         s.bindings
             .entry(surface)
             .or_insert_with(|| Binding::new(owner.clone()));
@@ -1306,6 +1308,118 @@ fn chosen(w: &World, view: SurfaceId) -> Option<String> {
         s.bindings.get(&view).map(|b| b.authority.clone())
     }
 }
+/// Saved workshop inventory for browse-only sidebars. The authority is the
+/// identity for connected items; unverified entries can only be retried by id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowseSource {
+    pub owner: Option<String>,
+    pub label: String,
+    pub route: Option<u64>,
+    pub connecting: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn attach_browse_fixture(
+    w: &mut World,
+    owner: &str,
+    route: u64,
+) -> mpsc::UnboundedReceiver<crate::auxiliary::Command> {
+    let (aux, rx) = crate::auxiliary::fixture(w, route);
+    w.resource_mut::<Workshops>()
+        .unwrap()
+        .auxiliaries
+        .insert(owner.into(), aux);
+    rx
+}
+
+#[cfg(test)]
+pub(crate) fn rename_browse_fixture(w: &mut World, owner: &str, label: &str) {
+    w.resource_mut::<Workshops>()
+        .unwrap()
+        .entries
+        .iter_mut()
+        .find(|e| e.owner.as_deref() == Some(owner))
+        .unwrap()
+        .saved
+        .label = label.into();
+}
+
+pub(crate) fn browse_sources(w: &World) -> Vec<BrowseSource> {
+    let Some(s) = w.resource::<Workshops>() else {
+        return vec![BrowseSource {
+            owner: Some(String::new()),
+            label: String::new(),
+            route: Some(
+                w.resource::<Auxiliary>()
+                    .and_then(Auxiliary::route)
+                    .unwrap_or(0),
+            ),
+            connecting: false,
+        }];
+    };
+    let mut sources: Vec<_> = owners(w)
+        .into_iter()
+        .map(|owner| BrowseSource {
+            label: source_label(w, &owner),
+            route: connected(s, &owner)
+                .then(|| s.auxiliaries.get(&owner)?.route())
+                .flatten(),
+            connecting: s
+                .entries
+                .iter()
+                .any(|e| e.owner.as_ref() == Some(&owner) && e.connecting),
+            owner: Some(owner),
+        })
+        .collect();
+    sources.extend(
+        s.entries
+            .iter()
+            .filter(|e| e.owner.is_none())
+            .map(|e| BrowseSource {
+                owner: None,
+                label: e.saved.label.clone(),
+                route: None,
+                connecting: e.connecting,
+            }),
+    );
+    sources
+}
+
+pub(crate) fn retry_browse_connections(w: &mut World, scope: Option<&str>) {
+    let Some(s) = w.resource::<Workshops>() else {
+        return;
+    };
+    let ids: Vec<_> = s
+        .entries
+        .iter()
+        .filter(|e| {
+            !e.connecting
+                && scope.is_none_or(|owner| e.owner.as_deref() == Some(owner))
+                && e.owner.as_ref().is_none_or(|owner| {
+                    !connected(s, owner)
+                        || s.auxiliaries
+                            .get(owner)
+                            .and_then(Auxiliary::route)
+                            .is_none()
+                })
+        })
+        .map(|e| e.saved.id.clone())
+        .collect();
+    for id in ids {
+        connect(w, &id, false);
+    }
+}
+
+/// Titles already supplied by the workshop history; no extra requests or
+/// fallback to a different workshop when an older source chat isn't cached.
+pub(crate) fn browse_chat_titles(w: &World) -> HashMap<String, String> {
+    w.resource::<Workshops>()
+        .into_iter()
+        .flat_map(|s| s.catalogs.values())
+        .flat_map(|c| c.rows.iter().cloned())
+        .collect()
+}
+
 /// Workshops that have said who they are, in saved order.
 pub(crate) fn owners(w: &World) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -1459,6 +1573,10 @@ fn redraw(w: &mut World) {
         "Each view keeps its own workshop. Changing one leaves the others alone.",
     );
     for (i, (view, (shown, changeable))) in VIEWS.into_iter().zip(views).enumerate() {
+        if view == SurfaceId::Artifacts {
+            kit::fact(w, card, "Artifacts", "Browse workshops in Artifacts");
+            continue;
+        }
         let name = if view == SurfaceId::Chat {
             "New chats".into()
         } else {

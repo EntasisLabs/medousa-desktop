@@ -281,7 +281,6 @@ pub fn app() -> App {
     app.add_system(Schedule::Update, crate::browser::update);
     app.add_system(Schedule::Layout, workspace::chrome);
     app.add_system(Schedule::Layout, crate::surfaces::chrome);
-    app.add_system(Schedule::Layout, crate::artifacts::chrome);
     app.add_system(Schedule::Layout, timeline::chrome);
     app.add_system(Schedule::Layout, visual::document_layouts);
     app.add_system(Schedule::Layout, bound_composer_triggers);
@@ -292,6 +291,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Layout, chrome::polish);
     app.add_system(Schedule::Layout, crate::terminal::fit_headings);
     app.add_system(Schedule::Layout, visual::action_icons);
+    app.add_system(Schedule::Layout, crate::sidebar_sources::chrome);
     app.add_system(Schedule::Layout, crate::browser::layout);
     app.add_system(Schedule::Layout, visual::borders);
     app.add_system(Schedule::Layout, visual::quiet_chrome);

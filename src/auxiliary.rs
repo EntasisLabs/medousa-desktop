@@ -82,6 +82,7 @@ impl Updates {
     }
 }
 pub struct Auxiliary {
+    route: u64,
     tx: tokio::sync::mpsc::UnboundedSender<(Option<Stamp>, Command)>,
     rx: Mutex<mpsc::Receiver<(Option<Stamp>, Update)>>,
     pub error: Option<String>,
@@ -142,16 +143,48 @@ impl Auxiliary {
                 }; let _=updates.send(result.unwrap_or_else(Update::Error)); });
             }});
         });
+        static NEXT_ROUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            route: NEXT_ROUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tx,
             rx: Mutex::new(rx),
             error: None,
             _wake: wake,
         }
     }
+    pub(crate) fn route(&self) -> Option<u64> {
+        (!self.tx.is_closed()).then_some(self.route)
+    }
     pub fn send(&self, command: Command) {
         let _ = self.tx.send((None, command));
     }
+}
+#[cfg(test)]
+pub(crate) fn fixture(
+    world: &mut World,
+    route: u64,
+) -> (Auxiliary, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (out, commands) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Some((_, command)) = rx.blocking_recv() {
+            if out.send(command).is_err() {
+                break;
+            }
+        }
+    });
+    let (_, updates) = mpsc::channel();
+    let (wake, _) = feed::open(world, FeedConfig::latest());
+    (
+        Auxiliary {
+            route,
+            tx,
+            rx: Mutex::new(updates),
+            error: None,
+            _wake: wake,
+        },
+        commands,
+    )
 }
 pub fn tick(world: &mut World) {
     let updates: Vec<_> = if let Some(s) = world.resource::<crate::workshops::Workshops>() {
@@ -369,13 +402,9 @@ pub fn dispatch(world: &mut World) {
         .map(Command::Code),
     )
     .chain(
-        (if available(world, crate::surfaces::SurfaceId::Artifacts) {
-            crate::artifacts::take_commands(world)
-        } else {
-            vec![]
-        })
-        .into_iter()
-        .map(Command::Library),
+        crate::artifacts::take_commands(world)
+            .into_iter()
+            .map(Command::Library),
     )
     .chain(
         crate::artifact_preview::drain_commands(world)
@@ -419,7 +448,30 @@ pub fn dispatch(world: &mut World) {
     )
     .collect::<Vec<_>>();
     for command in commands {
-        send(world, command);
+        if let Command::Library(c) = command {
+            let aux = if let Some(s) = world.resource::<crate::workshops::Workshops>() {
+                s.auxiliaries.get(c.owner())
+            } else if c.owner().is_empty() {
+                world.resource::<Auxiliary>()
+            } else {
+                None
+            };
+            if let Some(aux) = aux.filter(|aux| aux.route() == Some(c.route())) {
+                match aux.tx.send((None, Command::Library(c))) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        let (_, Command::Library(c)) = e.0 else {
+                            unreachable!()
+                        };
+                        crate::artifacts::undelivered(world, c);
+                    }
+                }
+            } else {
+                crate::artifacts::undelivered(world, c);
+            }
+        } else {
+            send(world, command);
+        }
     }
 }
 /// Capture one session owner or one view's immutable binding for this request.
@@ -438,7 +490,6 @@ pub(crate) fn send(world: &World, mut command: Command) {
             return;
         }
         let view = match &command {
-            Command::Library(_) => Some(V::Artifacts),
             Command::Note(_) => Some(V::Notes),
             Command::Create(_) => Some(V::Create),
             Command::Code(_) => Some(V::Code),
