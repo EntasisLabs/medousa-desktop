@@ -260,6 +260,9 @@ struct Code {
     // Visible tabs are independent of retained drafts: closing never discards
     // one. Closing a clean file releases its buffer, editor and document.
     open_tabs: Vec<Key>,
+    /// Files Workspace opened for itself. They stay out of Code's tabs until
+    /// opened here; Code's "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<Key>,
     buffers: HashMap<Key, Buffer>,
     views: HashMap<Key, View>,
     workspace_visible: HashSet<Key>,
@@ -303,7 +306,10 @@ impl Code {
         self.queue.push(CodeCommand { serial, operation });
         self.redraw = true;
     }
+    /// Opening a file in Code makes it one of Code's own tabs. Workspace's own
+    /// openers put back what they borrowed.
     fn open_tab(&mut self, key: &Key) {
+        self.in_workspace.remove(key);
         if !self.open_tabs.contains(key) {
             self.open_tabs.push(key.clone());
         }
@@ -316,6 +322,7 @@ impl Code {
                 Some(&k.0) == active.as_ref()
                     || (self.selected.is_none() && k.0 == Origin::Untitled)
             })
+            .filter(|k| !self.in_workspace.contains(*k))
             .filter_map(|k| {
                 let view = self.views.get(k)?;
                 Some(
@@ -1654,7 +1661,7 @@ fn render(w: &mut World, c: &mut Code) {
         w.insert(parent, Hidden);
     }
     if let (Some(parent), Some(key)) = (c.tabs, c.key()) {
-        if c.views.contains_key(&key) {
+        if c.views.contains_key(&key) && !c.in_workspace.contains(&key) {
             w.remove::<Hidden>(parent);
             let specs = c.tab_specs();
             let strip = TabStrip::mount(
@@ -1765,7 +1772,12 @@ pub fn workspace_open_folder(w: &mut World, id: &str, path: &str) -> bool {
     capture(w, &mut c);
     let accepted = !composing(w, &c);
     if accepted {
-        folders::open(w, &mut c, (Origin::Folder(id.into()), path.into()));
+        let key = (Origin::Folder(id.into()), path.to_owned());
+        let tucked = c.in_workspace.contains(&key);
+        folders::open(w, &mut c, key.clone());
+        if tucked {
+            c.in_workspace.insert(key);
+        }
         c.redraw = true;
     }
     *w.resource_mut::<Code>().unwrap() = c;
@@ -1791,6 +1803,8 @@ pub fn workspace_focus(w: &mut World, key: &Key) -> bool {
 /// What the Code view shows: its folder or undertaking, and its file.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Place {
+    /// The workshop Code was on; a Code pane in Workspace may switch it.
+    owner: Option<String>,
     origin: Option<Origin>,
     key: Option<Key>,
 }
@@ -1798,6 +1812,7 @@ pub(crate) struct Place {
 pub(crate) fn place(w: &World) -> Option<Place> {
     let c = w.resource::<Code>()?;
     Some(Place {
+        owner: workshops::binding(w, SurfaceId::Code).map(|b| b.authority),
         origin: c.origin(),
         key: c.key(),
     })
@@ -1807,6 +1822,10 @@ pub(crate) fn place(w: &World) -> Option<Place> {
 pub(crate) fn return_to(w: &mut World, place: Place) -> bool {
     if w.resource::<Code>().is_none_or(|c| composing(w, c)) {
         return false;
+    }
+    let now = workshops::binding(w, SurfaceId::Code).map(|b| b.authority);
+    if place.owner.is_some() && now != place.owner && can_deactivate(w) {
+        bind_owner(w, place.owner.as_deref());
     }
     let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
     let open = |c: &Code, key: &Key| c.views.contains_key(key) && c.open_tabs.contains(key);
@@ -1825,6 +1844,87 @@ pub(crate) fn return_to(w: &mut World, place: Place) -> bool {
     c.redraw = true;
     *w.resource_mut::<Code>().unwrap() = c;
     true
+}
+
+fn key_of(c: &Code, entity: Entity) -> Option<Key> {
+    c.views
+        .iter()
+        .find(|(_, v)| v.handle.root == entity)
+        .map(|(k, _)| k.clone())
+}
+/// The panes of files Workspace keeps out of Code's tabs.
+pub(crate) fn workspace_tucked(w: &World) -> std::collections::HashSet<Entity> {
+    let Some(c) = w.resource::<Code>() else {
+        return Default::default();
+    };
+    c.in_workspace
+        .iter()
+        .filter_map(|k| c.views.get(k))
+        .map(|v| v.handle.root)
+        .collect()
+}
+/// Workspace opened this file for itself: keep it out of Code's tabs.
+pub(crate) fn workspace_hide(w: &mut World, entity: Entity) {
+    let Some(c) = w.resource_mut::<Code>() else {
+        return;
+    };
+    if let Some(key) = key_of(c, entity) {
+        c.in_workspace.insert(key);
+        c.redraw = true;
+    }
+}
+/// "Open here": the file becomes one of Code's tabs, shown.
+pub(crate) fn workspace_adopt(w: &mut World, entity: Entity, owner: Option<String>) {
+    let Some(key) = w.resource::<Code>().and_then(|c| key_of(c, entity)) else {
+        return;
+    };
+    w.resource_mut::<Code>().unwrap().in_workspace.remove(&key);
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Code);
+    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Code {
+        return;
+    }
+    return_to(
+        w,
+        Place {
+            owner,
+            origin: Some(key.0.clone()),
+            key: Some(key),
+        },
+    );
+}
+/// Workspace closed its last tab for this file: close it here too. A draft
+/// keeps its editor and undo history, as when a tab closes in Code.
+pub(crate) fn workspace_release(w: &mut World, entity: Entity) {
+    let Some(key) = w.resource::<Code>().and_then(|c| key_of(c, entity)) else {
+        return;
+    };
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    if c.in_workspace.remove(&key) {
+        close_tab(w, &mut c, &key, false);
+        c.redraw = true;
+    }
+    *w.resource_mut::<Code>().unwrap() = c;
+}
+/// Code never shows a file that only Workspace has open: move to another of
+/// its own tabs from the same place, or none.
+pub(crate) fn leave_tucked(w: &mut World) {
+    if w.resource::<Code>().is_none_or(|c| composing(w, c)) {
+        return;
+    }
+    let c = w.resource_mut::<Code>().unwrap();
+    let Some(key) = c.key().filter(|k| c.in_workspace.contains(k)) else {
+        return;
+    };
+    let next = c
+        .open_tabs
+        .iter()
+        .find(|k| k.0 == key.0 && !c.in_workspace.contains(*k))
+        .cloned();
+    match next {
+        Some(next) => c.select_key(&next),
+        None => c.clear_key(&key.0),
+    }
+    c.redraw = true;
 }
 
 /// Called only when the effective theme changes, including retained hidden files.
@@ -2419,7 +2519,11 @@ pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
         show_work(w, &mut c, work);
     }
     let key = undertaking(work, path);
+    let tucked = c.in_workspace.contains(&key);
     c.open_tab(&key);
+    if tucked {
+        c.in_workspace.insert(key.clone());
+    }
     c.select_key(&key);
     if !c.buffers.contains_key(&key) {
         c.enqueue(Operation::Load(key));

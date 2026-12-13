@@ -35,6 +35,9 @@ struct Deck {
     strips: [Option<Entity>; 2],
     strip_cache: [Option<(Vec<TabSpec>, TabId, bool, TabStripHandle)>; 2],
     closed: std::collections::HashSet<u64>,
+    /// Conversations Workspace opened for itself. They stay out of Chat's
+    /// tabs until opened here; Chat's "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<u64>,
     /// Unsent text of released conversations, by session. Reopening one
     /// starts its composer with this instead of keeping the whole tab alive.
     stashed: HashMap<String, String>,
@@ -138,6 +141,7 @@ pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
         strips: [None, None],
         strip_cache: [None, None],
         closed: Default::default(),
+        in_workspace: Default::default(),
         stashed: HashMap::new(),
         empty,
     });
@@ -268,6 +272,87 @@ pub(crate) fn return_to(world: &mut World, route: u64) -> bool {
         focus(world, route);
     }
     current(world) == route
+}
+/// Opening a conversation from Chat itself makes it one of Chat's tabs again.
+fn adopt_here(world: &mut World, route: u64) {
+    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Workspace {
+        world.resource_mut::<Deck>().unwrap().in_workspace.remove(&route);
+    }
+}
+fn route_of(world: &World, entity: Entity) -> Option<u64> {
+    workspace_items(world)
+        .into_iter()
+        .find(|i| i.entity == entity)
+        .map(|i| i.route)
+}
+/// The panes of conversations Workspace keeps out of Chat's tabs.
+pub(crate) fn workspace_tucked(world: &World) -> std::collections::HashSet<Entity> {
+    let Some(deck) = world.resource::<Deck>() else {
+        return Default::default();
+    };
+    workspace_items(world)
+        .into_iter()
+        .filter(|i| deck.in_workspace.contains(&i.route))
+        .map(|i| i.entity)
+        .collect()
+}
+/// Workspace opened this conversation for itself: keep it out of Chat's tabs.
+pub(crate) fn workspace_hide(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    world.resource_mut::<Deck>().unwrap().in_workspace.insert(r);
+    if snapshot(world).layout.tabs.iter().any(|t| t.id() == id(r)) {
+        command(world, ShellCommand::CloseTab { tab_id: id(r) });
+    }
+}
+/// "Open here": the conversation becomes one of Chat's tabs, shown.
+pub(crate) fn workspace_adopt(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    world.resource_mut::<Deck>().unwrap().in_workspace.remove(&r);
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Chat);
+    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Chat {
+        return;
+    }
+    focus(world, r);
+    if current(world) == r {
+        register(world);
+    }
+}
+/// Workspace closed its last tab for this conversation: close it here too.
+pub(crate) fn workspace_release(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    let deck = world.resource_mut::<Deck>().unwrap();
+    if deck.in_workspace.remove(&r) {
+        deck.closed.insert(r);
+    }
+}
+/// Chat never shows a conversation that only Workspace has open: move to one
+/// of its own tabs, or a new chat when it has none.
+pub(crate) fn leave_tucked(world: &mut World) {
+    let Some(deck) = world.resource::<Deck>() else {
+        return;
+    };
+    if !deck.in_workspace.contains(&current(world)) || composing(world) {
+        return;
+    }
+    let snap = snapshot(world);
+    let next = snap
+        .layout
+        .groups
+        .iter()
+        .find(|g| g.id == snap.layout.active_group_id)
+        .and_then(|g| g.active_tab_id.as_deref())
+        .and_then(route)
+        .or_else(|| snap.layout.tabs.iter().find_map(|t| route(t.id())));
+    match next {
+        Some(r) => focus(world, r),
+        None => open(world, None),
+    }
 }
 pub(crate) fn workspace_new(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
@@ -620,6 +705,7 @@ pub(super) fn open_on(world: &mut World, session: Option<String>, destination: O
         {
             let r = current(world);
             world.resource_mut::<Deck>().unwrap().closed.remove(&r);
+            adopt_here(world, r);
             register(world);
             return;
         }
@@ -634,6 +720,7 @@ pub(super) fn open_on(world: &mut World, session: Option<String>, destination: O
             .map(|(r, _)| *r);
         if let Some(r) = known {
             world.resource_mut::<Deck>().unwrap().closed.remove(&r);
+            adopt_here(world, r);
             focus(world, r);
             register(world);
             return;
@@ -925,6 +1012,14 @@ pub(super) fn activate_normal(world: &mut World) {
 }
 fn register(world: &mut World) {
     if model_is_bot(world, world.resource::<Model>().unwrap()) {
+        return;
+    }
+    if world
+        .resource::<Deck>()
+        .unwrap()
+        .in_workspace
+        .contains(&current(world))
+    {
         return;
     }
     if world

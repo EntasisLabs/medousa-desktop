@@ -1,0 +1,239 @@
+//! "Open in Workspace": what Workspace opened from a view stays out of that
+//! view's own tabs. One compact chip at the end of the view's tab row counts
+//! those items and lists them, to open one here or show it in Workspace.
+use super::*;
+use crate::menus::Menu;
+
+/// Views whose tabs Workspace keeps its own items out of.
+pub(super) fn tucks(surface: SurfaceId) -> bool {
+    matches!(surface, SurfaceId::Chat | SurfaceId::Code)
+}
+const CHIP: [u64; 2] = [0x5743_4800, 0x5743_4801];
+fn slot(surface: SurfaceId) -> Option<usize> {
+    match surface {
+        SurfaceId::Chat => Some(0),
+        SurfaceId::Code => Some(1),
+        _ => None,
+    }
+}
+/// The panes `surface` keeps out of its own tabs for Workspace.
+fn tucked_panes(w: &World, surface: SurfaceId) -> std::collections::HashSet<Entity> {
+    match surface {
+        SurfaceId::Chat => crate::ui::conversations::workspace_tucked(w),
+        SurfaceId::Code => crate::code::workspace_tucked(w),
+        _ => Default::default(),
+    }
+}
+/// Items opened only for Workspace from `surface`, with the desktop holding each.
+pub(crate) fn tucked(w: &World, surface: SurfaceId) -> Vec<(Resource, String, String, Entity)> {
+    let Some(s) = w.resource::<State>() else {
+        return Vec::new();
+    };
+    let panes = tucked_panes(w, surface);
+    s.items
+        .iter()
+        .filter(|i| super::surface(&i.resource) == surface && panes.contains(&i.entity))
+        .filter_map(|i| {
+            let desktop = s.model.desktops.iter().find(|d| {
+                d.groups
+                    .iter()
+                    .any(|g| g.tabs.iter().any(|t| t.resource == i.resource))
+            })?;
+            Some((
+                i.resource.clone(),
+                i.title.clone(),
+                desktop.name.clone(),
+                i.entity,
+            ))
+        })
+        .collect()
+}
+/// Keep each chip's count current while its view is shown.
+pub(super) fn update(w: &mut World) {
+    let active = crate::surfaces::active(w);
+    for surface in [SurfaceId::Chat, SurfaceId::Code] {
+        let i = slot(surface).unwrap();
+        let count = if active == surface {
+            tucked(w, surface).len()
+        } else {
+            0
+        };
+        let host = crate::ui::chrome::chip_host(w, i);
+        let Some(host) = host else { continue };
+        let label = format!("{}  {count}", Icon::House.scalar());
+        let known = w.resource::<State>().and_then(|s| s.chips[i]);
+        let shown = known.is_some_and(|(root, _)| w.get::<Layout>(root).is_some());
+        let root = if shown && known.is_some_and(|(_, n)| n == count) {
+            known.unwrap().0
+        } else {
+            // RNDR reconciles a control by its id: mounting again with the
+            // new count updates the same chip.
+            let mut props = ButtonProps::new(label, HostIntent::Command(CHIP[i]));
+            props.name = Some(if count == 1 {
+                "1 open in Workspace".into()
+            } else {
+                format!("{count} open in Workspace")
+            });
+            props.variant = controls::ButtonVariant::Quiet;
+            let Ok(h) = controls::Button::mount(w, host, UiId(CHIP[i]), props) else {
+                continue;
+            };
+            w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(28.);
+            w.insert(
+                h.root,
+                crate::native_style::FitLabel {
+                    label: h.label,
+                    extra: 6.,
+                    min: 44.,
+                    max: 72.,
+                },
+            );
+            if let Some(s) = w.resource_mut::<State>() {
+                s.chips[i] = Some((h.root, count));
+            }
+            // In Chat's row it sits just before the row's own buttons.
+            if i == 0
+                && let Some(children) = w.get_mut::<Children>(host)
+                && let Some(at) = children.list.iter().position(|e| *e == h.root)
+            {
+                let root = children.list.remove(at);
+                let before = children.list.len().saturating_sub(2);
+                children.list.insert(before, root);
+            }
+            h.root
+        };
+        if count == 0 {
+            if !w.has::<Hidden>(root) {
+                w.insert(root, Hidden);
+            }
+        } else {
+            w.remove::<Hidden>(root);
+        }
+    }
+}
+/// The chip's click: list what Workspace holds from this view.
+pub(super) fn action(w: &mut World, id: u64) -> bool {
+    let Some(i) = CHIP.iter().position(|c| *c == id) else {
+        return false;
+    };
+    let surface = [SurfaceId::Chat, SurfaceId::Code][i];
+    let Some((anchor, _)) = w.resource::<State>().and_then(|s| s.chips[i]) else {
+        return true;
+    };
+    let mut menu = Menu::default().heading("Open in Workspace");
+    for (resource, title, desktop, _) in tucked(w, surface) {
+        let label = if desktop.is_empty() {
+            title
+        } else {
+            format!("{title}  ·  {desktop}")
+        };
+        let here = resource.clone();
+        menu = menu.submenu(
+            label,
+            Menu::default()
+                .item("Open here", move |w| open_here(w, &here))
+                .item("Show in Workspace", move |w| show_in_workspace(w, &resource)),
+        );
+    }
+    crate::menus::open_below(w, anchor, menu);
+    true
+}
+/// Make a Workspace item one of this view's own tabs, and show it.
+pub(crate) fn open_here(w: &mut World, resource: &Resource) {
+    let Some(item) = w
+        .resource::<State>()
+        .and_then(|s| s.items.iter().find(|i| &i.resource == resource))
+        .map(|i| (i.entity,))
+    else {
+        return;
+    };
+    let target = super::surface(resource);
+    if let Some(s) = w.resource_mut::<State>() {
+        s.places.remove(&target);
+    }
+    match target {
+        SurfaceId::Chat => crate::ui::conversations::workspace_adopt(w, item.0),
+        SurfaceId::Code => {
+            let owner = match resource {
+                Resource::Code { workshop_id, .. } => Some(workshop_id.clone()),
+                _ => None,
+            };
+            crate::code::workspace_adopt(w, item.0, owner)
+        }
+        _ => {}
+    }
+}
+/// Show the pane holding `resource`, on whichever desktop has it.
+pub(crate) fn show_in_workspace(w: &mut World, resource: &Resource) {
+    let Some((desktop, tab)) = w.resource::<State>().and_then(|s| {
+        s.model.desktops.iter().find_map(|d| {
+            d.groups
+                .iter()
+                .flat_map(|g| &g.tabs)
+                .find(|t| &t.resource == resource)
+                .map(|t| (d.id, t.id))
+        })
+    }) else {
+        return;
+    };
+    ask(w, Ask::Tab { desktop, tab });
+}
+/// Items no desktop holds any more go back to their views, which close them.
+pub(super) fn release(w: &mut World) {
+    let Some(s) = w.resource::<State>() else {
+        return;
+    };
+    let referenced: std::collections::HashSet<&Resource> = s
+        .model
+        .desktops
+        .iter()
+        .flat_map(|d| &d.groups)
+        .flat_map(|g| &g.tabs)
+        .map(|t| &t.resource)
+        .collect();
+    let mut gone = Vec::new();
+    for surface in [SurfaceId::Chat, SurfaceId::Code] {
+        let panes = tucked_panes(w, surface);
+        gone.extend(
+            s.items
+                .iter()
+                .filter(|i| panes.contains(&i.entity) && !referenced.contains(&i.resource))
+                .map(|i| (surface, i.entity)),
+        );
+    }
+    for (surface, entity) in gone {
+        match surface {
+            SurfaceId::Chat => crate::ui::conversations::workspace_release(w, entity),
+            SurfaceId::Code => crate::code::workspace_release(w, entity),
+            _ => {}
+        }
+    }
+}
+/// Workspace just opened `resource` for itself in its view: keep it out of
+/// that view's tabs.
+pub(super) fn tuck(w: &mut World, resource: &Resource) {
+    let target = super::surface(resource);
+    if !tucks(target) {
+        return;
+    }
+    let Some(entity) = items(w)
+        .into_iter()
+        .find(|i| &i.resource == resource)
+        .map(|i| i.entity)
+    else {
+        return;
+    };
+    match target {
+        SurfaceId::Chat => crate::ui::conversations::workspace_hide(w, entity),
+        SurfaceId::Code => crate::code::workspace_hide(w, entity),
+        _ => {}
+    }
+}
+/// A view shown again never lands on something only Workspace has open.
+pub(super) fn settle(w: &mut World, target: SurfaceId) {
+    match target {
+        SurfaceId::Chat => crate::ui::conversations::leave_tucked(w),
+        SurfaceId::Code => crate::code::leave_tucked(w),
+        _ => {}
+    }
+}

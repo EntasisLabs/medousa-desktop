@@ -2039,3 +2039,60 @@ fn a_tab(model: &Multiplexer, resource: &Resource) -> u64 {
         .unwrap()
         .id
 }
+
+#[test]
+fn a_chat_only_workspace_opened_stays_out_of_chat_until_opened_there() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    assert!(conversations::return_to(app.world_mut(), a.route));
+    enter(&mut app);
+    command(&mut app, Action::Open(b.resource.clone()));
+    // As if Workspace had opened B for itself.
+    conversations::workspace_hide(app.world_mut(), b.root);
+    sync(app.world_mut());
+    let tucked = chip::tucked(app.world(), SurfaceId::Chat);
+    assert_eq!(tucked.len(), 1);
+    assert_eq!(tucked[0].0, b.resource);
+    assert_eq!(tucked[0].2, "Desktop 1");
+    // Chat comes back to A, and never lands on B, which has no tab there.
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    chip::update(app.world_mut());
+    let chip = app.world().resource::<State>().unwrap().chips[0].unwrap().0;
+    assert!(!app.world().has::<Hidden>(chip));
+    // "Open here" makes B one of Chat's own tabs and shows it.
+    chip::open_here(app.world_mut(), &b.resource);
+    assert_eq!(conversations::place(app.world()), Some(b.route));
+    assert!(chip::tucked(app.world(), SurfaceId::Chat).is_empty());
+    chip::update(app.world_mut());
+    assert!(app.world().has::<Hidden>(chip));
+    assert_retained(&app, &[&a, &b]);
+}
+
+#[test]
+fn closing_a_workspace_only_chat_in_workspace_closes_it_in_chat() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Open(b.resource.clone()));
+    conversations::workspace_hide(app.world_mut(), b.root);
+    sync(app.world_mut());
+    let b_tab = tab(app.world(), &b.resource);
+    app.world_mut()
+        .resource_mut::<State>()
+        .unwrap()
+        .model
+        .close_tab(b_tab)
+        .unwrap();
+    sync(app.world_mut());
+    sync(app.world_mut());
+    let open: Vec<_> = conversations::workspace_items(app.world())
+        .into_iter()
+        .map(|i| i.route)
+        .collect();
+    assert!(!open.contains(&b.route), "B closes with its last Workspace tab");
+    assert!(open.contains(&a.route), "A was Chat's own and stays open");
+}

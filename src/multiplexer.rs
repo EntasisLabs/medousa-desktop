@@ -21,6 +21,8 @@ mod context;
 mod picker;
 #[path = "multiplexer_zoom.rs"]
 mod zoom;
+#[path = "multiplexer_chip.rs"]
+mod chip;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Local {
@@ -119,6 +121,9 @@ pub(crate) struct State {
     places: HashMap<SurfaceId, Place>,
     /// The tabs last shown in panes, so newly shown ones open themselves.
     shown: Vec<Resource>,
+    /// The "Open in Workspace" chips of Chat and Code, once mounted.
+    /// Each chip and the count it shows.
+    chips: [Option<(Entity, usize)>; 2],
 }
 /// A view's own place, which Workspace never keeps.
 #[derive(Clone, Debug)]
@@ -152,6 +157,7 @@ impl Default for State {
             restore_due: None,
             places: HashMap::new(),
             shown: Vec::new(),
+            chips: [None, None],
             notice: String::new(),
             store: None,
             queued: None,
@@ -707,6 +713,10 @@ fn save_places(w: &mut World) {
 /// Showing a view gives it back the place it had before Workspace borrowed
 /// from it, so bouncing through Workspace never moves what it showed.
 pub fn returning(w: &mut World, target: SurfaceId) {
+    return_place(w, target);
+    chip::settle(w, target);
+}
+fn return_place(w: &mut World, target: SurfaceId) {
     let Some(place) = w
         .resource_mut::<State>()
         .and_then(|s| s.places.remove(&target))
@@ -930,6 +940,9 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
         return false;
     };
     if picker::select_filter(w, *id) {
+        return true;
+    }
+    if chip::action(w, *id) {
         return true;
     }
     let Some(a) = w
@@ -1210,6 +1223,9 @@ fn reopen(w: &mut World, r: &Resource) {
         w.resource_mut::<State>().unwrap().notice="This pane's workshop isn't the one its view is using. Switch that view to the pane's workshop, then come back.".into();
         return;
     }
+    // Something its view did not have open is Workspace's alone: it stays
+    // out of that view's tabs, listed by the view's chip instead.
+    let had = !chip::tucks(target) || items(w).iter().any(|i| i.resource == *r);
     let accepted = match r {
         Resource::Chat {
             session_id,
@@ -1241,6 +1257,9 @@ fn reopen(w: &mut World, r: &Resource) {
         Resource::Review { work_id, .. } => crate::reviews::workspace_open(w, work_id),
         _ => false,
     };
+    if accepted && !had {
+        chip::tuck(w, r);
+    }
     let s = w.resource_mut::<State>().unwrap();
     if accepted {
         s.requested.insert(r.clone());
@@ -2073,9 +2092,11 @@ fn launcher_button(w: &mut World, s: &mut State, p: Entity, label: &str, action:
     s.group_actions.insert(id, action);
 }
 pub fn sync(w: &mut World) {
+    chip::update(w);
     if crate::surfaces::active(w) != SurfaceId::Workspace {
         return;
     }
+    chip::release(w);
     retry_restore(w);
     open_shown(w);
     let fresh = items(w);

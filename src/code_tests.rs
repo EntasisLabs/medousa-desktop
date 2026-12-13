@@ -2765,3 +2765,31 @@ fn code_workshop_visual_smoke() {
         .unwrap();
     }
 }
+
+#[test]
+fn a_file_only_workspace_opened_stays_out_of_codes_tabs() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    load(w, "one", "mine.rs", "mine", "a");
+    load(w, "one", "theirs.rs", "theirs", "b");
+    let mine = key("one", "mine.rs");
+    let theirs = key("one", "theirs.rs");
+    let root = |w: &World, k: &Key| w.resource::<Code>().unwrap().views[k].handle.root;
+    // Workspace opened theirs.rs for itself.
+    let pane = root(w, &theirs);
+    workspace_hide(w, pane);
+    assert!(workspace_tucked(w).contains(&pane));
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.tab_specs().len(), 1, "only mine.rs has a Code tab");
+    // Code never lands on a file it has no tab for.
+    leave_tucked(w);
+    assert_eq!(w.resource::<Code>().unwrap().key(), Some(mine.clone()));
+    // Opening it from Code itself makes it one of Code's tabs again.
+    w.resource_mut::<Code>().unwrap().open_tab(&theirs);
+    assert!(workspace_tucked(w).is_empty());
+    // Tucked again, then closed in Workspace: it closes in Code too.
+    workspace_hide(w, pane);
+    workspace_release(w, pane);
+    assert!(!w.resource::<Code>().unwrap().open_tabs.contains(&theirs));
+    assert!(w.resource::<Code>().unwrap().open_tabs.contains(&mine));
+}
