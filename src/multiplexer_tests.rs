@@ -1941,3 +1941,37 @@ fn browser_beside_chat_visual_acceptance() {
     crate::browser::open(app.world_mut(), "https://doc.rust-lang.org/book/");
     ui::visual_tests::render_sized(&mut app, "workspace-browser", 1400, 860);
 }
+
+#[test]
+fn saved_shells_from_separate_launches_stop_sharing_a_title() {
+    let shell = |s: &str| Resource::Terminal {
+        session_id: s.into(),
+        workshop_id: "w".into(),
+        work_id: None,
+    };
+    let mut model = Multiplexer::default();
+    model.open(shell("older"), "Shell 1").unwrap();
+    model.open(shell("newer"), "Shell 1").unwrap();
+    model.open(shell("third"), "Shell 2").unwrap();
+    let mut app = fixture();
+    let entity = app.world_mut().spawn(Layout::column());
+    // Only "newer" is attached this launch: it keeps its title.
+    let open = [Item {
+        resource: shell("newer"),
+        title: "Shell 1".into(),
+        entity,
+        local: Local::Terminal(1),
+        dirty: false,
+    }];
+    dedupe_shell_titles(&mut model, &open);
+    let titles: Vec<_> = model
+        .active()
+        .groups
+        .iter()
+        .flat_map(|g| &g.tabs)
+        .map(|t| (t.resource.clone(), t.title.clone()))
+        .collect();
+    assert!(titles.contains(&(shell("newer"), "Shell 1".into())));
+    assert!(titles.contains(&(shell("older"), "Shell 3".into())));
+    assert!(titles.contains(&(shell("third"), "Shell 2".into())));
+}

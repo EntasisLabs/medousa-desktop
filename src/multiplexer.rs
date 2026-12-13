@@ -299,6 +299,67 @@ pub fn mount(w: &mut World, parent: Entity) {
     });
     w.insert_resource(s);
 }
+/// Saved shell tabs from different launches may share a title. A tab whose
+/// shell is open keeps its title; any other that repeats one takes the lowest
+/// free "Shell N", and keeps it when its shell is attached later.
+fn dedupe_shell_titles(model: &mut Multiplexer, open: &[Item]) {
+    let live = |r: &Resource| open.iter().any(|i| &i.resource == r);
+    let tabs = || {
+        model
+            .desktops
+            .iter()
+            .flat_map(|d| &d.groups)
+            .flat_map(|g| &g.tabs)
+            .filter(|t| matches!(t.resource, Resource::Terminal { .. }))
+    };
+    let mut taken: std::collections::HashSet<String> = tabs()
+        .filter(|t| live(&t.resource))
+        .map(|t| t.title.clone())
+        .collect();
+    let mut renames = vec![];
+    for t in tabs().filter(|t| !live(&t.resource)) {
+        if taken.insert(t.title.clone()) {
+            continue;
+        }
+        let all: std::collections::HashSet<_> = tabs().map(|t| t.title.as_str()).collect();
+        let free = (1..)
+            .map(|n| format!("Shell {n}"))
+            .find(|name| !taken.contains(name) && !all.contains(name.as_str()))
+            .unwrap();
+        taken.insert(free.clone());
+        renames.push((t.id, free));
+    }
+    for (id, title) in renames {
+        for t in model
+            .desktops
+            .iter_mut()
+            .flat_map(|d| &mut d.groups)
+            .flat_map(|g| &mut g.tabs)
+            .filter(|t| t.id == id)
+        {
+            t.title = title.clone();
+        }
+    }
+}
+/// Every shell tab Workspace has saved, on any desktop, as (session, title).
+pub(crate) fn terminal_titles(w: &World) -> Vec<(String, String)> {
+    w.resource::<State>()
+        .map(|s| {
+            s.model
+                .desktops
+                .iter()
+                .flat_map(|d| &d.groups)
+                .flat_map(|g| &g.tabs)
+                .filter_map(|t| match &t.resource {
+                    Resource::Terminal { session_id, .. } => {
+                        Some((session_id.clone(), t.title.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 fn owner(w: &World, surface: SurfaceId) -> Option<String> {
     crate::workshops::binding(w, surface).map(|b| b.authority)
 }
@@ -1984,6 +2045,7 @@ pub fn sync(w: &mut World) {
             }
         }
     }
+    dedupe_shell_titles(&mut s.model, &fresh);
     s.items = fresh;
     let key = catalog_key(&s);
     let mut geometry = s.model.to_json(); // Ratios resize in-place; topology/focus/tab changes rebuild.

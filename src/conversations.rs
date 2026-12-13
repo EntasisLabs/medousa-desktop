@@ -397,6 +397,51 @@ fn within(world: &World, mut entity: Entity, root: Entity) -> bool {
         entity = p.entity;
     }
 }
+/// A renamed conversation takes its new title everywhere at once: every
+/// tab showing it, parked or not, and the chat list each of them keeps.
+fn retitle(world: &mut World, session: &str, title: &str) {
+    if title.trim().is_empty() {
+        return;
+    }
+    // A model showing the conversation learns its title even when the row
+    // isn't in its list yet, as for an older chat that was never paged in.
+    let learn = |m: &mut Model| {
+        let shows = m.chat.session() == Some(session);
+        match m.sessions.iter_mut().find(|row| row.0 == session) {
+            Some(row) => row.1 = title.into(),
+            None if shows => m.sessions.push((session.into(), title.into())),
+            None => {}
+        }
+    };
+    if let Some(m) = world.resource_mut::<Model>() {
+        learn(m);
+    }
+    if let Some(deck) = world.resource_mut::<Deck>() {
+        for parked in deck.parked.values_mut() {
+            learn(&mut parked.model);
+        }
+    }
+    let tabs: Vec<_> = snapshot(world)
+        .layout
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            ShellTab::Chat { id, session_id, title: shown } if session_id == session && shown != title => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for tab_id in tabs {
+        command(
+            world,
+            ShellCommand::PatchTabTitle {
+                tab_id,
+                title: title.into(),
+            },
+        );
+    }
+}
 pub(super) fn with_session(world: &mut World, session: &str, apply: impl FnOnce(&mut World)) {
     let old = current(world);
     let target = if world.resource::<Model>().unwrap().chat.session() == Some(session) {
@@ -944,6 +989,10 @@ pub(super) fn reply(world: &mut World, reply: Reply) {
         }
         return;
     }
+    let renamed = match &reply.update {
+        Update::Renamed { session, title } => Some((session.clone(), title.clone())),
+        _ => None,
+    };
     let old = current(world);
     let global = matches!(
         &reply.update,
@@ -977,6 +1026,9 @@ pub(super) fn reply(world: &mut World, reply: Reply) {
         register(world);
     }
     swap(world, old);
+    if let Some((session, title)) = renamed {
+        retitle(world, &session, &title);
+    }
     if old != generation
         && snapshot(world)
             .layout
@@ -1999,6 +2051,31 @@ mod tests {
                 .as_deref(),
             Some(id(b).as_str())
         );
+    }
+    #[test]
+    fn renaming_a_background_conversation_retitles_its_tab_at_once() {
+        let mut app = fixture();
+        let a = loaded(&mut app, "a");
+        let b = loaded(&mut app, "b");
+        assert_eq!(current(app.world()), b);
+        reply(
+            app.world_mut(),
+            Reply {
+                generation: b,
+                update: Update::Renamed {
+                    session: "a".into(),
+                    title: "Renamed a".into(),
+                },
+            },
+        );
+        let snap = snapshot(app.world());
+        let tab = snap.layout.tabs.iter().find(|t| t.id() == id(a)).unwrap();
+        assert_eq!(tab.title(), "Renamed a");
+        let item = workspace_items(app.world())
+            .into_iter()
+            .find(|i| i.session.as_deref() == Some("a"))
+            .unwrap();
+        assert_eq!(item.title, "Renamed a");
     }
     #[test]
     fn reorder_preserves_every_tab_for_self_stale_and_foreign_targets() {

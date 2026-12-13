@@ -1030,6 +1030,25 @@ fn undertaking_group_excludes_terminal_and_unknown_states() {
     assert!(!open_project(&json!({"id":"one"})));
 }
 #[test]
+fn shell_names_never_repeat_a_title_workspace_saved() {
+    let (mut app, _opens, _updates) = fixture();
+    let w = app.world_mut();
+    let mut d = w.resource_mut::<ViewState>().unwrap().0.take().unwrap();
+    // Two launches each named a shell "Shell 1"; Workspace saved both.
+    d.saved_titles = vec![
+        ("first".into(), "Shell 1".into()),
+        ("second".into(), "Shell 1".into()),
+    ];
+    assert_eq!(shell_name(&mut d, Some("second")), "Shell 1");
+    assert_eq!(shell_name(&mut d, Some("first")), "Shell 2");
+    // A brand-new shell skips every saved or open title.
+    assert_eq!(shell_name(&mut d, Some("third")), "Shell 3");
+    // A restored shell keeps its saved title when it is still free.
+    d.saved_titles.push(("fourth".into(), "Build".into()));
+    assert_eq!(shell_name(&mut d, Some("fourth")), "Build");
+    w.resource_mut::<ViewState>().unwrap().0 = Some(d);
+}
+#[test]
 fn shell_names_survive_binding_refresh_detach_and_reattach() {
     let (mut app, mut opens, updates) = fixture();
     let w = app.world_mut();

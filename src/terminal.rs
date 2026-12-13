@@ -703,7 +703,9 @@ struct View {
     sessions: Vec<Value>,
     servers: Servers,
     names: HashMap<String, String>,
-    next_shell: usize,
+    /// Shell titles Workspace has saved, by session: a restored shell keeps
+    /// its title and a new one never takes a title a saved tab already shows.
+    saved_titles: Vec<(String, String)>,
     actions: HashMap<u64, Action>,
     discovery: Option<u64>,
     catalog_dirty: bool,
@@ -774,7 +776,7 @@ pub fn mount_view(w: &mut World, parent: Entity) {
         sessions: Vec::new(),
         servers: Servers::Unknown,
         names: HashMap::new(),
-        next_shell: 1,
+        saved_titles: Vec::new(),
         actions: HashMap::new(),
         discovery: None,
         catalog_dirty: false,
@@ -931,16 +933,45 @@ pub fn workspace_attach(w: &mut World, work: String, session: String) -> Option<
     id
 }
 // Retain names across refresh and detach; catalog order is not shell identity.
+// A new name is the lowest "Shell N" that no open, named or saved shell uses,
+// so two shells never share a name, even across launches.
 fn shell_name(d: &mut View, session: Option<&str>) -> String {
     if let Some(name) = session.and_then(|id| d.names.get(id)) {
         return name.clone();
     }
-    let name = format!("Shell {}", d.next_shell);
-    d.next_shell += 1;
+    let taken: HashSet<&str> = d
+        .panes
+        .values()
+        .map(|p| p.name.as_str())
+        .chain(d.names.values().map(String::as_str))
+        .collect();
+    let saved = session.and_then(|id| {
+        d.saved_titles
+            .iter()
+            .find(|(s, _)| s == id)
+            .map(|(_, title)| title.clone())
+            .filter(|title| !title.trim().is_empty() && !taken.contains(title.as_str()))
+    });
+    let name = saved.unwrap_or_else(|| {
+        let reserved: HashSet<&str> = d
+            .saved_titles
+            .iter()
+            .filter(|(s, _)| Some(s.as_str()) != session)
+            .map(|(_, title)| title.as_str())
+            .collect();
+        (1..)
+            .map(|n| format!("Shell {n}"))
+            .find(|name| !taken.contains(name.as_str()) && !reserved.contains(name.as_str()))
+            .unwrap()
+    });
     if let Some(id) = session {
         d.names.insert(id.into(), name.clone());
     }
     name
+}
+/// Learn the shell titles Workspace has saved before naming any shell.
+fn learn_saved_titles(w: &World, d: &mut View) {
+    d.saved_titles = crate::multiplexer::terminal_titles(w);
 }
 fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -> u64 {
     if let Some(existing) = session.as_ref().and_then(|s| {
@@ -952,6 +983,7 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
         panes::select(d, existing);
         return existing;
     }
+    learn_saved_titles(w, d);
     let name = shell_name(d, session.as_deref());
     let id = next();
     let e = column(w, d.park);
@@ -1632,6 +1664,7 @@ fn landing(w: &mut World, d: &mut View, available: bool) {
     }
 }
 fn render(w: &mut World, d: &mut View) {
+    learn_saved_titles(w, d);
     for parent in [d.header, d.sidebar] {
         for child in children_of(w, parent) {
             despawn(w, child);
