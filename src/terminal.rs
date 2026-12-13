@@ -907,6 +907,26 @@ pub fn workspace_new(w: &mut World) -> Option<u64> {
     w.resource_mut::<ViewState>().unwrap().0 = Some(d);
     id
 }
+/// The shell Terminal shows, so Workspace can give it back.
+pub(crate) fn place(w: &World) -> Option<Option<u64>> {
+    w.resource::<ViewState>()?.0.as_ref().map(|d| d.selected)
+}
+/// Put Terminal back on the shell it showed, if that shell is still open.
+pub(crate) fn return_to(w: &mut World, pane: Option<u64>) -> bool {
+    let Some(d) = w.resource_mut::<ViewState>().and_then(|v| v.0.as_mut()) else {
+        return false;
+    };
+    match pane {
+        Some(id) if d.panes.contains_key(&id) => {
+            if d.selected != Some(id) {
+                panes::select(d, id);
+                d.redraw = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
 /// Attach a known shell, reusing an existing attachment without reconnecting it.
 /// The daemon's normal human-shell validation remains authoritative.
 pub fn workspace_attach(w: &mut World, work: String, session: String) -> Option<u64> {

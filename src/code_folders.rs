@@ -382,7 +382,7 @@ fn new_buffer(baseline: Source) -> Buffer {
         error: String::new(),
     }
 }
-fn select_folder(w: &mut World, c: &mut Code, id: String) {
+pub(super) fn select_folder(w: &mut World, c: &mut Code, id: String) {
     c.selected = None;
     c.plain.watched.insert(id.clone());
     c.plain.origin = Some(Origin::Folder(id.clone()));

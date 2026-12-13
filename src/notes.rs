@@ -1318,6 +1318,30 @@ pub fn workspace_focus(world: &mut World, path: &str) -> bool {
     true
 }
 
+/// The note Notes shows, if any, so Workspace can give it back.
+pub(crate) fn place(world: &World) -> Option<Option<String>> {
+    world.resource::<Notes>().map(|n| n.selected.clone())
+}
+/// Put Notes back on the note it showed. A note that has since closed, or an
+/// edit still composing, leaves Notes where it is.
+pub(crate) fn return_to(world: &mut World, selected: Option<String>) -> bool {
+    if world
+        .resource::<Notes>()
+        .is_none_or(|n| !can_deactivate_views(world, n))
+    {
+        return false;
+    }
+    let n = world.resource_mut::<Notes>().unwrap();
+    if selected.as_ref().is_some_and(|p| !n.views.contains_key(p)) {
+        return false;
+    }
+    if n.selected != selected {
+        n.selected = selected;
+        n.redraw = true;
+    }
+    true
+}
+
 pub(crate) fn link_notice(world: &mut World, path: &str, message: &str) {
     if let Some(n) = world.resource_mut::<Notes>() {
         n.errors.insert(path.into(), message.into());

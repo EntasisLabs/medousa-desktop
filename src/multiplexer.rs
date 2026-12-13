@@ -114,6 +114,19 @@ pub(crate) struct State {
     /// folders or vaults had loaded, and when the next one is due.
     restore_retries: u8,
     restore_due: Option<std::time::Instant>,
+    /// Where each view stood before Workspace borrowed from it; given back
+    /// the next time that view is shown.
+    places: HashMap<SurfaceId, Place>,
+    /// The tabs last shown in panes, so newly shown ones open themselves.
+    shown: Vec<Resource>,
+}
+/// A view's own place, which Workspace never keeps.
+#[derive(Clone, Debug)]
+enum Place {
+    Chat(u64),
+    Notes(Option<String>),
+    Code(crate::code::Place),
+    Terminal(Option<u64>),
 }
 /// How often, and how many times, Workspace quietly retries restoring panes.
 const RESTORE_RETRY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -137,6 +150,8 @@ impl Default for State {
             saved,
             restore_retries: 0,
             restore_due: None,
+            places: HashMap::new(),
+            shown: Vec::new(),
             notice: String::new(),
             store: None,
             queued: None,
@@ -671,14 +686,77 @@ pub fn leaving(w: &mut World, target: SurfaceId) {
     show(w, &[]);
     crate::terminal::workspace_restore(w);
 }
+/// Note where each view stands before Workspace opens or focuses anything.
+/// A view still owed its place keeps the older one: Workspace moved it since.
+fn save_places(w: &mut World) {
+    let now = [
+        (SurfaceId::Chat, crate::ui::conversations::place(w).map(Place::Chat)),
+        (SurfaceId::Notes, crate::notes::place(w).map(Place::Notes)),
+        (SurfaceId::Code, crate::code::place(w).map(Place::Code)),
+        (SurfaceId::Terminal, crate::terminal::place(w).map(Place::Terminal)),
+    ];
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    for (surface, place) in now {
+        if let Some(place) = place {
+            s.places.entry(surface).or_insert(place);
+        }
+    }
+}
+/// Showing a view gives it back the place it had before Workspace borrowed
+/// from it, so bouncing through Workspace never moves what it showed.
+pub fn returning(w: &mut World, target: SurfaceId) {
+    let Some(place) = w
+        .resource_mut::<State>()
+        .and_then(|s| s.places.remove(&target))
+    else {
+        return;
+    };
+    match place {
+        Place::Chat(route) => {
+            crate::ui::conversations::return_to(w, route);
+        }
+        Place::Notes(selected) => {
+            crate::notes::return_to(w, selected);
+        }
+        Place::Code(place) => {
+            crate::code::return_to(w, place);
+        }
+        Place::Terminal(pane) => {
+            crate::terminal::return_to(w, pane);
+        }
+    }
+}
+/// Panes open what they show as soon as it is shown: on entry, a tab click,
+/// a desktop switch or a new layout, not only when Workspace first opens.
+fn open_shown(w: &mut World) {
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    let shown: Vec<Resource> = s
+        .model
+        .active()
+        .groups
+        .iter()
+        .filter_map(|g| g.active())
+        .map(|t| t.resource.clone())
+        .collect();
+    if shown == s.shown {
+        return;
+    }
+    s.shown = shown;
+    restore_active(w);
+}
 pub fn activate(w: &mut World) {
+    save_places(w);
     if let Some(s) = w.resource_mut::<State>() {
+        s.shown.clear();
         s.rendered.clear();
         s.catalog_key.clear();
         s.restore_retries = RESTORE_ATTEMPTS;
         s.restore_due = Some(std::time::Instant::now() + RESTORE_RETRY);
     }
-    restore_active(w);
     sync(w);
 }
 /// Panes restored before their workshop, folders or vaults were ready get a
@@ -1999,6 +2077,7 @@ pub fn sync(w: &mut World) {
         return;
     }
     retry_restore(w);
+    open_shown(w);
     let fresh = items(w);
     let Some(mut s) = w.resource_mut::<State>().map(std::mem::take) else {
         return;

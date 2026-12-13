@@ -1788,6 +1788,45 @@ pub fn workspace_focus(w: &mut World, key: &Key) -> bool {
     true
 }
 
+/// What the Code view shows: its folder or undertaking, and its file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Place {
+    origin: Option<Origin>,
+    key: Option<Key>,
+}
+/// Where Code is now, so Workspace can give it back after borrowing files.
+pub(crate) fn place(w: &World) -> Option<Place> {
+    let c = w.resource::<Code>()?;
+    Some(Place {
+        origin: c.origin(),
+        key: c.key(),
+    })
+}
+/// Put Code back where it was. Nothing moves while an edit is composing, and
+/// a file that has since closed leaves Code where it is.
+pub(crate) fn return_to(w: &mut World, place: Place) -> bool {
+    if w.resource::<Code>().is_none_or(|c| composing(w, c)) {
+        return false;
+    }
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    let open = |c: &Code, key: &Key| c.views.contains_key(key) && c.open_tabs.contains(key);
+    let key = place.key.filter(|key| open(&c, key));
+    let origin = key.as_ref().map(|k| k.0.clone()).or(place.origin);
+    if c.origin() != origin {
+        match &origin {
+            Some(Origin::Undertaking(work)) => show_work(w, &mut c, work),
+            Some(Origin::Folder(id)) => folders::select_folder(w, &mut c, id.clone()),
+            _ => {}
+        }
+    }
+    if let Some(key) = &key {
+        c.select_key(key);
+    }
+    c.redraw = true;
+    *w.resource_mut::<Code>().unwrap() = c;
+    true
+}
+
 /// Called only when the effective theme changes, including retained hidden files.
 pub fn refresh_appearance(w: &mut World) {
     let views = w

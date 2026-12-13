@@ -617,6 +617,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         crate::notes::cancel_link(world);
     }
     crate::multiplexer::leaving(world, target);
+    crate::multiplexer::returning(world, target);
     remember_focus(world);
     let host = world.resource::<SurfaceHost>().unwrap();
     let roots = host.roots;

@@ -250,6 +250,25 @@ pub(crate) fn workspace_focus(world: &mut World, route: u64) -> bool {
     }
     current(world) == route
 }
+/// The conversation the Chat view shows, so Workspace can give it back.
+pub(crate) fn place(world: &World) -> Option<u64> {
+    let m = world.resource::<Model>()?;
+    (!model_is_bot(world, m)).then(|| current(world))
+}
+/// Put Chat back on the conversation it showed, if its tab is still open.
+pub(crate) fn return_to(world: &mut World, route: u64) -> bool {
+    let open = route == current(world)
+        || world
+            .resource::<Deck>()
+            .is_some_and(|d| d.parked.contains_key(&route) && !d.closed.contains(&route));
+    if !open {
+        return false;
+    }
+    if route != current(world) {
+        focus(world, route);
+    }
+    current(world) == route
+}
 pub(crate) fn workspace_new(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
     let destination = m

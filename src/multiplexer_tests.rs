@@ -1975,3 +1975,67 @@ fn saved_shells_from_separate_launches_stop_sharing_a_title() {
     assert!(titles.contains(&(shell("older"), "Shell 3".into())));
     assert!(titles.contains(&(shell("third"), "Shell 2".into())));
 }
+
+#[test]
+fn chat_gets_back_its_own_conversation_after_workspace_focuses_another() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    // The Chat view shows A.
+    assert!(conversations::return_to(app.world_mut(), a.route));
+    enter(&mut app);
+    command(&mut app, Action::Open(b.resource.clone()));
+    let item = items(app.world())
+        .into_iter()
+        .find(|i| i.resource == b.resource)
+        .unwrap();
+    focus_item(app.world_mut(), &item);
+    assert_eq!(conversations::place(app.world()), Some(b.route));
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    // Going back and forth again still returns Chat to A, not to B.
+    enter(&mut app);
+    focus_item(app.world_mut(), &item);
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    assert_retained(&app, &[&a, &b]);
+}
+
+#[test]
+fn a_tab_shown_later_opens_itself_without_the_open_prompt() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    let later = Resource::Chat {
+        session_id: "chat-later".into(),
+        workshop_id: "fixture-owner".into(),
+    };
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    let tab = s.model.open(later.clone(), "Later").unwrap();
+    s.model.activate_tab(a_tab(&s.model, &a.resource)).unwrap();
+    sync(app.world_mut());
+    assert!(!app.world().resource::<State>().unwrap().requested.contains(&later));
+    command(&mut app, Action::Tab(tab));
+    // Showing the tab is enough: Workspace asks the conversation to open
+    // without the pane's button. (This fixture has no workshop to answer.)
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.shown.contains(&later));
+    assert!(
+        s.requested.contains(&later)
+            || s.items.iter().any(|i| i.resource == later)
+            || s.notice.starts_with("Couldn't reopen this yet"),
+        "showing the tab should try to open its conversation"
+    );
+}
+
+fn a_tab(model: &Multiplexer, resource: &Resource) -> u64 {
+    model
+        .active()
+        .groups
+        .iter()
+        .flat_map(|g| &g.tabs)
+        .find(|t| &t.resource == resource)
+        .unwrap()
+        .id
+}
