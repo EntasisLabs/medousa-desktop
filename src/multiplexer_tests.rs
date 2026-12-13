@@ -2127,3 +2127,21 @@ fn reviews_gets_back_its_own_review_and_lists_workspaces_in_its_chip() {
     );
     assert!(chip::tucked(app.world(), SurfaceId::Reviews).is_empty());
 }
+
+#[test]
+fn a_chat_started_in_workspace_stays_out_of_chats_tabs_and_survives_its_first_frames() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::NewChat);
+    for _ in 0..3 {
+        sync(app.world_mut());
+        app.update();
+    }
+    let tucked = chip::tucked(app.world(), SurfaceId::Chat);
+    assert_eq!(tucked.len(), 1, "the new chat is Workspace's");
+    let new = tucked[0].0.clone();
+    assert_ne!(new, a.resource);
+    // Still open: nothing released it while it settled in.
+    assert!(items(app.world()).iter().any(|i| i.resource == new));
+}

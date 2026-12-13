@@ -122,6 +122,10 @@ pub(crate) struct State {
     /// The tabs last shown in panes, so newly shown ones open themselves.
     shown: Vec<Resource>,
     /// The "Open in Workspace" chips of Chat and Code, once mounted.
+    /// What Workspace's desktops held at the last release check, so an item
+    /// goes back to its view only after its tab closes, never while a new
+    /// chat or shell is still taking its real identity.
+    held: std::collections::HashSet<Resource>,
     /// Each chip and the count it shows.
     chips: [Option<(Entity, usize)>; 6],
 }
@@ -159,6 +163,7 @@ impl Default for State {
             restore_due: None,
             places: HashMap::new(),
             shown: Vec::new(),
+            held: Default::default(),
             chips: [None; 6],
             notice: String::new(),
             store: None,
@@ -1065,6 +1070,8 @@ fn run(w: &mut World, a: Action) {
                 .filter(|i| matches!(i.local, Local::Chat(_)))
                 .last()
             {
+                // Started here, it is Workspace's: Chat's chip lists it.
+                crate::ui::conversations::workspace_hide(w, item.entity);
                 let _ = w
                     .resource_mut::<State>()
                     .unwrap()
@@ -1074,6 +1081,15 @@ fn run(w: &mut World, a: Action) {
         }
         Action::NewShell => {
             let pane = crate::terminal::workspace_new(w);
+            let entity = pane.and_then(|id| {
+                items(w)
+                    .into_iter()
+                    .find(|i| i.local == Local::Terminal(id))
+                    .map(|i| i.entity)
+            });
+            if let Some(entity) = entity {
+                crate::terminal::workspace_hide(w, entity);
+            }
             place_terminal(w, pane);
         }
         Action::Reopen(resource) => {

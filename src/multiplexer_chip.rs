@@ -257,13 +257,13 @@ pub(super) fn release(w: &mut World) {
     let Some(s) = w.resource::<State>() else {
         return;
     };
-    let referenced: std::collections::HashSet<&Resource> = s
+    let referenced: std::collections::HashSet<Resource> = s
         .model
         .desktops
         .iter()
         .flat_map(|d| &d.groups)
         .flat_map(|g| &g.tabs)
-        .map(|t| &t.resource)
+        .map(|t| t.resource.clone())
         .collect();
     let mut gone = Vec::new();
     for surface in VIEWS {
@@ -271,10 +271,15 @@ pub(super) fn release(w: &mut World) {
         gone.extend(
             s.items
                 .iter()
-                .filter(|i| panes.contains(&i.entity) && !referenced.contains(&i.resource))
+                .filter(|i| {
+                    panes.contains(&i.entity)
+                        && s.held.contains(&i.resource)
+                        && !referenced.contains(&i.resource)
+                })
                 .map(|i| (surface, i.entity)),
         );
     }
+    w.resource_mut::<State>().unwrap().held = referenced;
     for (surface, entity) in gone {
         match surface {
             SurfaceId::Chat => crate::ui::conversations::workspace_release(w, entity),

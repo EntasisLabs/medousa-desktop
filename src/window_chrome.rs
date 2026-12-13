@@ -760,11 +760,20 @@ pub fn polish(world: &mut World) {
                 3 => crate::surfaces::SurfaceId::Terminal,
                 _ => crate::surfaces::SurfaceId::Web,
             };
-        let populated = children_of(world, host)
-            .iter()
-            .any(|e| !world.has::<Hidden>(*e));
-        show(world, host, selected && populated);
-        has_document |= selected && populated;
+        let shown: Vec<Entity> = children_of(world, host)
+            .into_iter()
+            .filter(|e| !world.has::<Hidden>(*e))
+            .collect();
+        // A tab row takes the band; a lone "Open in Workspace" chip sits at
+        // its end and leaves the view's name in place.
+        // Artifacts' toolbar is no tab row but still takes the band.
+        let bar = shown.iter().any(|e| i == 2 || world.has::<BandStrip>(*e));
+        show(world, host, selected && !shown.is_empty());
+        let width = if bar { Size::Fill } else { Size::Hug };
+        if world.get::<Layout>(host).is_some_and(|l| l.width != width) {
+            world.get_mut::<Layout>(host).unwrap().width = width;
+        }
+        has_document |= selected && bar;
     }
     // Create's and Reviews' chip slot takes no room while it holds nothing.
     let extra = world.resource::<Chrome>().unwrap().extra;
