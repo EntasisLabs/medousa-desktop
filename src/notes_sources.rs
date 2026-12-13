@@ -229,7 +229,7 @@ pub(super) async fn active_path(client: &MedousaClient, expected: &str) -> Resul
         .await
         .map_err(|e| e.to_string())?;
     roots.roots.into_iter().find(|r| r.id == expected && r.active && roots.active_root_id == expected)
-        .map(|r| r.path).ok_or_else(|| "This vault is not the workshop’s active vault. The daemon has no root-addressed note editor API.".into())
+        .map(|r| r.path).ok_or_else(|| "This vault isn't the workshop's active vault, and this workshop can't edit other vaults yet.".into())
 }
 
 // The pinned daemon's version encodes the physical root, source and generation.

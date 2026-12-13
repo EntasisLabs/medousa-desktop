@@ -1237,7 +1237,7 @@ fn landing(w: &mut World, c: &mut Code) {
         w,
         c,
         Icon::GitBranch,
-        "Choose undertaking",
+        "Undertakings",
         Action::ChooseProjects,
         true,
     );
@@ -1611,7 +1611,7 @@ fn render(w: &mut World, c: &mut Code) {
                         w,
                         toolbar,
                         &format!(
-                            "Latest daemon content (bounded comparison):\n{}",
+                            "Latest version on the workshop (partial comparison):\n{}",
                             remote.content.chars().take(1200).collect::<String>()
                         ),
                     );
@@ -2303,7 +2303,7 @@ fn open_catalog_work(w: &mut World, owner: &str, work: &str) {
     {
         Some("This undertaking’s workshop is no longer saved.")
     } else if cat.route(owner).is_none() {
-        Some("This undertaking's workshop is unavailable. Its reference is unchanged.")
+        Some("This undertaking's workshop isn't connected.")
     } else if !cat.rows(owner).iter().any(|r| r.project.id == work) {
         Some("This undertaking is no longer listed by its workshop.")
     } else if !can_deactivate(w) || !bind_owner(w, Some(owner)) {

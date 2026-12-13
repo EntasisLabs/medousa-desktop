@@ -110,7 +110,14 @@ pub(crate) struct State {
     /// Desktop and zoomed pane as last drawn.
     drawn: Option<(u64, Option<u64>)>,
     glide: Option<zoom::Glide>,
+    /// Quiet reopen attempts left for panes restored before their workshop,
+    /// folders or vaults had loaded, and when the next one is due.
+    restore_retries: u8,
+    restore_due: Option<std::time::Instant>,
 }
+/// How often, and how many times, Workspace quietly retries restoring panes.
+const RESTORE_RETRY: std::time::Duration = std::time::Duration::from_millis(1500);
+const RESTORE_ATTEMPTS: u8 = 20;
 impl Default for State {
     fn default() -> Self {
         let model = Multiplexer::default();
@@ -128,6 +135,8 @@ impl Default for State {
             rendered: String::new(),
             catalog_key: String::new(),
             saved,
+            restore_retries: 0,
+            restore_due: None,
             notice: String::new(),
             store: None,
             queued: None,
@@ -605,9 +614,37 @@ pub fn activate(w: &mut World) {
     if let Some(s) = w.resource_mut::<State>() {
         s.rendered.clear();
         s.catalog_key.clear();
+        s.restore_retries = RESTORE_ATTEMPTS;
+        s.restore_due = Some(std::time::Instant::now() + RESTORE_RETRY);
     }
     restore_active(w);
     sync(w);
+}
+/// Panes restored before their workshop, folders or vaults were ready get a
+/// few quiet retries, so a layout comes back whole without a click per pane.
+/// The notice from a failed attempt is left as it was: only the last says so.
+fn retry_restore(w: &mut World) {
+    let now = std::time::Instant::now();
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    if s.restore_retries == 0 || s.restore_due.is_none_or(|due| now < due) {
+        return;
+    }
+    s.restore_retries -= 1;
+    let last = s.restore_retries == 0;
+    s.restore_due = (!last).then(|| now + RESTORE_RETRY);
+    let notice = s.notice.clone();
+    let before = s.requested.len();
+    restore_active(w);
+    let s = w.resource_mut::<State>().unwrap();
+    if !last {
+        s.notice = notice;
+    }
+    if s.requested.len() != before {
+        // Something reopened: the panes need drawing again.
+        s.rendered.clear();
+    }
 }
 /// Declared before adapters consume input. Focus follows the pressed pane, not the nav icon.
 pub fn input(w: &mut World) {
@@ -1031,7 +1068,7 @@ fn reopen(w: &mut World, r: &Resource) {
     ) && !matches!(r, Resource::Code { .. })
         && owner(w, target).as_deref() != Some(owner_id)
     {
-        w.resource_mut::<State>().unwrap().notice="Open this resource from its owning workshop in the focused view, then return to Workspace. Its reference has been preserved.".into();
+        w.resource_mut::<State>().unwrap().notice="This pane's workshop isn't the one its view is using. Switch that view to the pane's workshop, then come back.".into();
         return;
     }
     let accepted = match r {
@@ -1069,7 +1106,7 @@ fn reopen(w: &mut World, r: &Resource) {
     if accepted {
         s.requested.insert(r.clone());
     } else {
-        s.notice="Resource could not be reopened yet. Check its owning workshop and try again; no replacement was created.".into();
+        s.notice="Couldn't reopen this yet. Check that its workshop is connected, then try again.".into();
     }
 }
 fn clear(w: &mut World, p: Entity) {
@@ -1672,23 +1709,42 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         );
                         w.get_mut::<Layout>(note).unwrap().gap = 12.;
                         w.get_mut::<Layout>(note).unwrap().padding = 16.;
+                        // A note pinned before Notes knew vaults can't say
+                        // which vault it meant; it is never guessed.
+                        let legacy_note =
+                            matches!(&tab.resource, Resource::Note { root_id: None, .. })
+                                && crate::notes::merged(w);
                         let hint = text(
                             w,
                             note,
-                            "This resource is not open in this window. Its owning workshop and identity are preserved.",
+                            if legacy_note {
+                                "This note was pinned before Notes had several vaults, so it can't tell which one it's in. Open it from Notes to pin it again."
+                            } else {
+                                "Couldn't reopen this pane yet. Its workshop may still be connecting."
+                            },
                             Typography::Secondary,
                         )
                         .unwrap();
                         let label = w.get_mut::<Label>(hint).unwrap();
                         label.overflow = TextOverflow::Wrap;
                         w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
-                        launcher_button(
-                            w,
-                            s,
-                            note,
-                            "Open resource",
-                            Action::Reopen(tab.resource.clone()),
-                        );
+                        if legacy_note {
+                            launcher_button(
+                                w,
+                                s,
+                                note,
+                                "Open Notes",
+                                Action::Browse(SurfaceId::Notes),
+                            );
+                        } else {
+                            launcher_button(
+                                w,
+                                s,
+                                note,
+                                "Try again",
+                                Action::Reopen(tab.resource.clone()),
+                            );
+                        }
                     }
                 }
             }
@@ -1881,6 +1937,7 @@ pub fn sync(w: &mut World) {
     if crate::surfaces::active(w) != SurfaceId::Workspace {
         return;
     }
+    retry_restore(w);
     let fresh = items(w);
     let Some(mut s) = w.resource_mut::<State>().map(std::mem::take) else {
         return;

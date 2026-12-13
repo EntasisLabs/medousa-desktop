@@ -2286,7 +2286,7 @@ mod workshops_notes {
             assert!(n.loads.is_empty(), "{mode}");
             if mode == "vault" {
                 assert!(
-                    n.errors[&vault("b", "Unknown").key("source.md")].contains("not configured")
+                    n.errors[&vault("b", "Unknown").key("source.md")].contains("isn't set up")
                 );
             }
         }

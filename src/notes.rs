@@ -264,7 +264,7 @@ impl Notes {
         let Some(token) = b.content_hash.clone().filter(|t| !t.is_empty()) else {
             self.errors.insert(
                 path,
-                "No daemon version available. Check latest before saving.".into(),
+                "Couldn't read the workshop's copy. Check the latest version before saving.".into(),
             );
             self.redraw = true;
             return;
@@ -890,6 +890,23 @@ fn landing(world: &mut World, n: &mut Notes) {
         n.actions.insert(id, Action::Open(path));
     }
 }
+/// What the notes library says when it has no rows to show.
+fn library_empty_text(n: &Notes, loading: bool) -> &'static str {
+    let filtered = !n.filter.trim().is_empty();
+    if loading {
+        "Loading notes…"
+    } else if n.sources.enabled {
+        if filtered { "No matching notes" } else { "No notes yet" }
+    } else if n.list.is_empty() && !n.list_error.is_empty() {
+        "No notes loaded. Refresh to retry."
+    } else if n.list.is_empty() && !n.truncated && n.cursor.is_none() && n.started {
+        "No notes in this vault yet."
+    } else if n.list.is_empty() {
+        "No notes loaded."
+    } else {
+        "No matching notes"
+    }
+}
 fn render(world: &mut World, n: &mut Notes) {
     crate::ui::chrome::clear_document_tabs(world, true);
     let (Some(rows), Some(toolbar)) = (n.rows, n.toolbar) else {
@@ -908,19 +925,18 @@ fn render(world: &mut World, n: &mut Notes) {
     n.actions.clear();
     landing(world, n);
     sidebar_header(world, n, header);
-    if n.list_pending.is_some()
-        || n.sources.pending()
-            && n.sources
-                .rows(n.browse == Browse::Folders, &n.filter)
-                .is_empty()
-    {
-        caption(world, rows, "Loading vault notes…");
-    }
     if !n.list_error.is_empty() {
         caption(world, rows, &n.list_error);
     }
     let (nodes, expanded) = library_model(n);
     let matches = n.tree_paths.len();
+    // One message for an empty library, shown in the tree itself: while any
+    // source is still loading, nothing may claim there are no notes.
+    let loading = n.list_pending.is_some() || n.sources.enabled && n.sources.pending();
+    let empty = library_empty_text(n, loading);
+    if loading && matches > 0 {
+        caption(world, rows, "Loading more notes…");
+    }
     if let Some(parent) = n.library {
         let handle = VirtualTree::mount(
             world,
@@ -928,12 +944,7 @@ fn render(world: &mut World, n: &mut Notes) {
             UiId(0x4e4f_5452),
             TreeProps {
                 name: "Notes library".into(),
-                empty: if n.list_pending.is_some() {
-                    "Loading notes…"
-                } else {
-                    "No matching notes"
-                }
-                .into(),
+                empty: empty.into(),
                 row_height: 34.,
                 // The library sits on the sidebar's navigation plane: clear
                 // rows with a wash for hover and selection, not a content
@@ -957,32 +968,6 @@ fn render(world: &mut World, n: &mut Notes) {
             let _ = handle.select(world, selected);
         }
         n.tree = Some(handle);
-    }
-    if n.sources.enabled && matches == 0 && !n.sources.pending() {
-        caption(
-            world,
-            rows,
-            if n.filter.trim().is_empty() {
-                "No notes available"
-            } else {
-                "No matching notes"
-            },
-        );
-    }
-    if matches == 0 && n.list_pending.is_none() && !n.sources.enabled {
-        caption(
-            world,
-            rows,
-            if n.list.is_empty() && !n.list_error.is_empty() {
-                "No notes loaded. Refresh to retry."
-            } else if n.list.is_empty() && !n.truncated && n.cursor.is_none() && n.started {
-                "No notes in the connected vault yet."
-            } else if n.list.is_empty() {
-                "No notes loaded."
-            } else {
-                "No matching loaded notes."
-            },
-        );
     }
     if n.cursor.is_some() {
         button(
@@ -1012,7 +997,7 @@ fn render(world: &mut World, n: &mut Notes) {
         caption(
             world,
             rows,
-            "Creation and trash need a root-qualified daemon route.",
+            "This workshop can't create or delete notes in this vault. Update the workshop to enable it.",
         );
         if n.sources.folder_bounded(vault) {
             caption(world, rows, "Showing up to 100 recent notes in this vault.");
@@ -1108,7 +1093,7 @@ fn render(world: &mut World, n: &mut Notes) {
         let reason = if n.note_target(&path).and_then(|t| t.route).is_none() {
             "Owning workshop disconnected"
         } else {
-            "This vault is not available to the daemon’s active-vault editor"
+            "This vault can't be edited on this workshop yet"
         };
         caption(world, notice, reason);
     }
@@ -1171,7 +1156,7 @@ fn render(world: &mut World, n: &mut Notes) {
             caption(
                 world,
                 notice,
-                "Compare with daemon content below. Merge in your editor, then acknowledge the latest baseline before saving. Nothing is overwritten until Save.",
+                "This note changed on the workshop. Compare it with the version below, merge your changes, then save. Nothing is overwritten until you save.",
             );
             // Bounded preview; the local editor is never replaced by conflict bytes.
             let preview: String = remote.content.chars().take(1200).collect();
@@ -1179,7 +1164,7 @@ fn render(world: &mut World, n: &mut Notes) {
                 world,
                 notice,
                 &format!(
-                    "Latest daemon version:\n{}{}",
+                    "Latest version on the workshop:\n{}{}",
                     preview,
                     if remote.content.chars().count() > 1200 {
                         "\n[preview truncated]"
@@ -1467,7 +1452,7 @@ pub(crate) fn cancel_link(world: &mut World) {
 }
 
 const LINK_UNAVAILABLE: &str =
-    "The note link’s owning workshop is unavailable or its connection changed.";
+    "This link's workshop isn't connected.";
 const LINK_BLOCKED: &str = "Cannot open the note while Notes navigation is blocked.";
 
 pub(crate) fn open_link(
@@ -1527,7 +1512,7 @@ fn resolve_link(
     } else if let [root] = roots.roots.as_slice() {
         Some(root)
     } else if roots.roots.is_empty() {
-        return Err("The note link’s owning workshop has no configured vault.");
+        return Err("This link's workshop has no vault set up.");
     } else {
         return Err(
             "This note link is ambiguous. Open the note from the emitting workshop’s vault catalog.",
@@ -1535,7 +1520,7 @@ fn resolve_link(
     };
     let root = root
         .filter(|r| !r.id.is_empty())
-        .ok_or("The note link’s vault is not configured on its owning workshop.")?;
+        .ok_or("This link's vault isn't set up on its workshop.")?;
     Ok(Vault {
         owner: owner.into(),
         root: root.id.clone(),
@@ -2394,7 +2379,7 @@ fn apply_inner(world: &mut World, u: NoteUpdate, disconnected: bool) {
             let resolved = match result {
                 _ if disconnected => Err(LINK_UNAVAILABLE),
                 Ok(Response::LinkRoots(roots)) => resolve_link(&link, &target.owner, roots),
-                _ => Err("Could not discover vaults on the note link’s owning workshop."),
+                _ => Err("Couldn't load vaults from this link's workshop."),
             };
             match resolved {
                 Ok(key) => {

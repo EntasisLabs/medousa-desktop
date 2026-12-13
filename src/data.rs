@@ -169,6 +169,8 @@ const TAB: u64 = BASE + 20;
 const EXPORT: u64 = BASE + 13;
 /// The explorer head's connection menu.
 const MORE: u64 = BASE + 27;
+/// Opens Settings → Connection, where each view's workshop is chosen.
+const CHOOSE_WORKSHOP: u64 = BASE + 30;
 /// Offset of the add form's Cancel, which acts as the sidebar's `+` toggle.
 const CANCEL_FORM: u64 = 26;
 /// Messages keep this many recent entries.
@@ -889,9 +891,15 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         open_connection_menu(world);
         return;
     }
+    if *id == CHOOSE_WORKSHOP {
+        crate::settings::show_connection(world);
+        return;
+    }
     if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
         if (BASE..SELECT + 200).contains(id) {
-            status(world, "Workshop disconnected or not selected");
+            let text = unavailable_text(world);
+            status(world, &text);
+            redraw_explorer(world);
         }
         return;
     }
@@ -1378,7 +1386,8 @@ fn open_connection_menu(world: &mut World) {
 /// one replaces whatever was granted before, here or on another connection.
 fn set_bot_access(world: &mut World, bot: Option<medousa_types::BotId>) {
     if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
-        status(world, "Workshop disconnected or not selected");
+        let text = unavailable_text(world);
+        status(world, &text);
         return;
     }
     let Some(s) = world.resource::<State>() else {
@@ -2016,6 +2025,16 @@ fn section(world: &mut World, parent: Entity, title: &str) -> Entity {
     );
     e
 }
+/// Why Data can't reach its workshop, naming the one it is set to.
+fn unavailable_text(world: &World) -> String {
+    match crate::workshops::binding(world, crate::surfaces::SurfaceId::Data) {
+        Some(b) => format!(
+            "Data is set to {}, which isn't connected. Connect it, or choose another workshop.",
+            crate::workshops::source_label(world, &b.authority)
+        ),
+        None => "Data has no workshop yet. Pick one in Settings → Connection.".into(),
+    }
+}
 fn status(world: &mut World, text: &str) {
     let s = world.resource_mut::<State>().unwrap();
     s.dirty = true;
@@ -2297,12 +2316,17 @@ fn redraw_explorer(world: &mut World) {
         despawn(world, e);
     }
     if connection.is_none() {
-        let hint = caption(
-            world,
-            root,
-            "Add a connection to browse its tables.",
-            Typography::Caption,
-        );
+        // A view still waiting for its default workshop keeps the plain hint;
+        // only one set to a workshop that isn't connected explains itself.
+        let unavailable = crate::workshops::binding(world, crate::surfaces::SurfaceId::Data)
+            .is_some()
+            && !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data);
+        let text = if unavailable {
+            unavailable_text(world)
+        } else {
+            "Add a connection to browse its tables.".into()
+        };
+        let hint = caption(world, root, &text, Typography::Caption);
         world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
         world.insert(
             hint,
@@ -2313,6 +2337,13 @@ fn redraw_explorer(world: &mut World) {
             },
         );
         tertiary(world, hint);
+        if unavailable {
+            let props = ButtonProps::new(
+                "Choose workshop…",
+                HostIntent::Command(CHOOSE_WORKSHOP),
+            );
+            let _ = controls::Button::mount(world, root, UiId(CHOOSE_WORKSHOP), props);
+        }
         return;
     }
     for (group, kinds) in [("Tables", &["table"][..]), ("Views", &["view"][..])] {

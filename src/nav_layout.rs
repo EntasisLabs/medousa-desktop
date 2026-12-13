@@ -493,7 +493,7 @@ async fn execute_inner(client: &MedousaClient, command: &Command) -> Result<Snap
     // Acknowledgement is not proof that the requested preference survived.
     let mut verification = saved.spec.clone();
     if mutate(&mut verification, &command.operation)? {
-        return Err("The daemon did not retain this navigation change. Update/restart the workshop daemon, then refresh navigation before retrying.".into());
+        return Err("Your workshop didn't keep this navigation change. Update or restart the workshop, then try again.".into());
     }
     Ok(saved)
 }

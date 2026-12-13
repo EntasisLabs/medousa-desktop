@@ -438,7 +438,7 @@ async fn authority(client: &MedousaClient) -> Result<String, String> {
         .get()
         .await
         .map(|health| health.runtime.authority_id.to_string())
-        .map_err(|_| "Workshop runtime identity unavailable or incompatible. Check this source's connection and daemon version; no fallback was attempted.".into())
+        .map_err(|_| "Couldn't identify this workshop. Check that it's connected and up to date.".into())
 }
 fn connect(w: &mut World, id: &str, start: bool) {
     let registry = match read_registry() {

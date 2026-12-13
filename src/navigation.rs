@@ -183,7 +183,7 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
             if !code_owner
                 .is_some_and(|owner| crate::code::open_location(world, &owner, &work, &path, line))
             {
-                let message = "Could not open Code in its owning workshop. Check availability and pending edits.";
+                let message = "Couldn't open Code on this workshop. Check that it's connected and that you've saved your edits.";
                 if let Some(session) = session.as_deref() {
                     crate::ui::link_notice(world, session, message);
                 } else if let Some(note) = note.as_deref() {

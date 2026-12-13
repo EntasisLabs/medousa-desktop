@@ -202,7 +202,7 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
         message(
             w,
             n,
-            "This daemon does not provide an exact-vault route for that action. No active-vault fallback.",
+            "This workshop can't do that in this vault yet. Update the workshop to enable it.",
         );
         return;
     }
@@ -318,7 +318,7 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
             }
         }
         Action::AddRoot => {
-            if let Some(p) = panel(w, n, "Link an existing directory on the workshop daemon") {
+            if let Some(p) = panel(w, n, "Link an existing folder on the workshop") {
                 n.management.input = Some(prompt(w, p, "Vault label"));
                 n.management.second = Some(prompt(w, p, "Absolute directory path on workshop"));
                 control(w, p, n, "Link vault", Action::SubmitRoot, true);
@@ -370,7 +370,7 @@ pub(super) async fn execute_target(
             } if requested == root
                 && matches!((sources::reference(from), sources::reference(to)), (Some((a, _)), Some((b, _))) if a == b && a.root == root) =>
                 {}
-            _ => return Err("No matching root-qualified management route".into()),
+            _ => return Err("This workshop can't manage this vault yet.".into()),
         }
     }
     execute(client, c).await

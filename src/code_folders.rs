@@ -730,7 +730,7 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                         b.uncertain = true;
                         b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
                     } else {
-                        c.plain.notice = format!("Read failed: {e}");
+                        c.plain.notice = read_failure(&e.to_string());
                     }
                 }
             }
@@ -2573,7 +2573,7 @@ pub(super) fn apply_copy(
         Ok(source) if !source.readonly && source.content == draft.base => source,
         _ => {
             c.status = format!(
-                "Could not copy {}: the undertaking must have a writable file matching the folder draft's base. Folder draft retained.",
+                "Couldn't copy {}: the undertaking has no editable copy of this file. Your draft is still in Folders.",
                 key.1
             );
             return;
@@ -2591,4 +2591,32 @@ pub(super) fn apply_copy(
         "Copied {} into the undertaking editor. Nothing was saved.",
         key.1
     );
+}
+
+/// A folder read the workshop refused, in words rather than its raw reply.
+fn read_failure(error: &str) -> String {
+    if error.contains("protected path") || error.contains("unsafe filesystem entry") {
+        "The workshop won't open this file: it's in a protected location or isn't a regular file.".into()
+    } else if error.contains("403") || error.contains("Forbidden") {
+        "The workshop didn't allow opening this file.".into()
+    } else if error.contains("404") || error.contains("not found") {
+        "This file is no longer in the folder.".into()
+    } else {
+        format!("Couldn't open this file: {error}")
+    }
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    #[test]
+    fn workshop_refusals_read_as_words_not_json() {
+        let raw = r#"http error: 403 Forbidden: {"code":"forbidden","message":"protected path or unsafe filesystem entry"}"#;
+        let text = super::read_failure(raw);
+        assert!(text.contains("protected location"));
+        assert!(!text.contains('{'));
+        assert_eq!(
+            super::read_failure("http error: 403 Forbidden"),
+            "The workshop didn't allow opening this file."
+        );
+    }
 }

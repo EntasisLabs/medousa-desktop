@@ -297,7 +297,7 @@ pub fn client(origin: &str, data_dir: &std::path::Path) -> Result<MedousaClient,
     // Same first-party local boundary as Tauri. Load only: never provision,
     // rotate, copy, or persist credentials. No pairing or remote fallback.
     let secret = medousa_local_credential::load_home_local_secret(data_dir)
-        .map_err(|_| "Local credential unavailable for the selected workshop. Check its daemon startup/auth state and matching data directory; Medousa does not create or copy credentials.".to_string())?;
+        .map_err(|_| "Couldn't sign in to this workshop on this Mac. Make sure the workshop is running and uses this Mac's Medousa data folder.".to_string())?;
     let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", secret.token()))
         .map_err(|_| "Invalid local credential".to_string())?;
     auth.set_sensitive(true);
@@ -872,7 +872,7 @@ pub(crate) async fn serve(
             let started = std::time::Instant::now();
             let initial = sessions(&client, "", None).await.unwrap_or_else(|_| {
                 Update::Notice(
-                    "Chat list unavailable. Check the local daemon connection and retry.".into(),
+                    "Couldn't load your chats. Make sure your workshop is running, then try again.".into(),
                 )
             });
             discover_page(&initial, &pages);
@@ -1245,7 +1245,7 @@ pub(crate) async fn serve(
                     let response = match c.interactive().start_turn(&request).await {
                         Ok(r) => r,
                         Err(_) => {
-                            emit(&out, generation, Update::Failure("Turn admission failed (check daemon/auth); outcome may be unknown".into()));
+                            emit(&out, generation, Update::Failure("Couldn't confirm the workshop received this message. Check the chat before sending it again.".into()));
                             return;
                         }
                     };
