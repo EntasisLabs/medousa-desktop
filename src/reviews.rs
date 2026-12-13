@@ -719,6 +719,37 @@ pub(crate) fn workspace_item(w: &World) -> Option<(String, Entity)> {
     let detail = s.detail?;
     Some((s.work.clone()?, w.get::<Parent>(detail)?.entity))
 }
+/// The review Reviews shows, so Workspace can give it back.
+pub(crate) fn place(w: &World) -> Option<Option<String>> {
+    w.resource::<State>().map(|s| s.work.clone())
+}
+/// Put Reviews back on the review it showed, or back to its queue. A draft
+/// decision stays with its review either way.
+pub(crate) fn return_to(w: &mut World, work: Option<String>) -> bool {
+    if w.resource::<State>().is_none_or(|s| s.work == work) {
+        return true;
+    }
+    match work {
+        Some(work) => workspace_open(w, &work),
+        None => {
+            if !can_rebind(w) {
+                return false;
+            }
+            let mut s = std::mem::take(w.resource_mut::<State>().unwrap());
+            capture(w, &mut s);
+            save_draft(&mut s);
+            s.work = None;
+            s.review = Value::Null;
+            s.file = None;
+            clear_files(&mut s);
+            s.confirmation = None;
+            s.read_pending = None;
+            s.redraw = true;
+            w.insert_resource(s);
+            true
+        }
+    }
+}
 /// Reviews owns one retained detail form; refuse switching while a decision is pending.
 pub(crate) fn workspace_open(w: &mut World, work_id: &str) -> bool {
     if work_id.is_empty() || w.resource::<State>().is_none() {

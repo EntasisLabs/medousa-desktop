@@ -427,6 +427,38 @@ pub(crate) fn workspace_open(w: &mut World, owner: &str, document_id: &str) -> b
     })
     .unwrap_or(false)
 }
+/// The project Create shows, by owner and id, so Workspace can give it back.
+pub(crate) fn place(w: &World) -> Option<Option<(String, String)>> {
+    let s = state(w)?;
+    Some(s.open.as_ref().map(|k| (k.owner.clone(), k.id.clone())))
+}
+/// Put Create back on the project it showed, or back to its list. Nothing
+/// moves while a change is still in flight.
+pub(crate) fn return_to(w: &mut World, place: Option<(String, String)>) -> bool {
+    let now = state(w).map(|s| s.open.as_ref().map(|k| (k.owner.clone(), k.id.clone())));
+    if now.as_ref() == Some(&place) {
+        return true;
+    }
+    match place {
+        Some((owner, id)) => workspace_open(w, &owner, &id),
+        None => {
+            if !can_rebind(w) {
+                return false;
+            }
+            with_state(w, |w, s| {
+                s.open = None;
+                s.opening = None;
+                s.ask = ask::Ask {
+                    open: s.ask.open,
+                    ..Default::default()
+                };
+                reset_source(w);
+                s.redraw = true;
+            });
+            true
+        }
+    }
+}
 pub fn activate(w: &mut World) {
     with_state(w, |w, s| {
         s.observe_sources(w);

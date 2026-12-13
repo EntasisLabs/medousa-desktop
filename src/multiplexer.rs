@@ -123,7 +123,7 @@ pub(crate) struct State {
     shown: Vec<Resource>,
     /// The "Open in Workspace" chips of Chat and Code, once mounted.
     /// Each chip and the count it shows.
-    chips: [Option<(Entity, usize)>; 4],
+    chips: [Option<(Entity, usize)>; 6],
 }
 /// A view's own place, which Workspace never keeps.
 #[derive(Clone, Debug)]
@@ -132,6 +132,8 @@ enum Place {
     Notes(Option<String>),
     Code(crate::code::Place),
     Terminal(Option<u64>),
+    Create(Option<(String, String)>),
+    Reviews(Option<String>),
 }
 /// How often, and how many times, Workspace quietly retries restoring panes.
 const RESTORE_RETRY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -157,7 +159,7 @@ impl Default for State {
             restore_due: None,
             places: HashMap::new(),
             shown: Vec::new(),
-            chips: [None; 4],
+            chips: [None; 6],
             notice: String::new(),
             store: None,
             queued: None,
@@ -700,6 +702,8 @@ fn save_places(w: &mut World) {
         (SurfaceId::Notes, crate::notes::place(w).map(Place::Notes)),
         (SurfaceId::Code, crate::code::place(w).map(Place::Code)),
         (SurfaceId::Terminal, crate::terminal::place(w).map(Place::Terminal)),
+        (SurfaceId::Create, crate::create::place(w).map(Place::Create)),
+        (SurfaceId::Reviews, crate::reviews::place(w).map(Place::Reviews)),
     ];
     let Some(s) = w.resource_mut::<State>() else {
         return;
@@ -735,6 +739,12 @@ fn return_place(w: &mut World, target: SurfaceId) {
         }
         Place::Terminal(pane) => {
             crate::terminal::return_to(w, pane);
+        }
+        Place::Create(project) => {
+            crate::create::return_to(w, project);
+        }
+        Place::Reviews(work) => {
+            crate::reviews::return_to(w, work);
         }
     }
 }

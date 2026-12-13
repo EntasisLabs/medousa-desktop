@@ -45,6 +45,7 @@ struct Chrome {
     destination: Entity,
     /// Tab rows in the titlebar: Notes, Code, Artifacts, Terminal, Browser.
     documents: [Entity; 5],
+    extra: Entity,
     caption: Entity,
 }
 
@@ -179,6 +180,17 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             },
         )
     });
+    // Chips for views without a tab row of their own (Create, Reviews).
+    let extra = container(
+        world,
+        Some(band),
+        Layout {
+            width: Size::Hug,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    world.insert(extra, Align::center());
     let caption = container(
         world,
         Some(band),
@@ -309,6 +321,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         fallback,
         destination,
         documents,
+        extra,
         caption,
     });
     body
@@ -326,6 +339,7 @@ pub(crate) fn chip_host(world: &World, slot: usize) -> Option<Entity> {
         1 => Some(c.documents[1]),
         2 => Some(c.documents[0]),
         3 => Some(c.documents[3]),
+        4 | 5 => Some(c.extra),
         _ => None,
     }
 }
@@ -752,6 +766,12 @@ pub fn polish(world: &mut World) {
         show(world, host, selected && populated);
         has_document |= selected && populated;
     }
+    // Create's and Reviews' chip slot takes no room while it holds nothing.
+    let extra = world.resource::<Chrome>().unwrap().extra;
+    let filled = children_of(world, extra)
+        .iter()
+        .any(|e| !world.has::<Hidden>(*e));
+    show(world, extra, filled);
     show(
         world,
         destination,

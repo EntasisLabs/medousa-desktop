@@ -2096,3 +2096,34 @@ fn closing_a_workspace_only_chat_in_workspace_closes_it_in_chat() {
     assert!(!open.contains(&b.route), "B closes with its last Workspace tab");
     assert!(open.contains(&a.route), "A was Chat's own and stays open");
 }
+
+#[test]
+fn reviews_gets_back_its_own_review_and_lists_workspaces_in_its_chip() {
+    let mut app = fixture();
+    assert!(crate::reviews::workspace_open(app.world_mut(), "mine"));
+    let theirs = Resource::Review {
+        work_id: "theirs".into(),
+        workshop_id: "fixture-owner".into(),
+    };
+    enter(&mut app);
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    s.model.open(theirs.clone(), "Their review").unwrap();
+    // Workspace shows its review in the shared Reviews detail.
+    assert!(crate::reviews::workspace_open(app.world_mut(), "theirs"));
+    surfaces::select(app.world_mut(), SurfaceId::Reviews);
+    assert_eq!(
+        crate::reviews::place(app.world()),
+        Some(Some("mine".to_owned()))
+    );
+    let tucked = chip::tucked(app.world(), SurfaceId::Reviews);
+    assert_eq!(tucked.len(), 1);
+    assert_eq!(tucked[0].0, theirs);
+    assert_eq!(tucked[0].1, "Their review");
+    // "Open here" switches Reviews to it; the chip then has nothing to list.
+    chip::open_here(app.world_mut(), &theirs);
+    assert_eq!(
+        crate::reviews::place(app.world()),
+        Some(Some("theirs".to_owned()))
+    );
+    assert!(chip::tucked(app.world(), SurfaceId::Reviews).is_empty());
+}

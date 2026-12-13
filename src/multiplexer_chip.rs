@@ -15,10 +15,24 @@ const VIEWS: [SurfaceId; 4] = [
     SurfaceId::Notes,
     SurfaceId::Terminal,
 ];
-const CHIP: [u64; 4] = [0x5743_4800, 0x5743_4801, 0x5743_4802, 0x5743_4803];
-fn slot(surface: SurfaceId) -> Option<usize> {
-    VIEWS.iter().position(|v| *v == surface)
-}
+/// Views with a chip, in slot order: the tabbed views, then Create and
+/// Reviews, which show one item at a time and share it with Workspace.
+const CHIPPED: [SurfaceId; 6] = [
+    SurfaceId::Chat,
+    SurfaceId::Code,
+    SurfaceId::Notes,
+    SurfaceId::Terminal,
+    SurfaceId::Create,
+    SurfaceId::Reviews,
+];
+const CHIP: [u64; 6] = [
+    0x5743_4800,
+    0x5743_4801,
+    0x5743_4802,
+    0x5743_4803,
+    0x5743_4804,
+    0x5743_4805,
+];
 /// The panes `surface` keeps out of its own tabs for Workspace.
 fn tucked_panes(w: &World, surface: SurfaceId) -> std::collections::HashSet<Entity> {
     match surface {
@@ -30,10 +44,16 @@ fn tucked_panes(w: &World, surface: SurfaceId) -> std::collections::HashSet<Enti
     }
 }
 /// Items opened only for Workspace from `surface`, with the desktop holding each.
-pub(crate) fn tucked(w: &World, surface: SurfaceId) -> Vec<(Resource, String, String, Entity)> {
+pub(crate) fn tucked(
+    w: &World,
+    surface: SurfaceId,
+) -> Vec<(Resource, String, String, Option<Entity>)> {
     let Some(s) = w.resource::<State>() else {
         return Vec::new();
     };
+    if matches!(surface, SurfaceId::Create | SurfaceId::Reviews) {
+        return single(w, s, surface);
+    }
     let panes = tucked_panes(w, surface);
     s.items
         .iter()
@@ -48,15 +68,46 @@ pub(crate) fn tucked(w: &World, surface: SurfaceId) -> Vec<(Resource, String, St
                 i.resource.clone(),
                 i.title.clone(),
                 desktop.name.clone(),
-                i.entity,
+                Some(i.entity),
             ))
         })
         .collect()
 }
+/// Create and Reviews show one item at a time: Workspace's are the ones on
+/// its desktops other than the one the view shows now.
+fn single(
+    w: &World,
+    s: &State,
+    surface: SurfaceId,
+) -> Vec<(Resource, String, String, Option<Entity>)> {
+    let here = |r: &Resource| match r {
+        Resource::Create {
+            document_id,
+            workshop_id,
+        } => crate::create::place(w).flatten()
+            == Some((workshop_id.clone(), document_id.clone())),
+        Resource::Review { work_id, .. } => {
+            crate::reviews::place(w).flatten().as_ref() == Some(work_id)
+        }
+        _ => true,
+    };
+    let mut out: Vec<(Resource, String, String, Option<Entity>)> = Vec::new();
+    for d in &s.model.desktops {
+        for t in d.groups.iter().flat_map(|g| &g.tabs) {
+            if super::surface(&t.resource) == surface
+                && !here(&t.resource)
+                && !out.iter().any(|o| o.0 == t.resource)
+            {
+                out.push((t.resource.clone(), t.title.clone(), d.name.clone(), None));
+            }
+        }
+    }
+    out
+}
 /// Keep each chip's count current while its view is shown.
 pub(super) fn update(w: &mut World) {
     let active = crate::surfaces::active(w);
-    for (i, surface) in VIEWS.into_iter().enumerate() {
+    for (i, surface) in CHIPPED.into_iter().enumerate() {
         let count = if active == surface {
             tucked(w, surface).len()
         } else {
@@ -120,7 +171,7 @@ pub(super) fn action(w: &mut World, id: u64) -> bool {
     let Some(i) = CHIP.iter().position(|c| *c == id) else {
         return false;
     };
-    let surface = VIEWS[i];
+    let surface = CHIPPED[i];
     let Some((anchor, _)) = w.resource::<State>().and_then(|s| s.chips[i]) else {
         return true;
     };
@@ -142,30 +193,47 @@ pub(super) fn action(w: &mut World, id: u64) -> bool {
     crate::menus::open_below(w, anchor, menu);
     true
 }
-/// Make a Workspace item one of this view's own tabs, and show it.
+/// Make a Workspace item one of this view's own, and show it there.
 pub(crate) fn open_here(w: &mut World, resource: &Resource) {
-    let Some(item) = w
-        .resource::<State>()
-        .and_then(|s| s.items.iter().find(|i| &i.resource == resource))
-        .map(|i| (i.entity,))
-    else {
-        return;
-    };
     let target = super::surface(resource);
     if let Some(s) = w.resource_mut::<State>() {
         s.places.remove(&target);
     }
+    // Create and Reviews show one item: switch the view to it.
+    match resource {
+        Resource::Create {
+            document_id,
+            workshop_id,
+        } => {
+            crate::surfaces::select(w, target);
+            crate::create::return_to(w, Some((workshop_id.clone(), document_id.clone())));
+            return;
+        }
+        Resource::Review { work_id, .. } => {
+            crate::surfaces::select(w, target);
+            crate::reviews::return_to(w, Some(work_id.clone()));
+            return;
+        }
+        _ => {}
+    }
+    let Some(entity) = w
+        .resource::<State>()
+        .and_then(|s| s.items.iter().find(|i| &i.resource == resource))
+        .map(|i| i.entity)
+    else {
+        return;
+    };
     match target {
-        SurfaceId::Chat => crate::ui::conversations::workspace_adopt(w, item.0),
+        SurfaceId::Chat => crate::ui::conversations::workspace_adopt(w, entity),
         SurfaceId::Code => {
             let owner = match resource {
                 Resource::Code { workshop_id, .. } => Some(workshop_id.clone()),
                 _ => None,
             };
-            crate::code::workspace_adopt(w, item.0, owner)
+            crate::code::workspace_adopt(w, entity, owner)
         }
-        SurfaceId::Notes => crate::notes::workspace_adopt(w, item.0),
-        SurfaceId::Terminal => crate::terminal::workspace_adopt(w, item.0),
+        SurfaceId::Notes => crate::notes::workspace_adopt(w, entity),
+        SurfaceId::Terminal => crate::terminal::workspace_adopt(w, entity),
         _ => {}
     }
 }
