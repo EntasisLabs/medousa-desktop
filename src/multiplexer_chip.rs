@@ -6,21 +6,26 @@ use crate::menus::Menu;
 
 /// Views whose tabs Workspace keeps its own items out of.
 pub(super) fn tucks(surface: SurfaceId) -> bool {
-    matches!(surface, SurfaceId::Chat | SurfaceId::Code)
+    VIEWS.contains(&surface)
 }
-const CHIP: [u64; 2] = [0x5743_4800, 0x5743_4801];
+/// Views with a chip, in slot order.
+const VIEWS: [SurfaceId; 4] = [
+    SurfaceId::Chat,
+    SurfaceId::Code,
+    SurfaceId::Notes,
+    SurfaceId::Terminal,
+];
+const CHIP: [u64; 4] = [0x5743_4800, 0x5743_4801, 0x5743_4802, 0x5743_4803];
 fn slot(surface: SurfaceId) -> Option<usize> {
-    match surface {
-        SurfaceId::Chat => Some(0),
-        SurfaceId::Code => Some(1),
-        _ => None,
-    }
+    VIEWS.iter().position(|v| *v == surface)
 }
 /// The panes `surface` keeps out of its own tabs for Workspace.
 fn tucked_panes(w: &World, surface: SurfaceId) -> std::collections::HashSet<Entity> {
     match surface {
         SurfaceId::Chat => crate::ui::conversations::workspace_tucked(w),
         SurfaceId::Code => crate::code::workspace_tucked(w),
+        SurfaceId::Notes => crate::notes::workspace_tucked(w),
+        SurfaceId::Terminal => crate::terminal::workspace_tucked(w),
         _ => Default::default(),
     }
 }
@@ -51,8 +56,7 @@ pub(crate) fn tucked(w: &World, surface: SurfaceId) -> Vec<(Resource, String, St
 /// Keep each chip's count current while its view is shown.
 pub(super) fn update(w: &mut World) {
     let active = crate::surfaces::active(w);
-    for surface in [SurfaceId::Chat, SurfaceId::Code] {
-        let i = slot(surface).unwrap();
+    for (i, surface) in VIEWS.into_iter().enumerate() {
         let count = if active == surface {
             tucked(w, surface).len()
         } else {
@@ -116,7 +120,7 @@ pub(super) fn action(w: &mut World, id: u64) -> bool {
     let Some(i) = CHIP.iter().position(|c| *c == id) else {
         return false;
     };
-    let surface = [SurfaceId::Chat, SurfaceId::Code][i];
+    let surface = VIEWS[i];
     let Some((anchor, _)) = w.resource::<State>().and_then(|s| s.chips[i]) else {
         return true;
     };
@@ -160,6 +164,8 @@ pub(crate) fn open_here(w: &mut World, resource: &Resource) {
             };
             crate::code::workspace_adopt(w, item.0, owner)
         }
+        SurfaceId::Notes => crate::notes::workspace_adopt(w, item.0),
+        SurfaceId::Terminal => crate::terminal::workspace_adopt(w, item.0),
         _ => {}
     }
 }
@@ -192,7 +198,7 @@ pub(super) fn release(w: &mut World) {
         .map(|t| &t.resource)
         .collect();
     let mut gone = Vec::new();
-    for surface in [SurfaceId::Chat, SurfaceId::Code] {
+    for surface in VIEWS {
         let panes = tucked_panes(w, surface);
         gone.extend(
             s.items
@@ -205,6 +211,8 @@ pub(super) fn release(w: &mut World) {
         match surface {
             SurfaceId::Chat => crate::ui::conversations::workspace_release(w, entity),
             SurfaceId::Code => crate::code::workspace_release(w, entity),
+            SurfaceId::Notes => crate::notes::workspace_release(w, entity),
+            SurfaceId::Terminal => crate::terminal::workspace_release(w, entity),
             _ => {}
         }
     }
@@ -214,6 +222,16 @@ pub(super) fn release(w: &mut World) {
 pub(super) fn tuck(w: &mut World, resource: &Resource) {
     let target = super::surface(resource);
     if !tucks(target) {
+        return;
+    }
+    // A note may still be loading: Notes keeps it out of its tabs by key.
+    if let Resource::Note {
+        path,
+        workshop_id,
+        root_id,
+    } = resource
+    {
+        crate::notes::workspace_hide(w, workshop_id, root_id.as_deref(), path);
         return;
     }
     let Some(entity) = items(w)
@@ -226,6 +244,7 @@ pub(super) fn tuck(w: &mut World, resource: &Resource) {
     match target {
         SurfaceId::Chat => crate::ui::conversations::workspace_hide(w, entity),
         SurfaceId::Code => crate::code::workspace_hide(w, entity),
+        SurfaceId::Terminal => crate::terminal::workspace_hide(w, entity),
         _ => {}
     }
 }
@@ -234,6 +253,8 @@ pub(super) fn settle(w: &mut World, target: SurfaceId) {
     match target {
         SurfaceId::Chat => crate::ui::conversations::leave_tucked(w),
         SurfaceId::Code => crate::code::leave_tucked(w),
+        SurfaceId::Notes => crate::notes::leave_tucked(w),
+        SurfaceId::Terminal => crate::terminal::leave_tucked(w),
         _ => {}
     }
 }

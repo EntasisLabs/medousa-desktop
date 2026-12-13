@@ -918,9 +918,14 @@ pub(super) fn listed(session: &Value, name: &str) -> Face {
     }
 }
 
+/// A tab whose every shell Workspace keeps for itself.
+pub(super) fn tucked(d: &View, tab: &Tab) -> bool {
+    tab.panes().iter().all(|p| d.in_workspace.contains(p))
+}
 pub(super) fn tab_specs(d: &View) -> Vec<TabSpec> {
     d.tabs_open
         .iter()
+        .filter(|tab| !tucked(d, tab))
         .filter_map(|tab| {
             let face = face(d.panes.get(&tab.focused)?);
             Some(TabSpec::new(tab.id, tab_label(tab, &face)).icon(face.icon))

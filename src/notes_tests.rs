@@ -2598,3 +2598,40 @@ mod workshops_notes {
         );
     }
 }
+#[test]
+fn a_note_only_workspace_opened_stays_out_of_notes_tabs() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    load(w, "mine.md", "mine", Some("a"));
+    // Workspace asks for theirs.md and keeps it out of Notes' tabs while it loads.
+    workspace_hide(w, "owner", None, "theirs.md");
+    load(w, "theirs.md", "theirs", Some("b"));
+    // A Notes click would adopt it; this load stands in for Workspace's, so tuck again.
+    w.resource_mut::<Notes>().unwrap().in_workspace.insert("theirs.md".into());
+    let pane = w.resource::<Notes>().unwrap().views["theirs.md"].root;
+    assert!(workspace_tucked(w).contains(&pane));
+    leave_tucked(w);
+    assert_eq!(
+        w.resource::<Notes>().unwrap().selected.as_deref(),
+        Some("mine.md")
+    );
+    // Closed in Workspace while clean: Notes closes it too.
+    workspace_release(w, pane);
+    let n = w.resource::<Notes>().unwrap();
+    assert!(!n.tab_order.contains(&"theirs.md".to_owned()));
+    assert!(n.tab_order.contains(&"mine.md".to_owned()));
+}
+#[test]
+fn a_tucked_note_with_unsaved_text_stays_open_as_a_notes_tab() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    load(w, "mine.md", "mine", Some("a"));
+    load(w, "theirs.md", "theirs", Some("b"));
+    edit(w, "theirs.md", "theirs, edited in Workspace");
+    w.resource_mut::<Notes>().unwrap().in_workspace.insert("theirs.md".into());
+    let pane = w.resource::<Notes>().unwrap().views["theirs.md"].root;
+    workspace_release(w, pane);
+    let n = w.resource::<Notes>().unwrap();
+    assert!(n.tab_order.contains(&"theirs.md".to_owned()));
+    assert!(n.in_workspace.is_empty());
+}

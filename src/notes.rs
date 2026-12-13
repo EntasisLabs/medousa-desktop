@@ -158,6 +158,9 @@ struct Notes {
     core: VaultBufferCore,
     views: HashMap<String, View>,
     workspace_visible: std::collections::HashSet<String>,
+    /// Notes Workspace opened for itself, by key. They stay out of Notes' tabs
+    /// until opened here; Notes' "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<String>,
     tab_order: Vec<String>,
     selected: Option<String>,
     actions: HashMap<u64, Action>,
@@ -1040,8 +1043,13 @@ fn render(world: &mut World, n: &mut Notes) {
         }
     }
     // Retained open documents are navigation, not a pile of form controls.
-    let open = n.tab_order.clone();
-    if let Some(selected) = n.views.get(&path) {
+    let open: Vec<String> = n
+        .tab_order
+        .iter()
+        .filter(|p| !n.in_workspace.contains(*p))
+        .cloned()
+        .collect();
+    if let Some(selected) = n.views.get(&path).filter(|_| !n.in_workspace.contains(&path)) {
         let specs: Vec<_> = open
             .iter()
             .map(|p| {
@@ -1407,6 +1415,93 @@ pub(crate) fn workspace_resource(
         root_id,
     })
 }
+/// The key Notes knows a Workspace note by, as `workspace_open_owned` opens it.
+fn owned_key(world: &World, owner: &str, root: Option<&str>, path: &str) -> Option<String> {
+    if world.resource::<Notes>().is_some_and(|n| n.sources.enabled) {
+        Some(
+            Vault {
+                owner: owner.into(),
+                root: root?.into(),
+            }
+            .key(path),
+        )
+    } else {
+        Some(path.into())
+    }
+}
+/// Workspace opened this note for itself: keep it out of Notes' tabs, even
+/// while it is still loading.
+pub(crate) fn workspace_hide(world: &mut World, owner: &str, root: Option<&str>, path: &str) {
+    let Some(key) = owned_key(world, owner, root, path) else {
+        return;
+    };
+    if let Some(n) = world.resource_mut::<Notes>() {
+        n.in_workspace.insert(key);
+        n.redraw = true;
+    }
+}
+fn path_of(n: &Notes, entity: Entity) -> Option<String> {
+    n.views
+        .iter()
+        .find(|(_, v)| v.root == entity)
+        .map(|(p, _)| p.clone())
+}
+/// The panes of notes Workspace keeps out of Notes' tabs.
+pub(crate) fn workspace_tucked(world: &World) -> std::collections::HashSet<Entity> {
+    let Some(n) = world.resource::<Notes>() else {
+        return Default::default();
+    };
+    n.in_workspace
+        .iter()
+        .filter_map(|p| n.views.get(p))
+        .map(|v| v.root)
+        .collect()
+}
+/// "Open here": the note becomes one of Notes' tabs, shown.
+pub(crate) fn workspace_adopt(world: &mut World, entity: Entity) {
+    let Some(path) = world.resource::<Notes>().and_then(|n| path_of(n, entity)) else {
+        return;
+    };
+    world.resource_mut::<Notes>().unwrap().in_workspace.remove(&path);
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
+    if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Notes {
+        return_to(world, Some(path));
+    }
+}
+/// Workspace closed its last tab for this note: Notes closes it too, unless
+/// it holds unsaved text, which then shows as one of Notes' own tabs.
+pub(crate) fn workspace_release(world: &mut World, entity: Entity) {
+    let Some(mut n) = world.resource_mut::<Notes>().map(std::mem::take) else {
+        return;
+    };
+    if let Some(path) = path_of(&n, entity)
+        && n.in_workspace.remove(&path)
+        && management::clean(&n, &path)
+    {
+        management::forget(world, &mut n, &path);
+        n.redraw = true;
+    }
+    *world.resource_mut::<Notes>().unwrap() = n;
+}
+/// Notes never shows a note that only Workspace has open.
+pub(crate) fn leave_tucked(world: &mut World) {
+    if world
+        .resource::<Notes>()
+        .is_none_or(|n| !can_deactivate_views(world, n))
+    {
+        return;
+    }
+    let n = world.resource_mut::<Notes>().unwrap();
+    if !n.selected.as_ref().is_some_and(|p| n.in_workspace.contains(p)) {
+        return;
+    }
+    n.selected = n
+        .tab_order
+        .iter()
+        .find(|p| !n.in_workspace.contains(*p))
+        .cloned();
+    n.redraw = true;
+}
 pub(crate) fn workspace_open_owned(
     world: &mut World,
     owner: &str,
@@ -1646,7 +1741,14 @@ pub(crate) fn workspace_open(world: &mut World, path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    open_path_retained(world, path.to_owned(), None)
+    let tucked = world
+        .resource::<Notes>()
+        .is_some_and(|n| n.in_workspace.contains(path));
+    let opened = open_path_retained(world, path.to_owned(), None);
+    if tucked && let Some(n) = world.resource_mut::<Notes>() {
+        n.in_workspace.insert(path.to_owned());
+    }
+    opened
 }
 fn open_path_retained(world: &mut World, path: String, heading: Option<String>) -> bool {
     let Some(mut n) = world.resource_mut::<Notes>().map(std::mem::take) else {
@@ -1679,6 +1781,8 @@ fn open_path_retained(world: &mut World, path: String, heading: Option<String>) 
     true
 }
 fn open_note(world: &mut World, n: &mut Notes, path: String) {
+    // Opening a note from Notes makes it one of Notes' own tabs.
+    n.in_workspace.remove(&path);
     n.cancel_link();
     if n.management.pending.is_some() || n.sources.enabled && sources::reference(&path).is_none() {
         return;

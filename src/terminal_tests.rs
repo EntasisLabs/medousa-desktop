@@ -1786,3 +1786,27 @@ fn a_saved_server_opens_a_named_pane() {
     let pane = workspace_panes(w).into_iter().find(|p| p.0 == id).unwrap();
     assert_eq!(pane.1, "SSH · Build box");
 }
+#[test]
+fn a_shell_only_workspace_attached_stays_out_of_terminals_tabs() {
+    let (mut app, mut opens, _updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(GENERAL));
+    let _ = opens.try_recv();
+    let mine = w.resource::<ViewState>().unwrap().0.as_ref().unwrap().selected.unwrap();
+    let theirs = workspace_attach(w, "one".into(), "workspace-shell".into()).unwrap();
+    let entity = w.resource::<ViewState>().unwrap().0.as_ref().unwrap().panes[&theirs].entity;
+    workspace_hide(w, entity);
+    assert!(workspace_tucked(w).contains(&entity));
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert_eq!(panes::tab_specs(d).len(), 1, "only Terminal's own shell has a tab");
+    leave_tucked(w);
+    assert_eq!(
+        w.resource::<ViewState>().unwrap().0.as_ref().unwrap().selected,
+        Some(mine)
+    );
+    // Closed in Workspace: Terminal lets go of it; its own shell stays.
+    workspace_release(w, entity);
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert!(!d.panes.contains_key(&theirs));
+    assert!(d.panes.contains_key(&mine));
+}

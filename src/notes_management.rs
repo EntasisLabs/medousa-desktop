@@ -162,7 +162,7 @@ pub(super) fn clean(n: &Notes, path: &str) -> bool {
         && !n.uncertain.contains(path)
         && !n.remote.contains_key(path)
 }
-fn forget(w: &mut World, n: &mut Notes, path: &str) {
+pub(super) fn forget(w: &mut World, n: &mut Notes, path: &str) {
     n.tab_order.retain(|p| p != path);
     if let Some(v) = n.views.remove(path) {
         // All three retained views belong to this wrapper (possibly parked by Workspace).

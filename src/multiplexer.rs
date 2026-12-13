@@ -123,7 +123,7 @@ pub(crate) struct State {
     shown: Vec<Resource>,
     /// The "Open in Workspace" chips of Chat and Code, once mounted.
     /// Each chip and the count it shows.
-    chips: [Option<(Entity, usize)>; 2],
+    chips: [Option<(Entity, usize)>; 4],
 }
 /// A view's own place, which Workspace never keeps.
 #[derive(Clone, Debug)]
@@ -157,7 +157,7 @@ impl Default for State {
             restore_due: None,
             places: HashMap::new(),
             shown: Vec::new(),
-            chips: [None, None],
+            chips: [None; 4],
             notice: String::new(),
             store: None,
             queued: None,

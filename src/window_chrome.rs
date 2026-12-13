@@ -318,12 +318,14 @@ pub(crate) fn conversation_button(world: &World) -> Option<Entity> {
     world.resource::<Chrome>().map(|c| c.more)
 }
 /// Where a view's "Open in Workspace" chip sits: beside Chat's own buttons,
-/// or at the end of Code's tab row.
+/// or at the end of Code's, Notes' or Terminal's tab row.
 pub(crate) fn chip_host(world: &World, slot: usize) -> Option<Entity> {
     let c = world.resource::<Chrome>()?;
     match slot {
         0 => Some(c.chat),
         1 => Some(c.documents[1]),
+        2 => Some(c.documents[0]),
+        3 => Some(c.documents[3]),
         _ => None,
     }
 }
