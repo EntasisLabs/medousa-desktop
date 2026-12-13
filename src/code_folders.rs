@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 #[derive(Default)]
 pub(super) struct State {
     pub origin: Option<Origin>,
+    /// The last file the workshop refused to read, and why. Shown only while
+    /// Code is on that file, so it never sits over another file's text.
+    pub unreadable: Option<(Key, String)>,
     pub current: HashMap<Origin, String>,
     pub close: Option<Key>,
     roots: Vec<FolderRoot>,
@@ -730,7 +733,9 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                         b.uncertain = true;
                         b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
                     } else {
-                        c.plain.notice = read_failure(&e.to_string());
+                        // Only about this file: shown while Code is on it,
+                        // never over another file's text.
+                        c.plain.unreadable = Some((key.clone(), read_failure(&e.to_string())));
                     }
                 }
             }
@@ -1485,9 +1490,18 @@ pub(super) fn notes(w: &mut World, p: Entity, c: &mut Code) {
         button(w, p, c, "Cancel", Action::CancelUndertake, true);
     }
 }
+/// Why the file Code is on couldn't be read; nothing once another file shows.
+fn unreadable_notice(c: &Code) -> Option<&str> {
+    let (key, text) = c.plain.unreadable.as_ref()?;
+    (c.key().as_ref() == Some(key) && !c.views.contains_key(key)).then_some(text.as_str())
+}
 pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
     if !c.plain.notice.is_empty() {
         notice(w, p, &c.plain.notice);
+    }
+    if let Some(text) = unreadable_notice(c) {
+        let text = text.to_owned();
+        notice(w, p, &text);
     }
     if let Some(browser) = &c.plain.browser {
         let path = browser.path.clone();
@@ -2608,6 +2622,17 @@ fn read_failure(error: &str) -> String {
 
 #[cfg(test)]
 mod read_failure_tests {
+    #[test]
+    fn an_unreadable_file_warns_only_while_code_is_on_it() {
+        let mut c = super::Code::default();
+        let origin = super::Origin::Folder("f".into());
+        c.plain.origin = Some(origin.clone());
+        c.plain.current.insert(origin.clone(), "main.rs".into());
+        c.plain.unreadable = Some(((origin.clone(), "main.rs".into()), "Can't read it.".into()));
+        assert_eq!(super::unreadable_notice(&c), Some("Can't read it."));
+        c.plain.current.insert(origin, "other.md".into());
+        assert_eq!(super::unreadable_notice(&c), None);
+    }
     #[test]
     fn workshop_refusals_read_as_words_not_json() {
         let raw = r#"http error: 403 Forbidden: {"code":"forbidden","message":"protected path or unsafe filesystem entry"}"#;

@@ -704,7 +704,16 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
-    let explorer_context = column(w, heading, Size::Fill, Size::Hug);
+    // One line: a back arrow, then the project or folder switcher.
+    let explorer_context = row(w, heading);
+    w.remove::<Wrap>(explorer_context);
+    *w.get_mut::<Layout>(explorer_context).unwrap() = Layout {
+        width: Size::Fill,
+        height: Size::Hug,
+        gap: 2.,
+        ..Layout::row()
+    };
+    w.insert(explorer_context, Align::center());
     let explorer_actions = w.spawn((Layout::row(),));
     set_parent(w, explorer_actions, heading);
     let filter = w.spawn((
@@ -1091,6 +1100,18 @@ fn render_explorer_context(w: &mut World, c: &mut Code, picking: bool) {
     if short.len() < name.len() {
         short.push('…');
     }
+    if w.resource::<catalog::Catalog>().is_some() && c.selected.is_some() {
+        let id = next();
+        visual::icon_action(
+            w,
+            parent,
+            id,
+            Icon::ChevronLeft,
+            "Browse repositories",
+            true,
+        );
+        c.actions.insert(id, Action::ChooseProjects);
+    }
     let label = format!("{short}  {}", Icon::ChevronDown.scalar());
     let id = next();
     let mut props = ButtonProps::new(&label, HostIntent::Command(id));
@@ -1116,18 +1137,6 @@ fn render_explorer_context(w: &mut World, c: &mut Code, picking: bool) {
     );
     rndr_ui::inputs::Tooltip::attach(w, h.root, &hint).unwrap();
     c.actions.insert(id, action);
-    if w.resource::<catalog::Catalog>().is_some() && c.selected.is_some() {
-        let id = next();
-        visual::icon_action(
-            w,
-            parent,
-            id,
-            Icon::ChevronLeft,
-            "Browse repositories",
-            true,
-        );
-        c.actions.insert(id, Action::ChooseProjects);
-    }
 }
 fn render_explorer_actions(w: &mut World, c: &mut Code, picking: bool) {
     let Some(parent) = c.explorer_actions else {

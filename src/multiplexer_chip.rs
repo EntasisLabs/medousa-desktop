@@ -115,48 +115,73 @@ pub(super) fn update(w: &mut World) {
         };
         let host = crate::ui::chrome::chip_host(w, i);
         let Some(host) = host else { continue };
-        let label = format!("{}  {count}", Icon::House.scalar());
-        let known = w.resource::<State>().and_then(|s| s.chips[i]);
-        let shown = known.is_some_and(|(root, _)| w.get::<Layout>(root).is_some());
-        let root = if shown && known.is_some_and(|(_, n)| n == count) {
-            known.unwrap().0
-        } else {
-            // RNDR reconciles a control by its id: mounting again with the
-            // new count updates the same chip.
-            let mut props = ButtonProps::new(label, HostIntent::Command(CHIP[i]));
-            props.name = Some(if count == 1 {
-                "1 open in Workspace".into()
-            } else {
-                format!("{count} open in Workspace")
-            });
-            props.variant = controls::ButtonVariant::Quiet;
-            let Ok(h) = controls::Button::mount(w, host, UiId(CHIP[i]), props) else {
-                continue;
-            };
-            w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(28.);
-            w.insert(
-                h.root,
-                crate::native_style::FitLabel {
-                    label: h.label,
-                    extra: 6.,
-                    min: 44.,
-                    max: 72.,
-                },
-            );
-            if let Some(s) = w.resource_mut::<State>() {
-                s.chips[i] = Some((h.root, count));
+        let known = w
+            .resource::<State>()
+            .and_then(|s| s.chips[i])
+            .filter(|c| w.get::<Layout>(c.0).is_some());
+        let (root, digits, shown) = match known {
+            Some(chip) => chip,
+            None => {
+                // The same square, Lucide-drawn icon as the band's other
+                // buttons, with the count beside it inside the one button.
+                let mut props = ButtonProps::new("Open in Workspace", HostIntent::Command(CHIP[i]));
+                props.variant = controls::ButtonVariant::Quiet;
+                let Ok(h) = controls::IconButton::icon(
+                    w,
+                    host,
+                    UiId(CHIP[i]),
+                    Icon::House,
+                    "Open in Workspace",
+                    props,
+                ) else {
+                    continue;
+                };
+                if let Some(b) = w.get_mut::<LabelBox>(h.label) {
+                    b.inset_x = 0.;
+                }
+                crate::native_style::action_hint(w, h.root, "Open in Workspace");
+                *w.get_mut::<Layout>(h.root).unwrap() = Layout {
+                    width: Size::Px(crate::native_style::ACTION_SIZE),
+                    height: Size::Px(crate::native_style::ACTION_SIZE),
+                    ..Layout::row()
+                };
+                let face = w.get::<Parent>(h.label).map_or(h.root, |p| p.entity);
+                if let Some(l) = w.get_mut::<Layout>(face) {
+                    l.axis = Axis::Row;
+                    l.gap = 3.;
+                }
+                w.insert(face, Align::center());
+                let digits = text(w, face, "", Typography::Secondary).unwrap();
+                w.insert(digits, IgnorePointer);
+                if let Some(s) = w.resource_mut::<State>() {
+                    s.chips[i] = Some((h.root, digits, usize::MAX));
+                }
+                // In Chat's row it sits just before the row's own buttons.
+                if i == 0
+                    && let Some(children) = w.get_mut::<Children>(host)
+                    && let Some(at) = children.list.iter().position(|e| *e == h.root)
+                {
+                    let root = children.list.remove(at);
+                    let before = children.list.len().saturating_sub(2);
+                    children.list.insert(before, root);
+                }
+                (h.root, digits, usize::MAX)
             }
-            // In Chat's row it sits just before the row's own buttons.
-            if i == 0
-                && let Some(children) = w.get_mut::<Children>(host)
-                && let Some(at) = children.list.iter().position(|e| *e == h.root)
-            {
-                let root = children.list.remove(at);
-                let before = children.list.len().saturating_sub(2);
-                children.list.insert(before, root);
-            }
-            h.root
         };
+        if count != shown {
+            let label = count.to_string();
+            if let Some(l) = w.get_mut::<Label>(digits) {
+                l.text = label.clone();
+            }
+            // Room for the icon, then the count.
+            let width = crate::native_style::ACTION_SIZE + 8. * label.len() as f32 + 4.;
+            if let Some(l) = w.get_mut::<Layout>(root) {
+                l.width = Size::Px(width);
+            }
+            if let Some(s) = w.resource_mut::<State>() {
+                s.chips[i] = Some((root, digits, count));
+            }
+        }
         if count == 0 {
             if !w.has::<Hidden>(root) {
                 w.insert(root, Hidden);
@@ -172,7 +197,7 @@ pub(super) fn action(w: &mut World, id: u64) -> bool {
         return false;
     };
     let surface = CHIPPED[i];
-    let Some((anchor, _)) = w.resource::<State>().and_then(|s| s.chips[i]) else {
+    let Some((anchor, _, _)) = w.resource::<State>().and_then(|s| s.chips[i]) else {
         return true;
     };
     let mut menu = Menu::default().heading("Open in Workspace");

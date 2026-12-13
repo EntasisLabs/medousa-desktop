@@ -127,7 +127,7 @@ pub(crate) struct State {
     /// chat or shell is still taking its real identity.
     held: std::collections::HashSet<Resource>,
     /// Each chip and the count it shows.
-    chips: [Option<(Entity, usize)>; 6],
+    chips: [Option<(Entity, Entity, usize)>; 6],
 }
 /// A view's own place, which Workspace never keeps.
 #[derive(Clone, Debug)]
