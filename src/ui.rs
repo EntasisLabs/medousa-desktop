@@ -180,7 +180,7 @@ impl Model {
 #[derive(Clone, Copy)]
 struct Ui {
     content: Entity,
-    /// The line under this view's composer: its project and workshop.
+    /// The line under this view's composer: project, worker target, and chat owner.
     context_line: Entity,
     sidebar: Entity,
     details: Entity,
@@ -322,6 +322,7 @@ fn button(
         DETAILS => Some("Context and sticky notes".into()),
         RUNTIME => Some("Choose runtime".into()),
         MODEL_PICKER => Some("Choose provider and model".into()),
+        CHAT_OWNER => Some(format!("Chat workshop: {title}")),
         _ => None,
     };
     props.variant = if id == SEND || id == STOP {
@@ -2952,20 +2953,8 @@ fn sync(world: &mut World) {
     let editable = multi
         && m.chat.session().is_none()
         && draft_owner_editable(world.resource::<Model>().unwrap());
-    let title = format!(
-        "Lives on: {chosen_label}{}",
-        if editable { " ⌄" } else { "" }
-    );
-    let owner_button = button(world, ui.controls, CHAT_OWNER, &title, editable);
-    chat_sidebar::mark_owner_anchor(world, owner_button.root);
-    quiet_selector(world, owner_button.root, CHAT_OWNER, &title, editable, 185.);
     let show_owner = is_chat && (multi || (m.chat.session().is_some() && !owner.is_empty()));
-    if show_owner {
-        world.remove::<Hidden>(owner_button.root);
-    } else {
-        world.insert(owner_button.root, Hidden);
-        world.remove::<CompactDropped>(owner_button.root);
-    }
+    chat_context::show_owner(world, ui.context_line, chosen_label, editable, show_owner);
     let retry = button(
         world,
         ui.footer,

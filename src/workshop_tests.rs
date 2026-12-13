@@ -403,9 +403,36 @@ fn chat_destination_and_browse_filter_are_independent() {
     assert_eq!(chat_history_source(app.world()), None);
     let doc = app.world().resource::<Model>().unwrap().document;
     type_in_composer(&mut app, "Keep this draft");
-    action(app.world_mut(), CHAT_OWNER);
+    let context_line = app.world().resource::<Ui>().unwrap().context_line;
+    let picker = mounted_button(app.world(), context_line, CHAT_OWNER);
+    assert_eq!(
+        try_activate(app.world_mut(), picker),
+        ActivationResult::Accepted
+    );
+    app.update();
     chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-b"));
     app.update();
+    assert_eq!(
+        app.world()
+            .get::<Semantics>(picker)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Chat workshop: Laptop")
+    );
+    let w = app.world();
+    assert!(w.query::<Label>().into_iter().any(|(mut e, label)| {
+        if label.text != "Laptop" {
+            return false;
+        }
+        while let Some(parent) = w.get::<Parent>(e) {
+            e = parent.entity;
+            if e == picker {
+                return true;
+            }
+        }
+        false
+    }));
     action(app.world_mut(), CHAT_SOURCE);
     chat_sidebar::pick_source_fixture(app.world_mut(), Some("authority-a"));
     app.update();
@@ -522,7 +549,7 @@ fn single_workshop_draft_needs_no_picker_and_creates_only_on_send() {
     let ui = *app.world().resource::<Ui>().unwrap();
     assert!(
         app.world()
-            .has::<Hidden>(mounted_button(app.world(), ui.controls, CHAT_OWNER))
+            .has::<Hidden>(mounted_button(app.world(), ui.context_line, CHAT_OWNER))
     );
     assert_eq!(
         app.world().resource::<Model>().unwrap().owner,
@@ -717,6 +744,43 @@ fn history_fences_same_query_and_keeps_other_source_after_failure() {
     );
     assert!(!workshops::chat_available(app.world(), "authority-a"));
     assert!(workshops::chat_available(app.world(), "authority-b"));
+}
+
+#[test]
+fn partial_chat_history_uses_a_header_retry_without_a_list_banner() {
+    let (mut app, _dir, mut channels) = boot();
+    crate::surfaces::select(app.world_mut(), SurfaceId::Chat);
+    app.update();
+    let retry = app
+        .world()
+        .entities_with::<Button>()
+        .into_iter()
+        .find(|&e| rndr_ui::identity(app.world(), e) == Some(UiId(CHAT_HISTORY_RETRY)))
+        .unwrap();
+    assert!(app.world().has::<Hidden>(retry));
+
+    drop(channels.pop());
+    for _ in 0..4 {
+        app.update();
+    }
+    let w = app.world();
+    assert!(!w.has::<Hidden>(retry));
+    let header = w.get::<Parent>(retry).unwrap().entity;
+    assert!(!w.has::<Hidden>(mounted_button(w, header, NEW)));
+    assert!(!w.has::<Hidden>(mounted_button(w, header, TOGGLE_SEARCH)));
+    let name = w.get::<Semantics>(retry).unwrap().name.as_deref().unwrap();
+    assert!(name.contains("Laptop") && name.contains("Retry"));
+    let sessions = w.resource::<Ui>().unwrap().sessions;
+    assert!(children_of(w, sessions).iter().all(|&e| {
+        !matches!(
+            rndr_ui::identity(w, e),
+            Some(UiId(0x5347_0100)) | Some(UiId(0x5347_0101))
+        ) || w.has::<Hidden>(e)
+    }));
+    assert_eq!(
+        try_activate(app.world_mut(), retry),
+        ActivationResult::Accepted
+    );
 }
 
 #[test]

@@ -203,7 +203,8 @@ pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
         },
     );
     let workshop = chip(world, WORKSHOP, "Choose workshop");
-    for e in [project.root, dot, workshop.root] {
+    let owner = chip(world, CHAT_OWNER, "Choose workshop");
+    for e in [project.root, dot, workshop.root, owner.root] {
         world.insert(e, Hidden);
     }
     state(world).chips.insert(
@@ -216,6 +217,25 @@ pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
     );
     row
 }
+/// The chat's storage workshop, distinct from the worker execution picker.
+pub(super) fn show_owner(
+    world: &mut World,
+    row: Entity,
+    label: &str,
+    editable: bool,
+    visible: bool,
+) {
+    let owner = button(world, row, CHAT_OWNER, label, editable);
+    quiet_chip(world, owner);
+    tone(world, owner, Token::Secondary);
+    chat_sidebar::mark_owner_anchor(world, owner.root);
+    if visible {
+        world.remove::<Hidden>(owner.root);
+    } else {
+        world.insert(owner.root, Hidden);
+    }
+}
+
 /// The line under the composer of the chat tab in front.
 fn chips(world: &World) -> Option<Chips> {
     let row = world.resource::<Ui>()?.context_line;

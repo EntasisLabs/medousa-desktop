@@ -594,7 +594,7 @@ pub(super) fn open_sources(w: &mut World, draft: bool) {
     let id = if draft { CHAT_OWNER } else { CHAT_SOURCE };
     let ui = *w.resource::<Ui>().unwrap();
     let parent = if draft {
-        ui.controls
+        ui.context_line
     } else {
         let Some((chip, _)) = w.resource::<State>().and_then(|s| s.header_chip) else {
             return;
@@ -758,9 +758,23 @@ pub(super) fn header(w: &mut World, parent: Entity) {
     w.get_mut::<Label>(label).unwrap().overflow = TextOverflow::Ellipsis;
     show(w, chip, false);
     w.resource_mut::<State>().unwrap().header_chip = Some((chip, label));
+    let retry = history_retry(w, parent, "Retry chat history");
+    show(w, retry, false);
 }
 
-// Keep both toolbar actions reachable at the minimum sidebar width.
+fn history_retry(w: &mut World, header: Entity, hint: &str) -> Entity {
+    let h = visual::icon_action(w, header, CHAT_HISTORY_RETRY, Icon::CircleAlert, hint, true);
+    w.insert(
+        h.label,
+        UiStyle {
+            foreground: Some(Token::WarningText.into()),
+            ..Default::default()
+        },
+    );
+    h.root
+}
+
+// Keep toolbar actions reachable at the minimum sidebar width.
 fn fit_header(w: &mut World, chip: Entity, label: Entity) {
     let identity = w.get::<Parent>(chip).unwrap().entity;
     let header = w.get::<Parent>(identity).unwrap().entity;
@@ -779,6 +793,13 @@ fn fit_header(w: &mut World, chip: Entity, label: Entity) {
     w.get_mut::<Layout>(header).unwrap().height = Size::Px(if stacked { 46. } else { 32. });
     w.get_mut::<visual::FitLabel>(label).unwrap().max =
         (width - if stacked { 32. } else { 79. }).clamp(12., 120.);
+    if let Some(filter) = children_of(w, identity)
+        .into_iter()
+        .find(|&e| rndr_ui::identity(w, e) == Some(UiId(CHAT_SOURCE)))
+    {
+        let fit = w.get_mut::<visual::FitLabel>(filter).unwrap();
+        fit.max = width.clamp(fit.min, 145.);
+    }
 }
 
 fn age(timestamp: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -1031,6 +1052,7 @@ fn set_marked_subtitle(
 struct RowFace {
     meta: Entity,
     age: Entity,
+    attention_icon: Entity,
     turns: Entity,
     branch: Entity,
     arm: Entity,
@@ -1108,6 +1130,22 @@ fn style_row(
         w.insert(meta, IgnorePointer);
         let age = text(w, meta, "", Typography::Caption).unwrap();
         w.get_mut::<Layout>(age).unwrap().width = Size::Hug;
+        // Keep icon sizing and line-height overrides off the reusable text label.
+        let attention_icon = text(
+            w,
+            meta,
+            &Icon::CircleAlert.scalar().to_string(),
+            Typography::Caption,
+        )
+        .unwrap();
+        w.insert(attention_icon, visual::IconSize(14.));
+        w.insert(
+            attention_icon,
+            UiStyle {
+                foreground: Some(Token::WarningText.into()),
+                ..Default::default()
+            },
+        );
         let count = container(
             w,
             Some(meta),
@@ -1176,6 +1214,7 @@ fn style_row(
         RowFace {
             meta,
             age,
+            attention_icon,
             turns,
             branch,
             arm,
@@ -1202,20 +1241,10 @@ fn style_row(
     w.insert(parts.meta, position);
     show(w, parts.meta, metadata.is_some());
     if let Some((age, count)) = metadata {
-        let shown = if attention {
-            w.insert(parts.age, visual::IconSize(14.));
-            Icon::CircleAlert.scalar().to_string()
-        } else {
-            if w.has::<visual::IconSize>(parts.age) {
-                w.remove::<visual::IconSize>(parts.age);
-                let layout = w.get_mut::<Layout>(parts.age).unwrap();
-                layout.width = Size::Hug;
-                layout.height = Size::Hug;
-                w.insert(parts.age, LabelBox::CONTENT);
-            }
-            status.map(|s| s.label.clone()).unwrap_or(age)
-        };
-        w.get_mut::<Label>(parts.age).unwrap().text = shown;
+        show(w, parts.age, !attention);
+        show(w, parts.attention_icon, attention);
+        w.get_mut::<Label>(parts.age).unwrap().text =
+            status.map(|s| s.label.clone()).unwrap_or(age);
         let ink = match status.map(|s| s.tone) {
             Some(StatusTone::Attention) => Token::WarningText,
             Some(StatusTone::Review) => Token::InfoText,
@@ -1407,6 +1436,18 @@ pub(super) fn render(
         world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
         world.insert(h.root, SourceAnchor(CHAT_SOURCE));
         show(world, h.root, show_filter);
+
+        let header = world.get::<Parent>(identity).unwrap().entity;
+        let hint = if missing.is_empty() {
+            "Retry chat history".to_owned()
+        } else {
+            format!(
+                "Chat history unavailable: {} · Retry connection",
+                missing.join(", ")
+            )
+        };
+        let retry = history_retry(world, header, &hint);
+        show(world, retry, !missing.is_empty());
     }
     let s = world.resource::<State>().unwrap();
     let pins: HashSet<usize> = rows
@@ -1706,31 +1747,7 @@ pub(super) fn render(
         ordered.extend(list.iter().copied().filter(|e| !visible.contains(e)));
         *list = ordered;
     }
-    if !missing.is_empty() {
-        let label = if groups.iter().all(Vec::is_empty) {
-            "Chat history unavailable"
-        } else {
-            "Some history unavailable"
-        };
-        let mut props = ButtonProps::new(label, HostIntent::Command(CHAT_HISTORY_RETRY));
-        props.description = format!("{} · Retry connection", missing.join(", "));
-        let h = controls::NavigationRow::mount(
-            world,
-            parent,
-            UiId(0x5347_0101),
-            props,
-            NavigationMeta {
-                secondary: Some(format!("{} · Retry", missing.join(", "))),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        if let Some(children) = world.get_mut::<Children>(parent) {
-            children.list.retain(|&e| e != h.root);
-            children.list.insert(0, h.root);
-        }
-        show(world, h.root, true);
-    } else if groups.iter().all(Vec::is_empty) {
+    if groups.iter().all(Vec::is_empty) {
         // The empty state uses the same keyed controls as every other row.
         let h = controls::NavigationRow::mount(
             world,
@@ -1739,7 +1756,9 @@ pub(super) fn render(
             ButtonProps {
                 enabled: false,
                 ..ButtonProps::new(
-                    if searching {
+                    if !missing.is_empty() {
+                        "Chat history unavailable"
+                    } else if searching {
                         "No matching conversations"
                     } else {
                         "No conversations yet"
@@ -1872,7 +1891,7 @@ mod tests {
         assert!(semantics.description.contains("Needs attention"));
         let face = *w.get::<RowFace>(item).unwrap();
         assert_eq!(
-            w.get::<Label>(face.age).unwrap().text,
+            w.get::<Label>(face.attention_icon).unwrap().text,
             Icon::CircleAlert.scalar().to_string()
         );
         let hint = &w.get::<Label>(face.hint.unwrap()).unwrap().text;
@@ -1907,6 +1926,53 @@ mod tests {
         assert_eq!(w.get::<Layout>(face.age).unwrap().width, Size::Hug);
         assert!(w.get::<RowFace>(item).unwrap().hint.is_none());
         assert!(row_padding(w) > 26.);
+    }
+
+    #[test]
+    fn running_after_attention_keeps_review_caption_typography() {
+        use medousa_types::{SessionSidebarActivity, work_unit::WorkUnitState};
+        let mut app = fixture();
+        app.world_mut().insert_resource(Viewport::new(1200., 850.));
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Chat);
+        let mut summary = app.world().resource::<State>().unwrap().summaries["today"].clone();
+        summary.sidebar = Some(SessionSidebar {
+            work_state: Some(WorkUnitState::NeedsAttention),
+            ..Default::default()
+        });
+        receive(app.world_mut(), vec![summary.clone()], true);
+        for _ in 0..4 {
+            app.update();
+        }
+        let item = row(app.world(), 0, 0);
+        let face = *app.world().get::<RowFace>(item).unwrap();
+        assert!(visible(app.world(), face.attention_icon));
+        assert!(!visible(app.world(), face.age));
+
+        summary.sidebar.as_mut().unwrap().activity = Some(SessionSidebarActivity::Running);
+        receive(app.world_mut(), vec![summary.clone()], true);
+        app.update();
+        let w = app.world();
+        assert_eq!(item, row(w, 0, 0));
+        assert!(visible(w, face.age));
+        assert!(!visible(w, face.attention_icon));
+        assert_eq!(w.get::<Label>(face.age).unwrap().text, "Running");
+        let running = w.get::<TextStyle>(face.age).unwrap().clone();
+        let caption = w
+            .resource::<rndr_ui::UiTheme>()
+            .unwrap()
+            .typography(Typography::Caption);
+        assert_eq!(running, caption);
+        assert_eq!(w.get::<Layout>(face.age).unwrap().height, Size::Hug);
+
+        summary.sidebar = Some(SessionSidebar {
+            review_children: 1,
+            ..Default::default()
+        });
+        receive(app.world_mut(), vec![summary], true);
+        app.update();
+        let w = app.world();
+        assert_eq!(w.get::<Label>(face.age).unwrap().text, "1 in review");
+        assert_eq!(w.get::<TextStyle>(face.age).unwrap(), &running);
     }
 
     #[test]
