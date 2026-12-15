@@ -535,6 +535,52 @@ fn bind_terminal(w: &mut World, owner: &str) {
         crate::terminal::start(w, client, plan.origin, data_dir);
     }
 }
+/// Starts the bundled Personal workshop on this Mac and connects to it, as
+/// Connection's Set up does.
+pub(crate) fn start_personal(w: &mut World) {
+    if w.resource::<Workshops>().is_some_and(|s| {
+        s.entries
+            .iter()
+            .any(|e| e.saved.id == saved::PERSONAL_WORKSHOP_ID && (e.ready || e.connecting))
+    }) {
+        return;
+    }
+    connect(w, saved::PERSONAL_WORKSHOP_ID, true);
+}
+/// The workshop new chats go to, for first run: its name, whether it is
+/// connected, and its status line.
+pub(crate) fn first_run_status(w: &World) -> Option<(String, bool, bool, String)> {
+    let s = w.resource::<Workshops>()?;
+    let entry = s
+        .entries
+        .iter()
+        .find(|e| e.ready && e.owner.is_some() && e.owner == s.destination)
+        .or_else(|| s.entries.iter().find(|e| e.ready))
+        .or_else(|| s.entries.iter().find(|e| e.connecting))
+        .or_else(|| {
+            s.entries
+                .iter()
+                .find(|e| e.saved.id == saved::PERSONAL_WORKSHOP_ID)
+        })
+        .or_else(|| s.entries.first())?;
+    Some((
+        entry.saved.label.clone(),
+        entry.ready,
+        entry.connecting,
+        entry.status.clone(),
+    ))
+}
+/// The client of the workshop new chats go to, once it is connected.
+pub(crate) fn destination_client(w: &World) -> Option<Arc<MedousaClient>> {
+    let s = w.resource::<Workshops>()?;
+    let owner = s.destination.as_ref().or_else(|| {
+        s.entries
+            .iter()
+            .find(|e| e.ready)
+            .and_then(|e| e.owner.as_ref())
+    })?;
+    s.clients.get(owner).cloned()
+}
 pub(crate) fn owner(w: &World, session: Option<&str>) -> Option<String> {
     let s = w.resource::<Workshops>()?;
     if let Some(session) = session {

@@ -1838,6 +1838,25 @@ fn choose_theme(w: &mut World, s: &mut State, id: String) {
     s.saving = Some(s.enqueue(Kind::SaveTheme(s.theme.clone())));
 }
 
+/// The theme on show.
+pub(crate) fn theme(w: &World) -> String {
+    state(w).map_or_else(crate::theme::active_id, |s| s.theme.clone())
+}
+
+/// Shows `id` now, as Look does, without saving it: first run saves it
+/// itself, whether or not a workshop is connected yet.
+pub(crate) fn preview_theme(w: &mut World, id: &str) {
+    let medousa = crate::theme::resolve(id);
+    if let Some(theme) = w.resource_mut::<rndr_ui::UiTheme>() {
+        theme.palette = medousa.palette.clone();
+    }
+    w.insert_resource(medousa.radii);
+    if let Some(s) = state_mut(w) {
+        s.theme = medousa.id;
+        s.redraw = true;
+    }
+}
+
 /// ⌘, from anywhere opens Settings.
 pub fn update(w: &mut World) {
     let fired = w
@@ -2696,7 +2715,7 @@ async fn read_providers(client: &MedousaClient, local: bool) -> Result<Reply, St
 
 /// Keeps a provider's custom id here, then its base URL and key with the
 /// engine.
-async fn save_provider(client: &MedousaClient, plan: providers::Plan) -> Result<(), String> {
+pub(crate) async fn save_provider(client: &MedousaClient, plan: providers::Plan) -> Result<(), String> {
     if let Some(id) = plan.custom_id {
         tokio::task::spawn_blocking(move || {
             let path = custom_provider_path();

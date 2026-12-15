@@ -7,7 +7,7 @@ Medousa is a native Mac client for your Medousa workshop. Chat with your assista
 ## Get started
 
 1. On an Apple silicon Mac running macOS 26 or later, download the file ending in `-macos-arm64.zip` from GitHub Releases, unzip it, and move **Medousa.app** to Applications.
-2. Open Medousa and go to **Settings → Connection**. Connect to a workshop on this Mac or pair with a workshop running elsewhere.
+2. Open Medousa. On first launch, setup asks where Medousa should work (this Mac or a workshop elsewhere), what you'll use it for, the shape of your first desktop, its look and, optionally, a model provider. Skip it at any time; change any of it later in **Settings**.
 3. Open **Chat** to start a conversation or press **⌘K** to jump to a view or action.
 
 If you need a workshop, follow the [Medousa setup guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/getting-started.md).

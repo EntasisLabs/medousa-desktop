@@ -400,6 +400,7 @@ fn setup(world: &mut World) {
     crate::bots::mount(world, root);
     crate::profile::mount(world);
     command_palette::mount(world, root);
+    crate::onboarding::mount(world, root);
     let (navigation_split, details_split) = workspace::mount(world, chat_root);
     let prefs = world.resource::<workspace::Workspace>().unwrap().prefs;
     let model = world.resource_mut::<Model>().unwrap();
@@ -1514,7 +1515,8 @@ fn update(world: &mut World) {
         crate::multiplexer::focus_entity(world, intent.entity);
         let host = controls::host_intent(world, &intent);
         if host.as_ref().is_some_and(|h| {
-            crate::bots::action(world, h)
+            crate::onboarding::action(world, h)
+                || crate::bots::action(world, h)
                 || crate::workshops::action(world, h)
                 || crate::surfaces::action(world, h)
                 || workshop_status::action(world, h)
@@ -1662,6 +1664,7 @@ fn update(world: &mut World) {
     crate::peers::sync(world);
     crate::bots::sync(world);
     crate::multiplexer::sync(world);
+    crate::onboarding::sync(world);
     auxiliary::dispatch(world);
     // Every adapter above reads canonical SourceSession text/revision, not its
     // notification queue. Acknowledge after capture, including parked drafts:

@@ -1340,6 +1340,18 @@ pub fn take_commands(w: &mut World) -> Vec<api::Request> {
         .map(|s| std::mem::take(&mut s.commands))
         .unwrap_or_default()
 }
+/// Sends one navigation change for the bound workshop. False while there is
+/// none yet, or another change is in flight: ask again later.
+pub(crate) fn queue_nav(w: &mut World, operation: crate::nav_layout::Operation) -> bool {
+    let mut queued = false;
+    with(w, |_, s| {
+        if s.binding.is_some() && !s.nav_pending {
+            nav(s, operation);
+            queued = s.nav_pending;
+        }
+    });
+    queued
+}
 pub fn take_nav_commands(w: &mut World) -> Vec<crate::nav_layout::Command> {
     w.resource_mut::<Slot>()
         .and_then(|slot| slot.0.as_mut())

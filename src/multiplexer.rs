@@ -192,6 +192,40 @@ pub fn install(w: &mut World, path: PathBuf) {
     state.store = Some(Arc::new(crate::multiplexer_storage::Store::new(path)));
     w.insert_resource(state);
 }
+/// First run's chosen shape as a desktop of empty panes: one, two side by
+/// side, or one beside two stacked. A fresh empty desktop is reused.
+pub(crate) fn seed(w: &mut World, name: &str, panes: usize) {
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    let result = (|| {
+        let fresh = s.model.desktops.len() == 1
+            && s.model.active().groups.iter().all(|g| g.tabs.is_empty());
+        if fresh {
+            for group in s.model.active().root.group_ids().into_iter().skip(1) {
+                s.model.remove_empty_group(group)?;
+            }
+            let id = s.model.active().id;
+            s.model.rename_desktop(id, name)?;
+        } else {
+            let taken = s.model.desktops.iter().any(|d| d.name == name);
+            let name = if taken { s.model.free_name() } else { name.into() };
+            s.model.create_desktop(name)?;
+        }
+        let first = s.model.active().focused_group;
+        if panes > 1 {
+            let second = s.model.split_group(first, Edge::Right)?;
+            if panes > 2 {
+                s.model.split_group(second, Edge::Bottom)?;
+            }
+        }
+        s.model.focus_group(first)
+    })();
+    if let Err(e) = result {
+        s.notice = e;
+    }
+    redraw(w);
+}
 pub(crate) fn storage(w: &World) -> Option<Arc<crate::multiplexer_storage::Store>> {
     w.resource::<State>()?.store.clone()
 }

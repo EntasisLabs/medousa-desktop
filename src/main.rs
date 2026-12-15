@@ -26,6 +26,7 @@ mod multiplexer_storage;
 mod native_style;
 mod navigation;
 mod notes;
+mod onboarding;
 mod peer_management;
 mod peers;
 mod profile;
@@ -73,6 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     medousa_desktop_host::paths::load_env_overlay();
     let mut app = ui::app();
+    // Before anything below writes the preferences first run looks for.
+    onboarding::install(
+        app.world_mut(),
+        &medousa_desktop_host::paths::medousa_config_dir(),
+    );
     shell_appearance::install(
         app.world_mut(),
         &medousa_desktop_host::paths::medousa_config_dir(),
