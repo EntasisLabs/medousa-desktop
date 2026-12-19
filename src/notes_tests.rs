@@ -2684,6 +2684,293 @@ mod workshops_notes {
         assert!(!sources::version_matches(Some(&token), "/vault/Archive"));
         assert!(!sources::version_matches(Some("digest"), "/vault/Personal"));
     }
+    use management::{Action as Manage, Command as Managed};
+    fn manage(w: &mut World, a: Manage) {
+        click(w, Action::Manage(a));
+    }
+    fn typed(w: &mut World, text: &str) {
+        let input = w.resource::<Notes>().unwrap().management.input.unwrap();
+        w.get_mut::<Label>(input).unwrap().text = text.into();
+    }
+    /// The buttons of the open form or list.
+    fn offered(w: &World) -> Vec<Manage> {
+        let n = w.resource::<Notes>().unwrap();
+        let mut ids: Vec<_> = n.management.actions.iter().collect();
+        ids.sort_by_key(|(id, _)| **id);
+        ids.into_iter()
+            .filter_map(|(_, a)| match a {
+                Action::Manage(Manage::Close) => None,
+                Action::Manage(a) => Some(a.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn sent(w: &mut World, rx: &mut Rx) -> (NoteCommand, Managed) {
+        auxiliary::dispatch(w);
+        let c = command(rx);
+        let Operation::Manage(m) = &c.operation else {
+            panic!("expected a vault operation");
+        };
+        let m = m.clone();
+        (c, m)
+    }
+    fn quiet(w: &mut World, rx: &mut Rx) -> bool {
+        auxiliary::dispatch(w);
+        rx.try_recv().is_err()
+    }
+    fn titles(w: &World) -> Vec<String> {
+        let n = w.resource::<Notes>().unwrap();
+        let rows = n.sources.rows(true, "");
+        rows.into_iter().map(|r| r.path).collect()
+    }
+    #[test]
+    fn a_note_is_created_in_the_vault_chosen_for_it() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        manage(w, Manage::New(String::new()));
+        // One per workshop: only its active vault takes new notes.
+        let choices: Vec<_> = offered(w)
+            .into_iter()
+            .map(|a| match a {
+                Manage::CreateIn(v) => v,
+                _ => panic!("expected only vaults"),
+            })
+            .collect();
+        assert_eq!(choices.len(), 2);
+        assert!(choices.contains(&vault("a", "Personal")));
+        assert!(choices.contains(&vault("b", "Personal")));
+        typed(w, "../escape.md");
+        manage(w, Manage::CreateIn(vault("b", "Personal")));
+        assert!(quiet(w, &mut f.b));
+
+        manage(w, Manage::New(String::new()));
+        typed(w, "ideas/new.md");
+        manage(w, Manage::CreateIn(vault("b", "Personal")));
+        let key = vault("b", "Personal").key("ideas/new.md");
+        let (c, m) = sent(w, &mut f.b);
+        assert!(matches!(m, Managed::Create(k) if k == key));
+        assert_eq!(c.target.as_ref().unwrap().root.as_deref(), Some("Personal"));
+        assert!(quiet(w, &mut f.a));
+        let mut made = write("ideas/new.md", Some("# new"), Some("v1"));
+        made.created = true;
+        reply(w, c, Response::Managed(serde_json::to_value(made).unwrap()));
+        // Listed at once, and opened from the vault it was made in.
+        assert!(titles(w).contains(&key));
+        auxiliary::dispatch(w);
+        let opened = command(&mut f.b);
+        assert!(matches!(&opened.operation, Operation::Load(k) if *k == key));
+        assert!(quiet(w, &mut f.a));
+    }
+    #[test]
+    fn a_folder_row_starts_notes_in_its_own_vault() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        manage(w, Manage::New(sources::folder_key(Some(&vault("a", "Personal")), "journal")));
+        assert!(matches!(&offered(w)[..], [Manage::CreateIn(v)] if *v == vault("a", "Personal")));
+        let input = w.resource::<Notes>().unwrap().management.input.unwrap();
+        assert_eq!(w.get::<Label>(input).unwrap().text, "journal/");
+        // The other vault isn't active, so its workshop would put it elsewhere.
+        manage(w, Manage::New(sources::folder_key(Some(&vault("a", "Archive")), "")));
+        assert!(offered(w).is_empty());
+        manage(w, Manage::CreateIn(vault("a", "Archive")));
+        manage(
+            w,
+            Manage::ConfirmDelete(vault("a", "Archive").key("old.md")),
+        );
+        manage(w, Manage::TrashOf(vault("a", "Archive")));
+        assert!(quiet(w, &mut f.a) && quiet(w, &mut f.b));
+    }
+    #[test]
+    fn trash_and_restore_stay_with_the_notes_vault() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        let key = vault("a", "Personal").key("journal/monday.md");
+        manage(w, Manage::ConfirmDelete(key.clone()));
+        let (c, m) = sent(w, &mut f.a);
+        assert!(matches!(m, Managed::Delete(k) if k == key));
+        let gone = json!({"path": "journal/monday.md", "deleted": true});
+        reply(w, c, Response::Managed(gone));
+        assert!(!titles(w).contains(&key));
+
+        manage(w, Manage::TrashOf(vault("a", "Personal")));
+        let (c, m) = sent(w, &mut f.a);
+        assert!(matches!(m, Managed::Trash(Some(v)) if v == vault("a", "Personal")));
+        let entries = json!({"entries": [{"path": "journal/monday.md", "trashed_at": null}]});
+        reply(w, c, Response::Managed(entries));
+        let restore = offered(w).pop().unwrap();
+        assert!(matches!(&restore, Manage::Restore(k) if *k == key));
+        manage(w, restore);
+        let (c, m) = sent(w, &mut f.a);
+        assert!(matches!(m, Managed::Restore(k) if k == key));
+        let back = json!({"path": "journal/monday.md", "restored": true});
+        reply(w, c, Response::Managed(back));
+        assert!(quiet(w, &mut f.a), "the workshop's list is still cached");
+
+        // Read again once that cache has run out, and only once.
+        assert!(w.resource_mut::<Notes>().unwrap().sources.refresh_due());
+        tick(w);
+        auxiliary::dispatch(w);
+        for rx in [&mut f.a, &mut f.b] {
+            assert!(matches!(command(rx).operation, Operation::Catalog(_)));
+        }
+        assert!(!w.resource_mut::<Notes>().unwrap().sources.refresh_due());
+    }
+    #[test]
+    fn a_titled_note_goes_to_the_only_vault_or_asks_which() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        create_titled(w, "Plans/Launch");
+        tick(w);
+        assert!(quiet(w, &mut f.a) && quiet(w, &mut f.b));
+        assert_eq!(offered(w).len(), 2);
+        let input = w.resource::<Notes>().unwrap().management.input.unwrap();
+        assert_eq!(w.get::<Label>(input).unwrap().text, "Plans/Launch.md");
+
+        w.resource_mut::<Notes>().unwrap().sources.folder = Some(vault("b", "Personal"));
+        create_titled(w, "Plans/Launch");
+        tick(w);
+        let (_, m) = sent(w, &mut f.b);
+        let key = vault("b", "Personal").key("Plans/Launch.md");
+        assert!(matches!(m, Managed::Create(k) if k == key));
+        tick(w);
+        assert!(quiet(w, &mut f.a) && quiet(w, &mut f.b));
+    }
+    #[test]
+    fn a_titled_note_waits_for_every_workshop_to_list_its_vaults() {
+        let mut f = Fixture::unloaded();
+        let w = f.app.world_mut();
+        create_titled(w, "Launch");
+        tick(w);
+        auxiliary::dispatch(w);
+        let (a, b) = (command(&mut f.a), command(&mut f.b));
+        reply(w, a, Response::Catalog(catalog(&[("Personal", "", DATE)])));
+        assert!(quiet(w, &mut f.a), "the other workshop may have one too");
+        reply(w, b, Response::Catalog(catalog(&[("Personal", "", DATE)])));
+        tick(w);
+        assert_eq!(offered(w).len(), 2);
+    }
+    #[test]
+    fn menus_offer_new_and_trash_only_in_an_active_vault() {
+        use crate::menus::tests::{labels, right_click};
+        let mut f = mixed();
+        for _ in 0..4 {
+            f.app.update();
+        }
+        let key = vault("a", "Personal").key("journal/monday.md");
+        let at = tree_row(f.app.world(), &format!("note:{key}"));
+        right_click(&mut f.app, at);
+        let active = labels(f.app.world());
+        assert!(active.iter().any(|l| l == "New note here…"));
+        assert!(active.iter().any(|l| l == "Move to trash…"));
+
+        let mut f = mixed();
+        for _ in 0..4 {
+            f.app.update();
+        }
+        let key = vault("a", "Archive").key("old.md");
+        let at = tree_row(f.app.world(), &format!("note:{key}"));
+        right_click(&mut f.app, at);
+        let other = labels(f.app.world());
+        assert!(other.iter().any(|l| l == "Rename or move…"));
+        assert!(!other.iter().any(|l| l.contains("New note") || l.contains("trash")));
+    }
+    /// A workshop answering each request in turn; returns the request heads.
+    fn workshop(
+        replies: Vec<serde_json::Value>,
+    ) -> (MedousaClient, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for body in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let wait = Some(std::time::Duration::from_secs(5));
+                stream.set_read_timeout(wait).unwrap();
+                let mut bytes = vec![];
+                loop {
+                    let mut buf = [0; 1024];
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                    let Some((head, rest)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let size = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0);
+                    if rest.len() >= size {
+                        break;
+                    }
+                }
+                seen.push(String::from_utf8(bytes).unwrap());
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (MedousaClient::new(origin), task)
+    }
+    fn run(client: &MedousaClient, c: &Managed, root: &str) -> Result<serde_json::Value, String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(management::execute_target(client, c, Some(root)))
+    }
+    #[test]
+    fn changes_reach_the_workshop_only_while_their_vault_is_active() {
+        let active = |id: &str| {
+            let roots = ["Personal", "Archive"].map(|r| {
+                json!({"id": r, "label": r, "path": format!("/vault/{r}"),
+                    "isDefault": r == "Personal", "active": r == id})
+            });
+            json!({"activeRootId": id, "roots": roots})
+        };
+        let key = vault("a", "Personal").key("ideas/new.md");
+        let delete = Managed::Delete(key.clone());
+        let gone = json!({"path": "ideas/new.md", "deleted": true});
+
+        // Another vault became active first: nothing is asked of it.
+        let (client, task) = workshop(vec![active("Archive")]);
+        assert!(run(&client, &delete, "Personal").is_err());
+        assert_eq!(task.join().unwrap().len(), 1);
+
+        let (client, task) = workshop(vec![active("Personal"), gone.clone(), active("Personal")]);
+        assert!(run(&client, &delete, "Personal").is_ok());
+        let seen = task.join().unwrap();
+        assert!(seen[1].starts_with("DELETE ") && !seen[1].contains("note-ref"));
+
+        // It changed underneath the request: not confirmed.
+        let (client, task) = workshop(vec![active("Personal"), gone, active("Archive")]);
+        assert!(run(&client, &delete, "Personal").is_err());
+        task.join().unwrap();
+
+        // A new note's version names the vault that holds it.
+        use base64::Engine;
+        for (at, ok) in [("/vault/Personal", true), ("/vault/Archive", false)] {
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!("v1\n{at}\nuser\n1\ndigest"));
+            let made = write("ideas/new.md", Some("# new"), Some(&token));
+            let (client, task) =
+                workshop(vec![active("Personal"), serde_json::to_value(made).unwrap()]);
+            let result = run(&client, &Managed::Create(key.clone()), "Personal");
+            assert_eq!(result.is_ok(), ok, "{at}");
+            let seen = task.join().unwrap();
+            assert!(seen[1].starts_with("POST ") && seen[1].contains("ideas/new.md"));
+            assert!(!seen[1].contains("note-ref"));
+        }
+        // And never on behalf of a vault other than the one it was sent for.
+        let (client, _) = workshop(vec![]);
+        assert!(run(&client, &delete, "Archive").is_err());
+    }
     #[test]
     #[ignore = "Offscreen Notes workspace acceptance"]
     fn notes_workshop_visual_smoke() {
@@ -2757,6 +3044,10 @@ mod workshops_notes {
             .clone();
         click(w, group);
         shoot(&mut f.app, "notes-groups.png");
+        let w = f.app.world_mut();
+        manage(w, Manage::New(String::new()));
+        shoot(&mut f.app, "notes-new.png");
+        manage(f.app.world_mut(), Manage::Close);
         let w = f.app.world_mut();
         let warning = w
             .resource::<Notes>()

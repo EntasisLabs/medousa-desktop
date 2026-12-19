@@ -3,6 +3,7 @@ use super::*;
 use crate::workshops::BrowseSource;
 use medousa_types::{VaultRootView, VaultRootsResponse};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Vault {
@@ -48,6 +49,11 @@ pub(super) fn folder_path(key: &str) -> String {
         .and_then(|k| serde_json::from_str::<(String, String, String)>(k).ok())
         .map_or_else(|| key.into(), |(_, _, path)| path)
 }
+pub(super) fn folder_vault(key: &str) -> Option<Vault> {
+    let (owner, root, _): (String, String, String) =
+        serde_json::from_str(key.strip_prefix(FOLDER)?).ok()?;
+    Some(Vault { owner, root })
+}
 pub(super) fn vault_folder(key: &str) -> bool {
     key.starts_with(FOLDER) && folder_path(key).is_empty()
 }
@@ -78,6 +84,9 @@ pub(super) struct Catalog {
 /// The most notes a workshop returns for one vault.
 const LIMIT: usize = 100;
 
+#[derive(Clone, Copy)]
+struct RefreshWake;
+impl Event for RefreshWake {}
 #[derive(Default)]
 pub(super) struct Sources {
     pub enabled: bool,
@@ -89,6 +98,8 @@ pub(super) struct Sources {
     searches: HashMap<String, Catalog>,
     errors: HashMap<(String, bool), String>,
     browse_pending: HashMap<(String, bool), u64>,
+    /// When to read the lists again after a change; see [`Sources::changed`].
+    refresh_at: Option<(Instant, Option<TimerHandle>)>,
     pub inflight: HashMap<u64, NoteCommand>,
 }
 impl Sources {
@@ -116,6 +127,42 @@ impl Sources {
         self.scoped_vaults()
             .map(|(v, _)| v)
             .filter(|v| self.folder.as_ref().is_none_or(|f| f == v))
+    }
+    /// Shown vaults that take new notes, trash and restores: those routes act
+    /// on whichever vault a workshop has active.
+    pub fn writable(&self) -> Vec<Vault> {
+        self.shown_vaults()
+            .filter(|v| self.supports_active_api(v))
+            .collect()
+    }
+    /// Show a confirmed change at once. Workshops serve a vault's list from a
+    /// cache for three seconds, so reading it straight back could undo it.
+    pub fn changed(&mut self, removed: Option<&str>, added: Option<(&Vault, VaultNoteSummary)>) {
+        if let Some((vault, path)) = removed.and_then(reference) {
+            for catalogs in [&mut self.catalogs, &mut self.searches] {
+                if let Some(notes) = catalogs
+                    .get_mut(&vault.owner)
+                    .and_then(|c| c.notes.get_mut(&vault.root))
+                {
+                    notes.retain(|n| n.path != path);
+                }
+            }
+        }
+        if let Some((vault, note)) = added
+            && let Some(c) = self.catalogs.get_mut(&vault.owner)
+        {
+            let notes = c.notes.entry(vault.root.clone()).or_default();
+            notes.retain(|n| n.path != note.path);
+            notes.push(note);
+        }
+        self.refresh_at = Some((Instant::now() + Duration::from_millis(3500), None));
+    }
+    /// Make a waiting refresh due now.
+    #[cfg(test)]
+    pub fn refresh_due(&mut self) -> bool {
+        let waiting = self.refresh_at.is_some();
+        self.refresh_at = waiting.then(|| (Instant::now(), None));
+        waiting
     }
     /// The sidebar's notes: `rows`, narrowed to the picked vault.
     pub fn library(&self, folders: bool, query: &str) -> Vec<VaultNoteSummary> {
@@ -478,6 +525,17 @@ pub(super) fn sync(w: &mut World) {
         return;
     }
     let inventory = crate::workshops::browse_sources(w);
+    let n = w.resource_mut::<Notes>().unwrap();
+    let now = Instant::now();
+    if n.sources.refresh_at.take_if(|(at, _)| *at <= now).is_some() {
+        refresh(n, false);
+    }
+    if let Some((at, None)) = n.sources.refresh_at {
+        // An idle window doesn't tick; have a timer do it.
+        let timer = after(w, at - now, RefreshWake);
+        let n = w.resource_mut::<Notes>().unwrap();
+        n.sources.refresh_at = Some((at, Some(timer)));
+    }
     let n = w.resource_mut::<Notes>().unwrap();
     if inventory == n.sources.inventory {
         return;

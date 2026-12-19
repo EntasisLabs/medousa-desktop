@@ -182,6 +182,20 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
                 ));
             }
             entries.push(entry("Refresh", Action::Refresh, None, true));
+            let idle = management::idle(n);
+            let vaults = n.sources.writable();
+            for vault in &vaults {
+                let label = match vaults.len() {
+                    1 => "Trash…".to_owned(),
+                    _ => format!("Trash · {}…", n.sources.label(vault)),
+                };
+                entries.push(entry(
+                    &label,
+                    Action::Manage(M::TrashOf(vault.clone())),
+                    None,
+                    idle,
+                ));
+            }
         }
         Picker::Mode => {
             for mode in [
@@ -261,6 +275,11 @@ fn merged_header(w: &mut World, n: &mut Notes, header: Entity) {
         ..Layout::row()
     },));
     set_parent(w, spacer, header);
+    let id = next();
+    let idle = management::idle(n);
+    visual::icon_action(w, header, id, Icon::Plus, "New note", idle);
+    n.actions
+        .insert(id, Action::Manage(management::Action::New(String::new())));
     let id = next();
     visual::icon_action(w, header, id, Icon::Search, "Search notes", true);
     n.actions.insert(id, Action::SearchList);

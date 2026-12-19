@@ -19,7 +19,8 @@ pub(super) enum Command {
     Create(String),
     Delete(String),
     Search(String),
-    Trash,
+    /// The vault to list, when several workshops are open.
+    Trash(Option<Vault>),
     Restore(String),
     Roots,
     Switch(String),
@@ -32,13 +33,15 @@ pub(super) enum Command {
 pub(super) enum Action {
     Move(String),
     SubmitMove(String),
-    /// A new note, starting in this folder.
+    /// A new note, starting in this folder (a path, or a folder row's key).
     New(String),
     Create,
+    CreateIn(Vault),
     Delete(String),
     ConfirmDelete(String),
     Search,
     Trash,
+    TrashOf(Vault),
     Restore(String),
     Roots,
     Switch(String),
@@ -136,10 +139,15 @@ pub(super) fn initialize(n: &mut Notes) {
 fn enqueue(n: &mut Notes, command: Command) {
     if n.management.pending.is_none() {
         let target = if n.sources.enabled {
-            let Command::Move { from, .. } = &command else {
-                return;
+            let target = match &command {
+                Command::Move { from: key, .. }
+                | Command::Create(key)
+                | Command::Delete(key)
+                | Command::Restore(key) => n.note_target(key),
+                Command::Trash(Some(v)) => Some(n.sources.target(&v.owner, Some(v.root.clone()))),
+                _ => None,
             };
-            let Some(target) = n.note_target(from) else {
+            let Some(target) = target else {
                 return;
             };
             Some(target)
@@ -155,6 +163,29 @@ pub(super) fn idle(n: &Notes) -> bool {
         && n.loads.is_empty()
         && n.saves.is_empty()
         && n.list_pending.is_none()
+}
+/// Show a confirmed change, then read the workshop's own list.
+fn settle(n: &mut Notes, removed: Option<&str>, added: Option<(&str, &medousa_types::VaultNote)>) {
+    if !n.sources.enabled {
+        n.list_page(false);
+        return;
+    }
+    let added = added.and_then(|(key, note)| {
+        let (vault, path) = sources::reference(key)?;
+        Some((
+            vault,
+            VaultNoteSummary {
+                path,
+                title: note.title.clone(),
+                modified_at_utc: note.modified_at_utc,
+                kind: note.kind.clone(),
+                tags: note.tags.clone(),
+            },
+        ))
+    });
+    n.sources
+        .changed(removed, added.as_ref().map(|(v, s)| (v, s.clone())));
+    n.redraw = true;
 }
 /// Nothing typed here would be lost; true of a note that isn't open.
 pub(super) fn clean(n: &Notes, path: &str) -> bool {
@@ -189,20 +220,73 @@ pub(super) fn forget(w: &mut World, n: &mut Notes, path: &str) {
         n.selected = n.tab_order.first().cloned();
     }
 }
+/// Whether the owning workshop can do this while several are open.
+fn supported(n: &Notes, a: &Action) -> bool {
+    match a {
+        Action::Move(_)
+        | Action::SubmitMove(_)
+        | Action::Close
+        | Action::CloseNote(_)
+        | Action::New(_) => true,
+        Action::CreateIn(v) | Action::TrashOf(v) => n.sources.supports_active_api(v),
+        Action::Delete(key) | Action::ConfirmDelete(key) | Action::Restore(key) => {
+            sources::reference(key).is_some() && n.readable(key)
+        }
+        _ => false,
+    }
+}
+/// The form for a new note: where it goes and, with several vaults to choose
+/// from, a button for each.
+fn new_form(w: &mut World, n: &mut Notes, folder: &str, path: &str) {
+    if !n.sources.enabled {
+        if let Some(p) = panel(w, n, "New Markdown note · path on workshop") {
+            let input = prompt(w, p, "Folder/name.md");
+            prefill(w, input, path);
+            n.management.input = Some(input);
+            control(w, p, n, "Create note", Action::Create, true);
+        }
+        return;
+    }
+    let vaults = match sources::folder_vault(folder) {
+        Some(v) => vec![v],
+        None => n.sources.writable(),
+    };
+    if !vaults.iter().any(|v| n.sources.supports_active_api(v)) {
+        message(
+            w,
+            n,
+            "New notes go in a workshop's active vault, and none is available here. Show all vaults or connect a workshop.",
+        );
+        return;
+    }
+    let title = match vaults.as_slice() {
+        [one] => format!("New note in {}", n.sources.label(one)),
+        _ => "New note · choose its vault".into(),
+    };
+    if let Some(p) = panel(w, n, &title) {
+        let input = prompt(w, p, "Folder/name.md");
+        prefill(w, input, path);
+        n.management.input = Some(input);
+        let single = vaults.len() == 1;
+        for vault in vaults {
+            let label = if single {
+                "Create note".into()
+            } else {
+                format!("Create in {}", n.sources.label(&vault))
+            };
+            control(w, p, n, &label, Action::CreateIn(vault), true);
+        }
+    }
+}
 pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
     if !can_deactivate_views(w, n) || !idle(n) {
         return;
     }
-    if n.sources.enabled
-        && !matches!(
-            &a,
-            Action::Move(_) | Action::SubmitMove(_) | Action::Close | Action::CloseNote(_)
-        )
-    {
+    if n.sources.enabled && !supported(n, &a) {
         message(
             w,
             n,
-            "This workshop can't do that in this vault yet. Update the workshop to enable it.",
+            "This workshop can only do that in its active vault, and this isn't it.",
         );
         return;
     }
@@ -246,14 +330,13 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
             n.management.actions.clear();
         }
         Action::New(folder) => {
-            if let Some(p) = panel(w, n, "New Markdown note · path on workshop") {
-                let input = prompt(w, p, "Folder/name.md");
-                prefill(w, input, &folder);
-                n.management.input = Some(input);
-                control(w, p, n, "Create note", Action::Create, true);
+            let mut path = sources::folder_path(&folder);
+            if !path.is_empty() && !path.ends_with('/') {
+                path.push('/');
             }
+            new_form(w, n, &folder, &path);
         }
-        Action::Create => {
+        Action::Create | Action::CreateIn(_) => {
             let path = text_input(w, n.management.input);
             if !valid_path(&path) {
                 message(
@@ -263,11 +346,19 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
                 );
                 return;
             }
+            let path = match a {
+                Action::CreateIn(vault) => vault.key(&path),
+                _ => path,
+            };
             enqueue(n, Command::Create(path));
         }
         Action::Delete(path) => {
             if clean(n, &path) {
-                if let Some(p) = panel(w, n, &format!("Move {path} to workshop trash?")) {
+                if let Some(p) = panel(
+                    w,
+                    n,
+                    &format!("Move {} to workshop trash?", sources::path(&path)),
+                ) {
                     control(
                         w,
                         p,
@@ -301,7 +392,8 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
                 control(w, p, n, "Search", Action::Search, true);
             }
         }
-        Action::Trash => enqueue(n, Command::Trash),
+        Action::Trash => enqueue(n, Command::Trash(None)),
+        Action::TrashOf(vault) => enqueue(n, Command::Trash(Some(vault))),
         Action::Restore(path) => enqueue(n, Command::Restore(path)),
         Action::Roots => enqueue(n, Command::Roots),
         Action::Switch(id) => {
@@ -342,8 +434,24 @@ pub(super) fn path_for(title: &str) -> Option<String> {
 }
 /// Start the note asked for elsewhere, once nothing else is being asked of
 /// the vault.
-pub(super) fn create_pending(n: &mut Notes) {
-    if n.management.pending.is_none()
+pub(super) fn create_pending(w: &mut World, n: &mut Notes) {
+    if n.sources.enabled {
+        // Wait for every workshop to say which vaults it has, so the note
+        // isn't put in the first one that happens to answer.
+        if !idle(n)
+            || n.sources.pending()
+            || n.sources.writable().is_empty() && n.sources.inventory.iter().any(|s| s.connecting)
+        {
+            return;
+        }
+        let Some(title) = n.pending_create.take() else {
+            return;
+        };
+        match (n.sources.writable().as_slice(), path_for(&title)) {
+            ([only], Some(path)) => enqueue(n, Command::Create(only.key(&path))),
+            (_, path) => new_form(w, n, "", &path.unwrap_or(title)),
+        }
+    } else if n.management.pending.is_none()
         && let Some(path) = n.pending_create.take()
     {
         enqueue(n, Command::Create(path));
@@ -370,36 +478,61 @@ pub(super) async fn execute_target(
             } if requested == root
                 && matches!((sources::reference(from), sources::reference(to)), (Some((a, _)), Some((b, _))) if a == b && a.root == root) =>
                 {}
+            Command::Create(key) | Command::Delete(key) | Command::Restore(key)
+                if sources::reference(key).is_some_and(|(v, _)| v.root == root) =>
+            {
+                return in_active_root(client, c, root).await;
+            }
+            Command::Trash(Some(v)) if v.root == root => {
+                return in_active_root(client, c, root).await;
+            }
             _ => return Err("This workshop can't manage this vault yet.".into()),
         }
     }
     execute(client, c).await
 }
+/// These routes name no vault, so make sure the workshop's active one is the
+/// one meant, before asking and again before believing the answer.
+async fn in_active_root(client: &MedousaClient, c: &Command, root: &str) -> Result<Value, String> {
+    let expected = sources::active_path(client, root).await?;
+    let value = execute(client, c).await?;
+    let confirmed = match c {
+        Command::Create(_) => sources::version_matches(value["note_version"].as_str(), &expected),
+        _ => sources::active_path(client, root).await? == expected,
+    };
+    if !confirmed {
+        return Err("The workshop changed its active vault meanwhile".into());
+    }
+    Ok(value)
+}
 pub(super) async fn execute(client: &MedousaClient, c: &Command) -> Result<Value, String> {
     async fn run(client: &MedousaClient, c: &Command) -> Result<Value, medousa_sdk::SdkError> {
         let http = client.http();
         match c {
-            Command::Create(path) => client
+            Command::Create(key) => {
+                let path = sources::path(key);
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                client
+                    .vault()
+                    .create_note(&VaultWriteRequest {
+                        content: format!("# {}\n", name.trim_end_matches(".md")),
+                        path: Some(path.clone().into_owned()),
+                        auto_workshop_tags: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .and_then(|v| {
+                        serde_json::to_value(v)
+                            .map_err(|e| medousa_sdk::SdkError::Serde(e.to_string()))
+                    })
+            }
+            Command::Delete(key) => client
                 .vault()
-                .create_note(&VaultWriteRequest {
-                    path: Some(path.clone()),
-                    content: format!(
-                        "# {}\n",
-                        path.rsplit('/')
-                            .next()
-                            .unwrap_or(path)
-                            .trim_end_matches(".md")
-                    ),
-                    auto_workshop_tags: false,
-                    ..Default::default()
-                })
+                .delete_note(&sources::path(key))
                 .await
                 .and_then(|v| {
                     serde_json::to_value(v).map_err(|e| medousa_sdk::SdkError::Serde(e.to_string()))
                 }),
-            Command::Delete(path) => client.vault().delete_note(path).await.and_then(|v| {
-                serde_json::to_value(v).map_err(|e| medousa_sdk::SdkError::Serde(e.to_string()))
-            }),
             Command::Search(q) => {
                 http.get_query(
                     ops::VAULT_SEARCH_GET.path,
@@ -407,13 +540,16 @@ pub(super) async fn execute(client: &MedousaClient, c: &Command) -> Result<Value
                 )
                 .await
             }
-            Command::Trash => {
+            Command::Trash(_) => {
                 http.get_query(ops::VAULT_TRASH_GET.path, &[("limit", "100".into())])
                     .await
             }
             Command::Restore(path) => {
-                http.post(ops::VAULT_TRASH_RESTORE_POST.path, &json!({"path":path}))
-                    .await
+                http.post(
+                    ops::VAULT_TRASH_RESTORE_POST.path,
+                    &json!({"path": sources::path(path)}),
+                )
+                .await
             }
             Command::Identity | Command::Roots => http.get(ops::VAULT_ROOTS_GET.path).await,
             Command::Move { root, from, to } => client
@@ -516,7 +652,7 @@ pub(super) fn apply(
                     n.live = false;
                     open_note(w, n, to.clone());
                 }
-                n.list_page(false);
+                settle(n, Some(from), Some((to, &r.note)));
             }
             _ => message(
                 w,
@@ -524,13 +660,18 @@ pub(super) fn apply(
                 "Move not confirmed. Refresh vault contents before another attempt.",
             ),
         },
-        Command::Create(_) => match serde_json::from_value::<VaultWriteResponse>(value) {
-            Ok(r) if r.created => {
+        Command::Create(key) => match serde_json::from_value::<VaultWriteResponse>(value) {
+            Ok(r) if r.created && (!n.sources.enabled || r.note.path == sources::path(key)) => {
                 message(w, n, "Note created on workshop.");
                 n.source = true;
                 n.live = false;
-                open_note(w, n, r.note.path);
-                n.list_page(false);
+                let opened = if n.sources.enabled {
+                    key.clone()
+                } else {
+                    r.note.path.clone()
+                };
+                settle(n, None, Some((key, &r.note)));
+                open_note(w, n, opened);
             }
             _ => message(
                 w,
@@ -539,13 +680,15 @@ pub(super) fn apply(
             ),
         },
         Command::Delete(path) => {
-            if value["deleted"].as_bool() == Some(true) && value["path"].as_str() == Some(path) {
+            if value["deleted"].as_bool() == Some(true)
+                && value["path"].as_str() == Some(&*sources::path(path))
+            {
                 // Keep any draft typed after confirmation in its retained view.
                 if clean(n, path) {
                     forget(w, n, path);
                 }
                 message(w, n, "Moved to trash. Restore is available in Trash.");
-                n.list_page(false);
+                settle(n, Some(path), None);
             } else {
                 message(
                     w,
@@ -557,7 +700,7 @@ pub(super) fn apply(
         Command::Restore(_) => {
             if value["restored"].as_bool() == Some(true) {
                 message(w, n, "Restored on workshop.");
-                n.list_page(false);
+                settle(n, None, None);
             } else {
                 message(
                     w,
@@ -591,16 +734,27 @@ pub(super) fn apply(
             }
             Err(e) => message(w, n, &format!("Invalid search response: {e}")),
         },
-        Command::Trash => match serde_json::from_value::<VaultTrashListResponse>(value) {
+        Command::Trash(vault) => match serde_json::from_value::<VaultTrashListResponse>(value) {
             Ok(r) => {
-                if let Some(p) = panel(w, n, "Workshop trash · latest 100") {
+                let title = match vault {
+                    Some(v) => format!("Trash · {} · latest 100", n.sources.label(v)),
+                    None => "Workshop trash · latest 100".into(),
+                };
+                if let Some(p) = panel(w, n, &title) {
+                    if r.entries.is_empty() {
+                        caption(w, p, "Trash is empty.");
+                    }
                     for entry in r.entries {
+                        let key = match vault {
+                            Some(v) => v.key(&entry.path),
+                            None => entry.path.clone(),
+                        };
                         control(
                             w,
                             p,
                             n,
                             &format!("Restore {}", entry.path),
-                            Action::Restore(entry.path),
+                            Action::Restore(key),
                             true,
                         );
                     }

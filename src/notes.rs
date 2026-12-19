@@ -899,11 +899,7 @@ fn landing(world: &mut World, n: &mut Notes) {
         let id = next();
         let enabled = match &action {
             Action::Refresh => n.list_pending.is_none(),
-            Action::Manage(_) if n.sources.enabled => n
-                .sources
-                .folder
-                .as_ref()
-                .is_some_and(|v| n.sources.supports_active_api(v)),
+            Action::Manage(_) if n.sources.enabled => !n.sources.writable().is_empty(),
             _ => true,
         };
         visual::landing_tile(world, l.actions, id, icon, label, enabled);
@@ -1075,11 +1071,14 @@ fn render(world: &mut World, n: &mut Notes) {
     if n.truncated {
         caption(world, rows, "Showing loaded notes only.");
     }
-    if n.sources.enabled && n.sources.folder.is_some() && n.browse == Browse::Folders {
+    if let Some(vault) = &n.sources.folder
+        && n.sources.route(&vault.owner).is_some()
+        && !n.sources.supports_active_api(vault)
+    {
         caption(
             world,
             rows,
-            "This workshop can't create or delete notes in this vault. Update the workshop to enable it.",
+            "Read-only: this isn't its workshop's active vault.",
         );
     }
     if n.sources.enabled && (n.browse != Browse::Recent || n.group.is_some()) && n.sources.bounded()
@@ -1744,9 +1743,11 @@ pub(crate) fn create_titled(world: &mut World, title: &str) {
     if crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes
         && let Some(n) = world.resource_mut::<Notes>()
     {
-        if !n.sources.enabled {
-            n.pending_create = management::path_for(title);
-        }
+        n.pending_create = if n.sources.enabled {
+            Some(title.trim().to_owned()).filter(|t| !t.is_empty())
+        } else {
+            management::path_for(title)
+        };
     }
 }
 /// What the vault's own search finds for `query`, or `None` while it looks.
@@ -2128,7 +2129,14 @@ pub fn tick(world: &mut World) {
     capture(world, &mut n);
     capture_rich(world, &mut n);
     if n.pending_create.is_some() && can_deactivate_views(world, &n) {
-        management::create_pending(&mut n);
+        if n.sources.enabled
+            && crate::surfaces::effective(world) != crate::surfaces::SurfaceId::Notes
+        {
+            // Left before its vault was known; don't create it behind their back.
+            n.pending_create = None;
+        } else {
+            management::create_pending(world, &mut n);
+        }
     }
     if let Some(s) = n
         .search
