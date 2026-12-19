@@ -488,6 +488,15 @@ pub(super) fn receive(world: &mut World, summaries: Vec<SessionHistorySummary>, 
     }
     s.revision += 1;
 }
+/// Still carries the placeholder name older builds gave every new chat.
+pub(super) fn legacy_named(world: &World, session: &str) -> bool {
+    world
+        .resource::<State>()
+        .and_then(|s| s.summaries.get(session))
+        .is_some_and(|r| {
+            r.display_name.as_deref().map(str::trim) == Some(crate::backend::LEGACY_DEFAULT_NAME)
+        })
+}
 pub(super) fn action(world: &mut World, id: u64) -> bool {
     ensure(world);
     if dialog_action(world, id) {

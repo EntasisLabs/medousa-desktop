@@ -555,7 +555,10 @@ fn single_workshop_draft_needs_no_picker_and_creates_only_on_send() {
         app.world().resource::<Model>().unwrap().owner,
         "authority-a"
     );
-    assert!(rx.try_recv().is_err());
+    // Only the list's own periodic read; nothing is created before send.
+    while let Ok(r) = rx.try_recv() {
+        assert!(matches!(r.command, Command::RefreshSidebar { .. }));
+    }
     enter(&mut app);
     let create = rx.try_recv().unwrap();
     assert!(matches!(create.command, Command::New));
@@ -670,6 +673,44 @@ fn unknown_creation_refreshes_only_owner_without_replaying_or_adopting_a_session
         composer_draft(app.world()).0,
         "Keep after uncertain creation"
     );
+}
+
+#[test]
+fn sidebar_refresh_adds_chats_started_elsewhere_and_their_new_names() {
+    let (mut app, _dir, _channels) = boot();
+    let summary = |id: &str, name: Option<&str>, preview: &str, day: u32| {
+        serde_json::from_value::<medousa_types::SessionHistorySummary>(serde_json::json!({
+            "session_id": qualify("authority-a", id), "display_name": name, "preview": preview,
+            "turns": 2, "verification_runs": 0,
+            "last_timestamp": format!("2026-12-{day:02}T00:00:00Z")
+        }))
+        .unwrap()
+    };
+    let revision = workshops::sidebar_revision_fixture(app.world(), "authority-a");
+    apply_reply(
+        app.world_mut(),
+        Reply {
+            generation: u64::MAX,
+            update: Update::SidebarSnapshot {
+                revision,
+                query: String::new(),
+                summaries: vec![
+                    // Named "Today" by older builds: reads by its first line.
+                    summary("s", Some("Today"), "Fix the login redirect\nmore", 1),
+                    summary("phone", None, "Started on my phone", 2),
+                ],
+            },
+        },
+    );
+    let sessions = &app.world().resource::<Model>().unwrap().sessions;
+    let label = |id: &str| {
+        sessions
+            .iter()
+            .find(|r| r.0 == qualify("authority-a", id))
+            .map(|r| r.1.clone())
+    };
+    assert_eq!(label("s").as_deref(), Some("Fix the login redirect"));
+    assert_eq!(label("phone").as_deref(), Some("Started on my phone"));
 }
 
 #[test]

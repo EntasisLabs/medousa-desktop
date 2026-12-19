@@ -422,20 +422,7 @@ async fn sessions(
     let summaries = page.sessions;
     let rows = summaries
         .iter()
-        .cloned()
-        .map(|session| {
-            let label = session
-                .display_name
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if session.preview.is_empty() {
-                        session.session_id.clone()
-                    } else {
-                        session.preview
-                    }
-                });
-            (session.session_id, label)
-        })
+        .map(|session| (session.session_id.clone(), session_label(session)))
         .collect();
     Ok(Update::SessionsPage {
         query: query.into(),
@@ -444,6 +431,40 @@ async fn sessions(
         cursor: page.next_cursor,
         append: cursor.is_some(),
     })
+}
+
+/// The name this native app gave every new chat before the workshop could
+/// name it from its first message. Such chats read as unnamed.
+pub(crate) const LEGACY_DEFAULT_NAME: &str = "Today";
+/// A chat's name, or for an unnamed one, the start of its first line.
+pub(crate) fn session_label(session: &medousa_types::SessionHistorySummary) -> String {
+    session
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != LEGACY_DEFAULT_NAME)
+        .map(str::to_owned)
+        .or_else(|| short_title(&session.preview))
+        .unwrap_or_else(|| session.session_id.clone())
+}
+/// The first line of some text, without markdown marks, at most 48 characters:
+/// the same length the workshop uses when it names a chat.
+pub(crate) fn short_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut short: String = line.chars().take(48).collect();
+    if short.len() < line.len() {
+        short = short.trim_end().to_owned();
+        short.push('…');
+    }
+    Some(short)
 }
 
 fn discover_page(update: &Update, pages: &mpsc::UnboundedSender<Vec<(String, String)>>) {
@@ -638,7 +659,8 @@ async fn create_chat(
             catalog: Some("single".into()),
             member_profile_ids: None,
             agent_profile_id: None,
-            display_name: Some("Today".into()),
+            // Unnamed, so the workshop names it from the first message.
+            display_name: None,
         })
         .await?;
     client

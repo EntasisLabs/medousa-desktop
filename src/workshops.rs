@@ -169,6 +169,10 @@ fn read_registry() -> Result<WorkshopRegistry, String> {
     }
 }
 #[cfg(test)]
+pub(crate) fn sidebar_revision_fixture(w: &World, owner: &str) -> u64 {
+    w.resource::<Workshops>().unwrap().catalogs[owner].sidebar_revision
+}
+#[cfg(test)]
 pub(crate) fn install_fixture(
     w: &mut World,
     path: std::path::PathBuf,
@@ -1014,14 +1018,37 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
             c.history_failed = false;
             let fresh: HashMap<_, _> = summaries.iter().map(|r| (&r.session_id, r)).collect();
             let mut changed = false;
+            // Chats started elsewhere (a phone, another window) since the last
+            // read join the list, newest first, like a reload would show them.
+            let known: std::collections::HashSet<_> =
+                c.summaries.iter().map(|r| r.session_id.clone()).collect();
+            let arrived: Vec<_> = summaries
+                .iter()
+                .filter(|r| !known.contains(&r.session_id))
+                .cloned()
+                .collect();
+            changed |= !arrived.is_empty();
+            for (at, row) in arrived.into_iter().enumerate() {
+                c.rows.retain(|r| r.0 != row.session_id);
+                c.rows.insert(at, (row.session_id.clone(), crate::backend::session_label(&row)));
+                c.summaries.insert(at, row);
+            }
             for previous in &mut c.summaries {
                 if let Some(next) = fresh.get(&previous.session_id) {
                     changed |= previous.sidebar != next.sidebar
                         || previous.turns != next.turns
-                        || previous.last_timestamp != next.last_timestamp;
+                        || previous.last_timestamp != next.last_timestamp
+                        || previous.display_name != next.display_name
+                        || previous.preview != next.preview;
                     previous.sidebar.clone_from(&next.sidebar);
                     previous.turns = next.turns;
                     previous.last_timestamp = next.last_timestamp;
+                    previous.display_name.clone_from(&next.display_name);
+                    previous.preview.clone_from(&next.preview);
+                    let label = crate::backend::session_label(next);
+                    if let Some(row) = c.rows.iter_mut().find(|r| r.0 == next.session_id) {
+                        row.1 = label;
+                    }
                 } else if let Some(f) = &mut previous.sidebar {
                     changed |= f.activity.is_some()
                         || f.work_state.is_some()
@@ -1083,6 +1110,15 @@ fn persist(w: &World) {
     };
     s.preferences.save(prefs);
 }
+/// Read the chat list again on the next tick instead of waiting out the interval.
+pub(crate) fn refresh_list_soon(w: &mut World, owner: &str) {
+    if let Some(c) = w
+        .resource_mut::<Workshops>()
+        .and_then(|s| s.catalogs.get_mut(owner))
+    {
+        c.sidebar_checked = None;
+    }
+}
 pub fn tick(w: &mut World) {
     if w.resource::<Workshops>().is_none() {
         return;
@@ -1106,7 +1142,6 @@ pub fn tick(w: &mut World) {
                 || c.sidebar_pending
                 || c.sidebar_checked
                     .is_some_and(|t| t.elapsed().as_secs() < 20)
-                || !c.summaries.iter().any(|r| r.sidebar.is_some())
             {
                 continue;
             }
@@ -1117,7 +1152,7 @@ pub fn tick(w: &mut World) {
                     command: Command::RefreshSidebar {
                         revision: c.sidebar_revision,
                         query: s.query.clone(),
-                        count: c.summaries.len(),
+                        count: c.summaries.len().max(20),
                     },
                 })
                 .is_ok();

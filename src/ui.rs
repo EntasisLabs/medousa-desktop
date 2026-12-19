@@ -1405,11 +1405,21 @@ fn switch_document(world: &mut World, session: &str) -> Result<(), String> {
 // The SDK has turn streams but no session-ledger notification stream. Poll only
 // a selected, settled conversation, with one bounded read outstanding. A revision
 // fence prevents an older read from overwriting subsequent admission/live text.
+/// The workshop holds more of the user's own messages than this chat shows,
+/// so the conversation went on from another device or window.
+fn sent_elsewhere(chat: &Chat, turns: &[serde_json::Value]) -> bool {
+    let shown = chat.snapshot().map_or(0, |s| {
+        s.items
+            .iter()
+            .filter(|i| i.role == medousa_app_core::ChatItemRole::User)
+            .count()
+    });
+    turns.iter().filter(|t| t["role"] == "user").count() > shown
+}
 fn refresh_idle_chat(world: &mut World) {
     let m = world.resource_mut::<Model>().unwrap();
     if m.loading
         || m.chat.busy()
-        || m.chat.uncertain
         || (m.idle_refresh_pending && m.idle_refresh.elapsed() < std::time::Duration::from_secs(15))
         || m.idle_refresh.elapsed() < m.idle_refresh_delay
     {
@@ -2261,10 +2271,22 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             if revision != m.transcript_revision
                 || m.loading
                 || m.chat.busy()
-                || m.chat.uncertain
                 || m.chat.session() != Some(session.as_str())
             {
                 return;
+            }
+            // Unconfirmed live text stays until the workshop's history has
+            // moved past it: a message sent from another device settles it.
+            let superseded = m.chat.uncertain
+                && snapshot
+                    .as_ref()
+                    .is_some_and(|(_, turns, _)| sent_elsewhere(&m.chat, turns));
+            if m.chat.uncertain && !superseded {
+                m.idle_refresh_delay = std::time::Duration::from_secs(10);
+                return;
+            }
+            if superseded {
+                m.chat = Chat::default();
             }
             if let Some((authority, turns, active)) = snapshot {
                 let attach = active.clone();
@@ -2383,6 +2405,23 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
                 budget_request_id: None,
                 requested_rounds: None,
             });
+            // Name an old placeholder-named chat the way the workshop names a
+            // new one: from its first message. Saved, so every device sees it.
+            if chat_sidebar::legacy_named(world, &session)
+                && let Some(title) = turns
+                    .iter()
+                    .find(|t| t["role"] == "user")
+                    .and_then(|t| t["content"].as_str())
+                    .and_then(crate::backend::short_title)
+            {
+                dispatch(
+                    world,
+                    Command::Rename {
+                        session: session.clone(),
+                        title,
+                    },
+                );
+            }
             let m = world.resource_mut::<Model>().unwrap();
             if let Err(e) = m.chat.hydrate(session, authority, turns, active) {
                 m.chat.fail(e);
@@ -2409,6 +2448,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             }
         }
         Update::SettledHistory(session, authority, turns, settled_turn, active) => {
+            // A sent message names a new chat and moves it to the top.
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            crate::workshops::refresh_list_soon(world, &owner);
             let m = world.resource_mut::<Model>().unwrap();
             // A delayed reconciliation must not settle a newer attached turn.
             let current = m.chat.snapshot().and_then(|s| s.active_turn_id.as_deref());
@@ -2433,6 +2475,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             m.loading = false;
         }
         Update::Admitted(turn, prompt) => {
+            // A sent message names a new chat and moves it to the top.
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            crate::workshops::refresh_list_soon(world, &owner);
             let m = world.resource_mut::<Model>().unwrap();
             if let Err(e) = m.chat.admitted(turn, prompt) {
                 m.chat.fail(e);
@@ -3132,8 +3177,72 @@ mod tests {
         m.idle_refresh_pending = false;
         m.idle_refresh = std::time::Instant::now() - std::time::Duration::from_secs(3);
         m.chat.fail("retained fatal prose".into());
+        // Still polls, so a reply sent from another device can arrive.
         refresh_idle_chat(app.world_mut());
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(rx.try_recv().unwrap().command, Command::Refresh(..)));
+    }
+
+    #[test]
+    fn opening_a_chat_named_today_names_it_from_its_first_message() {
+        let (mut app, mut rx) = idle_fixture();
+        while rx.try_recv().is_ok() {}
+        let summary = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "display_name": "Today", "preview": "**Done.** Anything else?",
+            "turns": 2, "verification_runs": 0, "last_timestamp": "2026-11-07T00:00:01Z"
+        }))
+        .unwrap();
+        chat_sidebar::receive(app.world_mut(), vec![summary], false);
+        let generation = app.world().resource::<Model>().unwrap().generation;
+        let user = serde_json::json!({
+            "entry_id": "u1", "entry_seq": 1, "role": "user",
+            "content": "## Fix the **login** redirect after sign-in\nDetails follow",
+            "timestamp": "2026-11-07T00:00:01Z",
+            "caused_by": {"authority_id":"a", "session_id":"s", "execution_id":"t1"},
+            "content_digest": "sha256:u1", "tool_names": []
+        });
+        apply_current_reply(app.world_mut(), Reply {
+            generation,
+            update: Update::History("s".into(), "a".into(), vec![user], None),
+        });
+        let renamed = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|r| match r.command {
+            Command::Rename { session, title } => Some((session, title)),
+            _ => None,
+        });
+        assert_eq!(
+            renamed,
+            Some(("s".into(), "Fix the login redirect after sign-in".into()))
+        );
+    }
+
+    #[test]
+    fn uncertain_text_stays_until_another_device_continues_the_chat() {
+        let (mut app, _rx) = idle_fixture();
+        let generation = app.world().resource::<Model>().unwrap().generation;
+        let entry = |seq: u64, role: &str, content: &str| serde_json::json!({
+            "entry_id": format!("entry-{seq}"), "entry_seq": seq, "role": role,
+            "content": content, "timestamp": "2026-11-07T00:00:01Z",
+            "caused_by": {"authority_id":"a", "session_id":"s", "execution_id": format!("t{seq}")},
+            "content_digest": format!("sha256:{seq}"), "tool_names": []
+        });
+        let idle = |app: &mut App, turns: Vec<serde_json::Value>| {
+            let revision = app.world().resource::<Model>().unwrap().transcript_revision;
+            apply_current_reply(app.world_mut(), Reply { generation, update: Update::IdleHistory {
+                session: "s".into(), revision, snapshot: Some(("a".into(), turns, None)),
+            }});
+        };
+        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
+        app.world_mut().resource_mut::<Model>().unwrap().chat.fail("retained live prose".into());
+        // The same history doesn't replace unconfirmed text.
+        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
+        assert!(app.world().resource::<Model>().unwrap().chat.uncertain);
+        // A message sent from the phone does.
+        idle(&mut app, vec![
+            entry(1, "user", "first"), entry(2, "assistant", "first reply"),
+            entry(3, "user", "from my phone"), entry(4, "assistant", "phone reply"),
+        ]);
+        let chat = &app.world().resource::<Model>().unwrap().chat;
+        assert!(!chat.uncertain);
+        assert!(chat.snapshot().unwrap().items.iter().any(|i| i.content == "phone reply"));
     }
 
     #[test]
