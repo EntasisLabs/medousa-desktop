@@ -1,4 +1,4 @@
-use super::*;
+use super::{filters::GROUPS, *};
 use rndr_ui::menu::{MenuAt, MenuEntry, MenuItem, open_menu};
 #[derive(Clone, Copy)]
 pub(super) enum Picker {
@@ -6,22 +6,22 @@ pub(super) enum Picker {
     Group,
     Mode,
 }
-const GROUPS: &[(&str, &str)] = &[
-    ("Journal", "journal/"),
-    ("Projects", "projects/"),
-    ("Finance", "finance/"),
-    ("Inbox", "inbox/"),
-];
 fn mode_name(mode: Browse) -> &'static str {
     match mode {
         Browse::Recent => "Recent",
         Browse::Folders => "Folders",
         Browse::All => "Modified",
+        Browse::Tags => "Tags",
+        Browse::Kind => "Kind",
     }
 }
 pub(super) fn sidebar_header(w: &mut World, n: &mut Notes, header: Entity) {
     let search = n.search.unwrap();
     let row = n.search_row.unwrap();
+    if n.sources.enabled {
+        // Filters stay up while searching: results are narrowed by them too.
+        merged_crumbs(w, n);
+    }
     if n.searching {
         w.insert(header, Hidden);
         w.remove::<Hidden>(row);
@@ -48,13 +48,32 @@ pub(super) fn sidebar_header(w: &mut World, n: &mut Notes, header: Entity) {
         .iter()
         .find(|r| r.active)
         .map_or("Vault", |r| r.label.as_str());
-    let group = GROUPS
-        .iter()
-        .find(|(_, prefix)| Some(*prefix) == n.group)
-        .map_or("All notes", |(name, _)| *name);
+    let root = root.to_owned();
+    crumb_row(w, n, header, &root);
+    let spacer = w.spawn((Layout {
+        width: Size::Fill,
+        ..Layout::row()
+    },));
+    set_parent(w, spacer, header);
+    for (icon, label, action, enabled) in [
+        (
+            Icon::Plus,
+            "New note",
+            Action::Manage(management::Action::New(String::new())),
+            management::idle(n),
+        ),
+        (Icon::Search, "Filter notes", Action::SearchList, true),
+    ] {
+        let id = next();
+        visual::icon_action(w, header, id, icon, label, enabled);
+        n.actions.insert(id, action);
+    }
+}
+/// medousa-home's `vault / group / view` breadcrumb. Each crumb is a menu.
+fn crumb_row(w: &mut World, n: &mut Notes, header: Entity, vault: &str) {
     for (picker, label) in [
-        (Picker::Vault, root),
-        (Picker::Group, group),
+        (Picker::Vault, vault),
+        (Picker::Group, filters::group_name(n.group)),
         (Picker::Mode, mode_name(n.browse)),
     ] {
         let id = next();
@@ -85,24 +104,21 @@ pub(super) fn sidebar_header(w: &mut World, n: &mut Notes, header: Entity) {
         };
         n.actions.insert(id, Action::Picker(picker, h.root));
     }
-    let spacer = w.spawn((Layout {
-        width: Size::Fill,
+}
+fn merged_crumbs(w: &mut World, n: &mut Notes) {
+    let crumbs = n.crumbs.unwrap();
+    w.remove::<Hidden>(crumbs);
+    let vault = n.sources.folder.as_ref().map_or_else(
+        || "All vaults".to_owned(),
+        |v| n.sources.vault_label(v).to_owned(),
+    );
+    // Lines the first crumb up with the workshop picker's label above it.
+    let inset = w.spawn((Layout {
+        width: Size::Px(5.),
         ..Layout::row()
     },));
-    set_parent(w, spacer, header);
-    for (icon, label, action, enabled) in [
-        (
-            Icon::Plus,
-            "New note",
-            Action::Manage(management::Action::New(String::new())),
-            management::idle(n),
-        ),
-        (Icon::Search, "Filter notes", Action::SearchList, true),
-    ] {
-        let id = next();
-        visual::icon_action(w, header, id, icon, label, enabled);
-        n.actions.insert(id, action);
-    }
+    set_parent(w, inset, crumbs);
+    crumb_row(w, n, crumbs, &vault);
 }
 pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: Entity) {
     if !can_deactivate_views(w, n) {
@@ -120,6 +136,11 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
     let mut entries = vec![];
     match picker {
         Picker::Group => {
+            let notes = if n.sources.enabled {
+                n.sources.library(false, "")
+            } else {
+                n.list.clone()
+            };
             entries.push(entry(
                 "All notes",
                 Action::Group(None),
@@ -127,35 +148,53 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
                 true,
             ));
             for &(name, prefix) in GROUPS {
+                let count = notes
+                    .iter()
+                    .filter(|note| filters::in_group(Some(prefix), &sources::path(&note.path)))
+                    .count();
+                let label = match count {
+                    0 => name.to_owned(),
+                    count => format!("{name} ({count})"),
+                };
                 entries.push(entry(
-                    name,
+                    &label,
                     Action::Group(Some(prefix)),
                     Some(n.group == Some(prefix)),
                     true,
                 ));
             }
         }
-        Picker::Mode if n.sources.enabled => {
+        Picker::Vault if n.sources.enabled => {
             entries.push(entry(
-                "Recent notes",
-                Action::Browse(Browse::Recent),
-                Some(n.browse == Browse::Recent),
+                "All vaults",
+                Action::Folder(None),
+                Some(n.sources.folder.is_none()),
                 true,
             ));
-            for (vault, _) in n
-                .sources
-                .vaults()
-                .filter(|(v, _)| n.sources.scope.as_ref().is_none_or(|o| o == &v.owner))
-                .take(200)
-            {
+            for (vault, _) in n.sources.scoped_vaults().take(200) {
                 let label = n.sources.label(&vault);
                 let selected = n.sources.folder.as_ref() == Some(&vault);
-                entries.push(entry(&label, Action::Folder(vault), Some(selected), true));
+                entries.push(entry(
+                    &label,
+                    Action::Folder(Some(vault)),
+                    Some(selected),
+                    true,
+                ));
             }
             entries.push(entry("Refresh", Action::Refresh, None, true));
         }
         Picker::Mode => {
-            for mode in [Browse::Recent, Browse::Folders, Browse::All] {
+            for mode in [
+                Browse::Recent,
+                Browse::Folders,
+                Browse::Tags,
+                Browse::Kind,
+                Browse::All,
+            ] {
+                // Across workshops Recent is already newest first.
+                if n.sources.enabled && mode == Browse::All {
+                    continue;
+                }
                 entries.push(entry(
                     mode_name(mode),
                     Action::Browse(mode),
@@ -217,15 +256,11 @@ fn merged_header(w: &mut World, n: &mut Notes, header: Entity) {
     let id = next();
     let anchor = shared::scope_button(w, header, id, scope);
     n.actions.insert(id, Action::ScopeMenu(anchor));
-    icon_button(
-        w,
-        header,
-        n,
-        Icon::Folder,
-        "Choose vault folders",
-        |anchor| Action::Picker(Picker::Mode, anchor),
-        true,
-    );
+    let spacer = w.spawn((Layout {
+        width: Size::Fill,
+        ..Layout::row()
+    },));
+    set_parent(w, spacer, header);
     let id = next();
     visual::icon_action(w, header, id, Icon::Search, "Search notes", true);
     n.actions.insert(id, Action::SearchList);
@@ -244,7 +279,7 @@ pub(super) fn scope_menu(w: &mut World, n: &Notes, anchor: Entity) {
     );
     crate::menus::open_below(w, anchor, menu);
 }
-fn pick_scope(w: &mut World, scope: Option<String>) {
+pub(super) fn pick_scope(w: &mut World, scope: Option<String>) {
     let Some(n) = w.resource_mut::<Notes>() else {
         return;
     };
@@ -263,9 +298,6 @@ fn pick_scope(w: &mut World, scope: Option<String>) {
         .is_some_and(|v| n.sources.scope.as_ref().is_some_and(|o| o != &v.owner))
     {
         n.sources.folder = None;
-        n.browse = Browse::Recent;
-        n.group = None;
-        n.expanded.clear();
     }
     n.redraw = true;
 }
@@ -283,15 +315,13 @@ fn retry(w: &mut World) {
         sources::refresh(n, false);
     }
 }
-pub(super) fn select_folder(_w: &mut World, n: &mut Notes, vault: Vault) {
-    if !n.sources.vaults().any(|(v, _)| v == vault)
-        || n.sources.scope.as_ref().is_some_and(|o| o != &vault.owner)
+/// Narrow to one vault, or show them all. The group and view stay put.
+pub(super) fn select_folder(n: &mut Notes, vault: Option<Vault>) {
+    if let Some(vault) = &vault
+        && !n.sources.scoped_vaults().any(|(v, _)| &v == vault)
     {
         return;
     }
-    n.sources.folder = Some(vault);
-    n.browse = Browse::Folders;
-    n.group = None;
-    n.expanded.clear();
+    n.sources.folder = vault;
     n.redraw = true;
 }

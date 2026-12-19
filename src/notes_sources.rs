@@ -31,6 +31,36 @@ pub(super) fn path(key: &str) -> std::borrow::Cow<'_, str> {
     reference(key).map_or_else(|| key.into(), |(_, path)| path.into())
 }
 
+// Folder rows span vaults, so their disclosure is keyed by vault too.
+const FOLDER: &str = "note-folder:v1:";
+pub(super) fn folder_key(vault: Option<&Vault>, path: &str) -> String {
+    vault.map_or_else(
+        || path.into(),
+        |v| {
+            let key = serde_json::to_string(&(&v.owner, &v.root, path)).unwrap();
+            format!("{FOLDER}{key}")
+        },
+    )
+}
+/// The folder's path inside its vault; empty for the vault's own row.
+pub(super) fn folder_path(key: &str) -> String {
+    key.strip_prefix(FOLDER)
+        .and_then(|k| serde_json::from_str::<(String, String, String)>(k).ok())
+        .map_or_else(|| key.into(), |(_, _, path)| path)
+}
+pub(super) fn vault_folder(key: &str) -> bool {
+    key.starts_with(FOLDER) && folder_path(key).is_empty()
+}
+/// The folder row a note hangs from, by key.
+pub(super) fn parent_folder(note: &str) -> String {
+    let vault = reference(note).map(|(v, _)| v);
+    let path = path(note);
+    folder_key(
+        vault.as_ref(),
+        path.rsplit_once('/').map_or("", |(parent, _)| parent),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
     pub owner: String,
@@ -45,10 +75,14 @@ pub(super) struct Catalog {
     pub errors: HashMap<String, String>,
 }
 
+/// The most notes a workshop returns for one vault.
+const LIMIT: usize = 100;
+
 #[derive(Default)]
 pub(super) struct Sources {
     pub enabled: bool,
     pub scope: Option<String>,
+    /// The one vault to show, in every view.
     pub folder: Option<Vault>,
     pub inventory: Vec<BrowseSource>,
     catalogs: HashMap<String, Catalog>,
@@ -64,11 +98,32 @@ impl Sources {
             ..Self::default()
         }
     }
-    pub fn folder_bounded(&self, v: &Vault) -> bool {
-        self.catalogs
-            .get(&v.owner)
-            .and_then(|c| c.notes.get(&v.root))
-            .is_some_and(|n| n.len() >= 100)
+    /// Whether a shown vault may hold more notes than its workshop returned.
+    pub fn bounded(&self) -> bool {
+        self.shown_vaults().any(|v| {
+            self.catalogs
+                .get(&v.owner)
+                .and_then(|c| c.notes.get(&v.root))
+                .is_some_and(|n| n.len() >= LIMIT)
+        })
+    }
+    /// Vaults the workshop scope allows, whether or not one is picked.
+    pub fn scoped_vaults(&self) -> impl Iterator<Item = (Vault, &VaultRootView)> {
+        self.vaults()
+            .filter(|(v, _)| self.scope.as_ref().is_none_or(|o| o == &v.owner))
+    }
+    pub fn shown_vaults(&self) -> impl Iterator<Item = Vault> {
+        self.scoped_vaults()
+            .map(|(v, _)| v)
+            .filter(|v| self.folder.as_ref().is_none_or(|f| f == v))
+    }
+    /// The sidebar's notes: `rows`, narrowed to the picked vault.
+    pub fn library(&self, folders: bool, query: &str) -> Vec<VaultNoteSummary> {
+        let mut rows = self.rows(folders, query);
+        if let Some(vault) = &self.folder {
+            rows.retain(|r| reference(&r.path).is_some_and(|(v, _)| &v == vault));
+        }
+        rows
     }
 
     pub fn target(&self, owner: &str, root: Option<String>) -> Target {
@@ -111,14 +166,16 @@ impl Sources {
             .find(|s| s.owner.as_deref() == Some(owner))
             .map_or(owner, |s| s.label.as_str())
     }
+    pub fn vault_label<'a>(&'a self, vault: &'a Vault) -> &'a str {
+        self.roots(&vault.owner)
+            .and_then(|r| r.roots.iter().find(|r| r.id == vault.root))
+            .map_or(vault.root.as_str(), |r| r.label.as_str())
+    }
     pub fn label(&self, vault: &Vault) -> String {
-        let root = self
-            .roots(&vault.owner)
-            .and_then(|r| r.roots.iter().find(|r| r.id == vault.root));
         format!(
             "{} · {}",
             self.workshop_label(&vault.owner),
-            root.map_or(vault.root.as_str(), |r| r.label.as_str())
+            self.vault_label(vault)
         )
     }
     pub fn supports_active_api(&self, vault: &Vault) -> bool {
@@ -198,7 +255,7 @@ impl Sources {
                     owner: owner.clone(),
                     root: root.clone(),
                 };
-                if folders && self.folder.as_ref() != Some(&vault) {
+                if folders && self.folder.as_ref().is_some_and(|f| f != &vault) {
                     continue;
                 }
                 for note in notes {
@@ -276,7 +333,7 @@ pub(super) async fn catalog(client: &MedousaClient, query: &str) -> Result<Catal
             .search(&VaultSearchQuery {
                 root_id: Some(root.clone()),
                 q: (!query.is_empty()).then(|| query.to_owned()),
-                limit: Some(100),
+                limit: Some(LIMIT),
                 ..Default::default()
             })
             .await;

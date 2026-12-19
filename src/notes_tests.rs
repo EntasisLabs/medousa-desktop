@@ -2307,7 +2307,7 @@ mod workshops_notes {
                 Response::Loaded(response("folder/same.md", "Original", Some("version"))),
             );
             edit(w, &key, "Unsaved draft");
-            click(w, Action::Folder(folder.clone()));
+            click(w, Action::Folder(Some(folder.clone())));
             click(w, Action::Save);
             auxiliary::dispatch(w);
             let save = command(&mut f.b);
@@ -2393,6 +2393,164 @@ mod workshops_notes {
                 .any(|r| r.secondary.contains("Studio · Archive"))
         );
     }
+    fn labels(n: &mut Notes) -> Vec<String> {
+        let (nodes, _) = library_model(n);
+        nodes.into_iter().map(|node| node.label).collect()
+    }
+    /// Studio has Personal and Archive; Laptop has its own Personal.
+    fn mixed() -> Fixture {
+        let mut f = Fixture::new();
+        let w = f.app.world_mut();
+        click(w, Action::Refresh);
+        auxiliary::dispatch(w);
+        let note = |path: &str, title: &str, kind: &str, tags: &[&str]| {
+            serde_json::from_value::<VaultNoteSummary>(json!({
+                "path": path, "title": title, "kind": kind, "tags": tags,
+                "modified_at_utc": DATE,
+            }))
+            .unwrap()
+        };
+        let mut studio = catalog(&[("Personal", "", DATE), ("Archive", "", DATE)]);
+        studio.notes = HashMap::from([
+            (
+                "Personal".into(),
+                vec![
+                    note("journal/monday.md", "Monday", "", &["Home", "medousa"]),
+                    note("projects/app/plan.md", "Plan", "project", &["work", "home"]),
+                ],
+            ),
+            (
+                "Archive".into(),
+                vec![note("old.md", "Old", "note", &["work"])],
+            ),
+        ]);
+        let mut laptop = catalog(&[("Personal", "", DATE)]);
+        laptop.notes = HashMap::from([(
+            "Personal".into(),
+            vec![note("projects/app/trip.md", "Trip", "projects", &[])],
+        )]);
+        let (a, b) = (command(&mut f.a), command(&mut f.b));
+        reply(w, a, Response::Catalog(studio));
+        reply(w, b, Response::Catalog(laptop));
+        f
+    }
+    #[test]
+    fn kinds_and_tags_collect_notes_across_workshops() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        click(w, Action::Browse(Browse::Kind));
+        let n = w.resource_mut::<Notes>().unwrap();
+        let (nodes, expanded) = library_model(n);
+        assert_eq!(
+            nodes.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(),
+            ["Daily", "Monday", "Project", "Plan", "Trip", "Note", "Old"]
+        );
+        assert_eq!(nodes[2].badge, "2");
+        assert_eq!(nodes[4].parent, Some(nodes[2].id));
+        assert_eq!(expanded.len(), 3);
+        click(w, Action::Browse(Browse::Tags));
+        let n = w.resource_mut::<Notes>().unwrap();
+        let (nodes, expanded) = library_model(n);
+        // One heading per tag whatever its case, Medousa's own tags last.
+        assert_eq!(
+            nodes.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(),
+            [
+                "#Home", "Monday", "Plan", "#work", "Old", "Plan", "#medousa", "Monday"
+            ]
+        );
+        assert!(expanded.is_empty());
+        let ids: std::collections::HashSet<_> = nodes.iter().map(|v| v.id).collect();
+        assert_eq!(ids.len(), nodes.len());
+    }
+    #[test]
+    fn workshop_vault_group_and_view_filters_combine() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        click(w, Action::Group(Some("projects/")));
+        click(w, Action::Browse(Browse::Kind));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert_eq!(labels(n), ["Project", "Plan", "Trip"]);
+        click(w, Action::Folder(Some(vault("a", "Personal"))));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert_eq!(labels(n), ["Project", "Plan"]);
+        click(w, Action::Browse(Browse::Recent));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert_eq!(labels(n), ["Plan"]);
+        assert_eq!(n.sources.folder, Some(vault("a", "Personal")));
+        click(w, Action::Group(Some("//other")));
+        click(w, Action::Folder(None));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert_eq!(labels(n), ["Old"]);
+        // Search results answer to the same filters.
+        click(w, Action::Folder(Some(vault("b", "Personal"))));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert!(labels(n).is_empty());
+        assert_eq!(library_empty_text(n, false), "No matching notes");
+        // Filters narrow the sidebar only, not the command center.
+        assert_eq!(recent_notes(w).len(), 4);
+    }
+    #[test]
+    fn folders_of_every_vault_stay_apart_and_fold_separately() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        click(w, Action::Browse(Browse::Folders));
+        let n = w.resource_mut::<Notes>().unwrap();
+        let (nodes, expanded) = library_model(n);
+        let roots: Vec<_> = nodes.iter().filter(|v| v.parent.is_none()).collect();
+        assert_eq!(
+            roots.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(),
+            ["Studio · Personal", "Studio · Archive", "Laptop · Personal"]
+        );
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(nodes.iter().filter(|v| v.label == "app").count(), 2);
+        // Opening a note reveals it in its own vault alone.
+        let key = vault("b", "Personal").key("projects/app/trip.md");
+        click(w, Action::Open(key));
+        let n = w.resource_mut::<Notes>().unwrap();
+        let (_, expanded) = library_model(n);
+        assert_eq!(expanded.len(), 5);
+        // One vault needs no row of its own.
+        click(w, Action::Folder(Some(vault("b", "Personal"))));
+        let n = w.resource_mut::<Notes>().unwrap();
+        let (nodes, _) = library_model(n);
+        assert_eq!(nodes[0].label, "projects");
+        assert!(nodes[0].parent.is_none());
+        assert_eq!(nodes.len(), 3);
+    }
+    #[test]
+    fn an_open_note_leaves_closed_tags_closed() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        click(
+            w,
+            Action::Open(vault("a", "Personal").key("projects/app/plan.md")),
+        );
+        click(w, Action::Browse(Browse::Tags));
+        let n = w.resource::<Notes>().unwrap();
+        let tree = n.tree.unwrap();
+        assert_eq!(tree.visible_count(w), 3);
+        assert_eq!(tree.selected(w), None);
+        let n = w.resource_mut::<Notes>().unwrap();
+        filters::set_open(n, "group:tag:work".into(), true);
+        n.redraw = true;
+        tick(w);
+        let n = w.resource::<Notes>().unwrap();
+        assert_eq!(tree.visible_count(w), 5);
+        let row = tree.selected(w).unwrap();
+        assert!(n.tree_paths[&row].contains("plan.md"));
+    }
+    #[test]
+    fn picking_another_workshop_keeps_group_and_view() {
+        let mut f = mixed();
+        let w = f.app.world_mut();
+        click(w, Action::Folder(Some(vault("a", "Archive"))));
+        click(w, Action::Group(Some("projects/")));
+        click(w, Action::Browse(Browse::Kind));
+        sidebar::pick_scope(w, Some("b".into()));
+        let n = w.resource_mut::<Notes>().unwrap();
+        assert!(n.sources.folder.is_none());
+        assert_eq!(labels(n), ["Project", "Trip"]);
+    }
     #[test]
     fn folder_selection_and_saved_workspace_reference_do_not_rebind_editor() {
         let mut f = Fixture::new();
@@ -2408,7 +2566,7 @@ mod workshops_notes {
         auxiliary::dispatch(w);
         let read = command(&mut f.b);
         assert_eq!(read.target(), Some(("b", Some(22))));
-        click(w, Action::Folder(vault("a", "Archive")));
+        click(w, Action::Folder(Some(vault("a", "Archive"))));
         reply(
             w,
             read,
@@ -2529,7 +2687,7 @@ mod workshops_notes {
     #[test]
     #[ignore = "Offscreen Notes workspace acceptance"]
     fn notes_workshop_visual_smoke() {
-        let mut f = Fixture::new();
+        let mut f = mixed();
         let w = f.app.world_mut();
         w.insert_resource(rndr_ui::InteractionMotion::snap());
         w.insert_resource(
@@ -2544,15 +2702,15 @@ mod workshops_notes {
         );
         click(
             w,
-            Action::Open(vault("a", "Personal").key("folder/same.md")),
+            Action::Open(vault("a", "Personal").key("projects/app/plan.md")),
         );
         auxiliary::dispatch(w);
         reply(
             w,
             command(&mut f.a),
             Response::Loaded(response(
-                "folder/same.md",
-                "# Studio notes\n\nA stored Markdown note.",
+                "projects/app/plan.md",
+                "# Plan\n\nA stored Markdown note.",
                 Some("version"),
             )),
         );
@@ -2580,6 +2738,25 @@ mod workshops_notes {
             .unwrap();
         };
         shoot(&mut f.app, "notes-workshops.png");
+        for (mode, name) in [
+            (Browse::Folders, "notes-folders.png"),
+            (Browse::Tags, "notes-tags.png"),
+            (Browse::Kind, "notes-kind.png"),
+        ] {
+            click(f.app.world_mut(), Action::Browse(mode));
+            shoot(&mut f.app, name);
+        }
+        let w = f.app.world_mut();
+        let group = w
+            .resource::<Notes>()
+            .unwrap()
+            .actions
+            .values()
+            .find(|a| matches!(a, Action::Picker(Picker::Group, _)))
+            .unwrap()
+            .clone();
+        click(w, group);
+        shoot(&mut f.app, "notes-groups.png");
         let w = f.app.world_mut();
         let warning = w
             .resource::<Notes>()

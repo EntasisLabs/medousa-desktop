@@ -82,7 +82,7 @@ enum Action {
     Refresh,
     ScopeMenu(Entity),
     Availability(Entity),
-    Folder(Vault),
+    Folder(Option<Vault>),
     More,
     Open(String),
     Save,
@@ -106,9 +106,13 @@ enum Browse {
     Folders,
     #[default]
     Recent,
+    Tags,
+    Kind,
 }
 #[path = "notes_menus.rs"]
 mod context;
+#[path = "notes_filters.rs"]
+mod filters;
 #[path = "notes_sidebar.rs"]
 mod sidebar;
 use sidebar::{Picker, open_picker, sidebar_header};
@@ -139,6 +143,8 @@ struct Notes {
     searching: bool,
     search_row: Option<Entity>,
     header: Option<Entity>,
+    /// Vault, group and view, under the workshop picker.
+    crumbs: Option<Entity>,
     recent: Vec<String>,
     status: Option<Entity>,
     live: bool,
@@ -397,6 +403,19 @@ pub fn mount(world: &mut World, parent: Entity) {
         },
     );
 
+    let crumbs = world.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            justify: Justify::Start,
+        },
+        Hidden,
+    ));
+    set_parent(world, crumbs, sidebar);
     let manager = column(world, sidebar, Size::Fill, Size::Hug);
     world.insert(manager, Hidden);
     let library = column(world, sidebar, Size::Fill, Size::Fill);
@@ -460,6 +479,7 @@ pub fn mount(world: &mut World, parent: Entity) {
         search: Some(search),
         rows: Some(rows),
         header: Some(header),
+        crumbs: Some(crumbs),
         search_row: Some(search_row),
         library: Some(library),
         core: VaultBufferCore::new("connected-workshop"),
@@ -661,64 +681,58 @@ fn sync_document(world: &mut World, n: &Notes, path: &str) {
 }
 // RNDR VirtualTree owns realization, scrolling, keyboard/typeahead and a11y.
 fn library_model(n: &mut Notes) -> (Vec<TreeNode>, Vec<NodeId>) {
-    let mut folders = std::collections::BTreeSet::new();
-    let mut matches = Vec::new();
     let query = n.filter.to_lowercase();
     // Daemon paths are identity. Defensively deduplicate before mounting the
     // shared tree, including malformed/repeated pages or fixture input.
     let mut seen = std::collections::HashSet::new();
     let items = if n.sources.enabled {
-        n.sources.rows(n.browse == Browse::Folders, n.filter.trim())
+        n.sources
+            .library(n.browse == Browse::Folders, n.filter.trim())
     } else {
         n.list.clone()
     };
-    for item in &items {
-        let path = sources::path(&item.path);
-        if n.group.is_some_and(|group| !path.starts_with(group)) || !seen.insert(item.path.clone())
-        {
-            continue;
-        }
-        if (!n.sources.enabled || n.browse == Browse::Folders)
-            && !format!("{} {}", item.title, path)
-                .to_lowercase()
-                .contains(&query)
-        {
-            continue;
-        }
-        let mut parent = String::new();
-        let segments: Vec<_> = path.split('/').collect();
-        for segment in segments.iter().take(if n.browse == Browse::Folders {
-            segments.len().saturating_sub(1)
-        } else {
-            0
-        }) {
-            if !parent.is_empty() {
-                parent.push('/');
-            }
-            parent.push_str(segment);
-            folders.insert(parent.clone());
-        }
-        matches.push(item.clone());
-    }
+    let mut matches: Vec<_> = items
+        .into_iter()
+        .filter(|item| {
+            let path = sources::path(&item.path);
+            filters::in_group(n.group, &path)
+                && seen.insert(item.path.clone())
+                && (n.sources.enabled && n.browse != Browse::Folders
+                    || format!("{} {}", item.title, path)
+                        .to_lowercase()
+                        .contains(&query))
+        })
+        .collect();
     let mut nodes = Vec::new();
     let mut expanded = Vec::new();
-    for folder in folders {
-        let id = *n
-            .tree_ids
-            .entry(format!("folder:{folder}"))
-            .or_insert_with(|| NodeId(next()));
-        let mut node =
-            TreeNode::new(id.0, folder.rsplit('/').next().unwrap_or(&folder)).expandable(true);
-        if let Some((parent, _)) = folder.rsplit_once('/') {
-            node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
-        }
-        if !query.is_empty() || n.expanded.contains(&folder) {
-            expanded.push(id);
-        }
-        nodes.push(node);
-    }
     n.tree_paths.clear();
-    if n.browse == Browse::Recent && n.sources.enabled {
+    if matches!(n.browse, Browse::Tags | Browse::Kind) {
+        for section in filters::sections(n.browse, &matches) {
+            let key = format!("group:{}", section.key);
+            let id = tree_id(n, key.clone());
+            if !query.is_empty() || filters::is_open(n, &key) {
+                expanded.push(id);
+            }
+            nodes.push(
+                TreeNode::new(id.0, section.label)
+                    .expandable(true)
+                    .badge(section.notes.len().to_string()),
+            );
+            for item in section.notes {
+                // A note sits under each of its tags, so its row is per tag.
+                let row = tree_id(n, format!("{key}:{}", item.path));
+                let mut node = note_node(n, &item, row);
+                node.parent = Some(id);
+                n.tree_paths.insert(row, item.path);
+                nodes.push(node);
+            }
+        }
+        return (nodes, expanded);
+    }
+    if n.browse == Browse::Folders {
+        folder_nodes(n, &matches, &mut nodes, &mut expanded);
+        matches.sort_by(|a, b| sources::path(&a.path).cmp(&sources::path(&b.path)));
+    } else if n.browse == Browse::Recent && n.sources.enabled {
         matches.truncate(40);
     } else if n.browse == Browse::Recent {
         // Svelte vaultBrowseController::recentNotesList: visited first, then
@@ -731,63 +745,120 @@ fn library_model(n: &mut Notes) -> (Vec<TreeNode>, Vec<NodeId>) {
                 .then_with(|| a.path.cmp(&b.path))
         });
         matches.truncate(40);
-    } else if n.browse == Browse::All {
+    } else {
         matches.sort_by(|a, b| {
             b.modified_at_utc
                 .cmp(&a.modified_at_utc)
                 .then_with(|| a.path.cmp(&b.path))
         });
-    } else {
-        matches.sort_by(|a, b| sources::path(&a.path).cmp(&sources::path(&b.path)));
     }
-    let now = chrono::Utc::now();
+    let mounted: std::collections::HashSet<_> = nodes.iter().map(|node| node.id).collect();
     for item in matches {
-        let path = sources::path(&item.path);
-        let id = *n
-            .tree_ids
-            .entry(format!("note:{}", item.path))
-            .or_insert_with(|| NodeId(next()));
-        let mut node = TreeNode::new(
-            id.0,
-            if item.title.is_empty() {
-                path.rsplit('/').next().unwrap_or(&path).to_owned()
-            } else {
-                item.title.clone()
-            },
-        );
+        let id = tree_id(n, format!("note:{}", item.path));
+        let mut node = note_node(n, &item, id);
         if n.browse == Browse::Folders {
-            if let Some((parent, _)) = path.rsplit_once('/') {
-                node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
-            }
-        }
-        if n.core.get(&item.path).is_some_and(|b| b.dirty) {
-            node.badge = "●".into();
-        }
-        if n.browse == Browse::Folders {
-            node.secondary = path.into_owned();
-        } else {
-            let age = now - item.modified_at_utc;
-            node.secondary = match age.num_minutes() {
-                0 => "now".into(),
-                m @ 1..=59 => format!("{m}m ago"),
-                60..=1439 => format!("{}h ago", age.num_hours()),
-                1440..=10079 => format!("{}d ago", age.num_days()),
-                _ => item.modified_at_utc.format("%b %-d").to_string(),
-            };
-            node.secondary.push_str(" · ");
-            let context = n.context(&item.path);
-            node.secondary.push_str(if !context.is_empty() {
-                &context
-            } else if item.kind.trim().is_empty() {
-                "Note"
-            } else {
-                item.kind.trim()
-            });
+            let parent = sources::parent_folder(&item.path);
+            // Only a folder mounted this time can be a parent: the vault's own
+            // row is left out when there is just one vault to show.
+            node.parent = n
+                .tree_ids
+                .get(&format!("folder:{parent}"))
+                .copied()
+                .filter(|id| mounted.contains(id));
         }
         n.tree_paths.insert(id, item.path);
         nodes.push(node);
     }
     (nodes, expanded)
+}
+fn tree_id(n: &mut Notes, key: String) -> NodeId {
+    *n.tree_ids.entry(key).or_insert_with(|| NodeId(next()))
+}
+/// The folders holding `notes`, under a row per vault when there are several.
+fn folder_nodes(
+    n: &mut Notes,
+    notes: &[VaultNoteSummary],
+    nodes: &mut Vec<TreeNode>,
+    expanded: &mut Vec<NodeId>,
+) {
+    let searching = !n.filter.is_empty();
+    let vaults: Vec<_> = n.sources.shown_vaults().collect();
+    // Vaults keep the order their workshops are listed in; folders sort by path.
+    let mut folders = std::collections::BTreeSet::new();
+    for note in notes {
+        let vault = sources::reference(&note.path).map(|(v, _)| v);
+        let order = vaults.iter().position(|v| Some(v) == vault.as_ref());
+        let path = sources::path(&note.path);
+        if vaults.len() > 1 {
+            folders.insert((order, String::new()));
+        }
+        for (end, _) in path.match_indices('/') {
+            folders.insert((order, path[..end].to_owned()));
+        }
+    }
+    for (order, path) in folders {
+        let vault = order.map(|i| &vaults[i]);
+        let key = sources::folder_key(vault, &path);
+        let id = tree_id(n, format!("folder:{key}"));
+        let label = match vault {
+            Some(vault) if path.is_empty() => n.sources.label(vault),
+            _ => path.rsplit('/').next().unwrap_or(&path).to_owned(),
+        };
+        let mut node = TreeNode::new(id.0, label).expandable(true);
+        let parent = match path.rsplit_once('/') {
+            Some((parent, _)) => Some(parent),
+            None => (vaults.len() > 1 && !path.is_empty()).then_some(""),
+        };
+        if let Some(parent) = parent {
+            let parent = sources::folder_key(vault, parent);
+            node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
+        }
+        if searching || filters::is_open(n, &key) {
+            expanded.push(id);
+        }
+        nodes.push(node);
+    }
+}
+fn note_node(n: &Notes, item: &VaultNoteSummary, id: NodeId) -> TreeNode {
+    let path = sources::path(&item.path);
+    let mut node = TreeNode::new(
+        id.0,
+        if item.title.is_empty() {
+            path.rsplit('/').next().unwrap_or(&path).to_owned()
+        } else {
+            item.title.clone()
+        },
+    );
+    if n.core.get(&item.path).is_some_and(|b| b.dirty) {
+        node.badge = "●".into();
+    }
+    if n.browse == Browse::Folders {
+        node.secondary = path.into_owned();
+        return node;
+    }
+    let age = chrono::Utc::now() - item.modified_at_utc;
+    node.secondary = match age.num_minutes() {
+        0 => "now".into(),
+        m @ 1..=59 => format!("{m}m ago"),
+        60..=1439 => format!("{}h ago", age.num_hours()),
+        1440..=10079 => format!("{}d ago", age.num_days()),
+        _ => item.modified_at_utc.format("%b %-d").to_string(),
+    };
+    // Where it lives, until one vault is picked; then what it is.
+    let context = match n.sources.folder {
+        Some(_) => String::new(),
+        None => n.context(&item.path),
+    };
+    let detail = if !context.is_empty() {
+        context
+    } else if n.browse == Browse::Kind {
+        return node;
+    } else {
+        filters::kind(&path, &item.kind).into()
+    };
+    node.secondary.push_str(" · ");
+    node.secondary.push_str(&detail);
+    node
 }
 /// No note open: write something new, or pick up where you left off.
 fn landing(world: &mut World, n: &mut Notes) {
@@ -833,7 +904,6 @@ fn landing(world: &mut World, n: &mut Notes) {
                 .folder
                 .as_ref()
                 .is_some_and(|v| n.sources.supports_active_api(v)),
-            Action::Browse(Browse::Folders) if n.sources.enabled => n.sources.folder.is_some(),
             _ => true,
         };
         visual::landing_tile(world, l.actions, id, icon, label, enabled);
@@ -895,9 +965,11 @@ fn landing(world: &mut World, n: &mut Notes) {
 }
 /// What the notes library says when it has no rows to show.
 fn library_empty_text(n: &Notes, loading: bool) -> &'static str {
-    let filtered = !n.filter.trim().is_empty();
+    let filtered = !n.filter.trim().is_empty() || n.group.is_some() || n.sources.folder.is_some();
     if loading {
         "Loading notes…"
+    } else if n.browse == Browse::Tags && (n.sources.enabled || !n.list.is_empty()) {
+        "No tagged notes here"
     } else if n.sources.enabled {
         if filtered { "No matching notes" } else { "No notes yet" }
     } else if n.list.is_empty() && !n.list_error.is_empty() {
@@ -920,7 +992,8 @@ fn render(world: &mut World, n: &mut Notes) {
     let formatting = n.formatting.unwrap();
     let status = n.status.unwrap();
     let header = n.header.unwrap();
-    for parent in [header, rows, toolbar, notice, formatting, status] {
+    let crumbs = n.crumbs.unwrap();
+    for parent in [header, crumbs, rows, toolbar, notice, formatting, status] {
         for c in children_of(world, parent) {
             despawn(world, c);
         }
@@ -962,12 +1035,29 @@ fn render(world: &mut World, n: &mut Notes) {
             layout.width = Size::Fill;
             layout.height = Size::Fill;
         }
+        // Selecting a row opens the headings above it, so a note under a closed
+        // tag or kind stays unmarked rather than forcing that heading open.
+        let closed: std::collections::HashSet<_> = nodes
+            .iter()
+            .filter(|node| {
+                matches!(n.browse, Browse::Tags | Browse::Kind)
+                    && node.parent.is_some_and(|p| !expanded.contains(&p))
+            })
+            .map(|node| node.id)
+            .collect();
+        // A note listed under several tags has several rows; keep the one picked.
+        let shown = handle.selected(world);
         let selected = n.selected.as_ref().and_then(|path| {
-            n.tree_paths
-                .iter()
-                .find_map(|(id, p)| (p == path).then_some(*id))
+            let marks = |id: &NodeId| n.tree_paths.get(id) == Some(path) && !closed.contains(id);
+            shown.filter(marks).or_else(|| {
+                n.tree_paths
+                    .keys()
+                    .copied()
+                    .filter(marks)
+                    .min_by_key(|id| id.0)
+            })
         });
-        if handle.selected(world) != selected {
+        if shown != selected {
             let _ = handle.select(world, selected);
         }
         n.tree = Some(handle);
@@ -985,26 +1075,16 @@ fn render(world: &mut World, n: &mut Notes) {
     if n.truncated {
         caption(world, rows, "Showing loaded notes only.");
     }
-    if n.sources.enabled
-        && let Some(vault) = n
-            .sources
-            .folder
-            .as_ref()
-            .filter(|_| n.browse == Browse::Folders)
-    {
-        caption(
-            world,
-            rows,
-            &format!("Folders · {}", n.sources.label(vault)),
-        );
+    if n.sources.enabled && n.sources.folder.is_some() && n.browse == Browse::Folders {
         caption(
             world,
             rows,
             "This workshop can't create or delete notes in this vault. Update the workshop to enable it.",
         );
-        if n.sources.folder_bounded(vault) {
-            caption(world, rows, "Showing up to 100 recent notes in this vault.");
-        }
+    }
+    if n.sources.enabled && (n.browse != Browse::Recent || n.group.is_some()) && n.sources.bounded()
+    {
+        caption(world, rows, "Covers the 100 newest notes in each vault.");
     }
     if n.live && n.selected.is_some() {
         world.remove::<Hidden>(formatting);
@@ -1798,15 +1878,13 @@ fn open_note(world: &mut World, n: &mut Notes, path: String) {
         if n.selected.as_ref() != Some(&path) {
             // Match VaultTreeNode's one-shot reveal: explicit note navigation
             // opens ancestors, but later user collapse stays authoritative.
+            let vault = sources::reference(&path).map(|(v, _)| v);
             let local = sources::path(&path);
-            let mut ancestor = local.as_ref();
-            while let Some((parent, _)) = ancestor.rsplit_once('/').filter(|_| {
-                !n.sources.enabled
-                    || sources::reference(&path)
-                        .is_some_and(|(v, _)| n.sources.folder.as_ref() == Some(&v))
-            }) {
-                n.expanded.insert(parent.to_owned());
-                ancestor = parent;
+            for (end, _) in local.match_indices('/') {
+                filters::set_open(n, sources::folder_key(vault.as_ref(), &local[..end]), true);
+            }
+            if vault.is_some() {
+                filters::set_open(n, sources::folder_key(vault.as_ref(), ""), true);
             }
             let old_editors: Vec<_> = n
                 .views
@@ -1997,16 +2075,10 @@ pub fn tick(world: &mut World) {
                 }
             }
             TreeEventKind::Expanded(id, open) if n.filter.is_empty() => {
-                if let Some(folder) = n.tree_ids.iter().find_map(|(key, v)| {
-                    (*v == id)
-                        .then(|| key.strip_prefix("folder:").map(str::to_owned))
-                        .flatten()
+                if let Some(key) = n.tree_ids.iter().find_map(|(key, v)| {
+                    (*v == id).then(|| key.strip_prefix("folder:").unwrap_or(key).to_owned())
                 }) {
-                    let changed = if open {
-                        n.expanded.insert(folder)
-                    } else {
-                        n.expanded.remove(&folder)
-                    };
+                    let changed = filters::set_open(&mut n, key, open);
                     n.redraw |= changed;
                 }
             }
@@ -2192,7 +2264,7 @@ pub fn action(world: &mut World, host: &HostIntent) -> bool {
         Action::Picker(which, anchor) => open_picker(world, &mut n, which, anchor),
         Action::ScopeMenu(anchor) => sidebar::scope_menu(world, &n, anchor),
         Action::Availability(anchor) => sidebar::availability(world, &n, anchor),
-        Action::Folder(vault) => sidebar::select_folder(world, &mut n, vault),
+        Action::Folder(vault) => sidebar::select_folder(&mut n, vault),
         Action::Overflow(anchor) => open_overflow(world, &mut n, anchor),
         Action::Group(group) => {
             n.group = group;
@@ -2214,13 +2286,7 @@ pub fn action(world: &mut World, host: &HostIntent) -> bool {
         }
         Action::SearchList => (),
         Action::Browse(mode) => {
-            if n.sources.enabled && mode != Browse::Folders {
-                n.sources.folder = None;
-                n.group = None;
-            }
-            if !n.sources.enabled || mode != Browse::Folders || n.sources.folder.is_some() {
-                n.browse = mode;
-            }
+            n.browse = mode;
             n.redraw = true;
         }
         Action::Find => {

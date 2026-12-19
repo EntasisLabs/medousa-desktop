@@ -86,6 +86,10 @@ pub(super) fn row(w: &mut World, n: &Notes, tree: Entity, id: NodeId, at: [f32; 
             });
             let Some(folder) = folder else { return };
             if n.sources.enabled {
+                let folder = sources::folder_path(&folder);
+                if folder.is_empty() {
+                    return;
+                }
                 copy_path(Menu::default(), &folder)
             } else {
                 copy_path(new_beside(n, Menu::default(), &folder), &folder)
