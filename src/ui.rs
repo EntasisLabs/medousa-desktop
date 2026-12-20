@@ -1436,6 +1436,7 @@ fn refresh_idle_chat(world: &mut World) {
 
 fn update(world: &mut World) {
     crate::workshops::tick(world);
+    crate::notifications::tick(world);
     auxiliary::tick(world);
     crate::data::tick(world);
     for reply in events::<Reply>(world).to_vec() {
@@ -4596,6 +4597,19 @@ pub(crate) fn remember_bot_session(world: &mut World, session: String) {
 }
 pub(crate) fn is_known_bot_session(world: &World, session: &str) -> bool {
     conversations::known_bot_session(world, session)
+}
+/// Open a conversation by its qualified key, loading it if need be.
+pub(crate) fn open_chat(world: &mut World, session: String) {
+    conversations::open(world, Some(session));
+}
+/// Whether the person has this conversation in front of them.
+pub(crate) fn chat_on_screen(world: &World, session: &str) -> bool {
+    matches!(
+        crate::surfaces::effective(world),
+        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots
+    ) && world
+        .resource::<Model>()
+        .is_some_and(|m| m.chat.session() == Some(session))
 }
 pub(crate) fn activate_normal_chat(world: &mut World) {
     conversations::activate_normal(world);

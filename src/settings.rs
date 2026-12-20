@@ -117,6 +117,9 @@ enum Action {
     Section(Section),
     Theme(String),
     Autosave(crate::code::folders::Autosave),
+    Notify(crate::notifications::Category, bool),
+    /// The system's own notification settings.
+    NotifySystem,
     Appearance(crate::shell_appearance::Edit),
     /// A look by its index in `looks::LOOKS`; `None` matches the wallpaper.
     Look(Option<usize>),
@@ -908,6 +911,7 @@ pub fn mount(w: &mut World, parent: Entity) {
 }
 
 pub fn activate(w: &mut World) {
+    crate::notifications::recheck(w);
     if let Some(s) = state_mut(w) {
         if !s.started {
             s.started = true;
@@ -973,6 +977,12 @@ pub fn can_deactivate(_: &World) -> bool {
     true
 }
 
+/// Something it shows changed elsewhere.
+pub(crate) fn redraw(w: &mut World) {
+    if state(w).is_some() {
+        with_state(w, |_, s| s.redraw = true);
+    }
+}
 pub fn action(w: &mut World, host: &HostIntent) -> bool {
     let HostIntent::Command(id) = host else {
         return false;
@@ -999,6 +1009,9 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
             Action::Section(section) => {
                 s.shell_confirm = false;
+                if section == Section::Preferences {
+                    crate::notifications::recheck(w);
+                }
                 if section == Section::Connection {
                     if s.reading.is_empty() {
                         s.refresh();
@@ -1651,6 +1664,8 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             Action::Appearance(edit) => crate::shell_appearance::edit(w, edit),
             Action::Theme(id) => choose_theme(w, s, id),
             Action::Autosave(mode) => crate::shell_appearance::set_folder_autosave(w, mode),
+            Action::Notify(category, on) => crate::notifications::choose(w, category, on),
+            Action::NotifySystem => crate::notifications::open_system_settings(),
             Action::Look(choice) => {
                 let look = choice.map_or_else(
                     || crate::looks::from_wallpaper(crate::shell_appearance::wallpaper_hue(w)),

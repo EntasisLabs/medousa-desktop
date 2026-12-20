@@ -26,6 +26,7 @@ mod multiplexer_storage;
 mod native_style;
 mod navigation;
 mod notes;
+mod notifications;
 mod onboarding;
 mod peer_management;
 mod peers;
@@ -99,6 +100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.world_mut(),
         medousa_desktop_host::paths::medousa_config_dir().join("native-chat-context.json"),
     );
+    // Before the workshops it listens to connect.
+    let notifications = notifications::install(
+        app.world_mut(),
+        medousa_desktop_host::paths::medousa_config_dir().join("native-notifications.json"),
+    );
     workshops::install(app.world_mut());
     let layouts = multiplexer::storage(app.world());
     rndr_render::Session::new(app)
@@ -115,6 +121,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(Err(error)) = workshop_choices.map(|p| p.flush(std::time::Duration::from_secs(2))) {
         eprintln!("Workshop choices were not saved: {error}");
+    }
+    if let Some(Err(error)) = notifications.map(|p| p.flush(std::time::Duration::from_secs(2))) {
+        eprintln!("Notification choices were not saved: {error}");
     }
     Ok(())
 }

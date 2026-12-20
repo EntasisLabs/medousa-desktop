@@ -1178,6 +1178,7 @@ pub fn tick(w: &mut World) {
                     .is_some_and(|tx| !tx.is_closed());
                 if !duplicate {
                     let aux = Auxiliary::start(client.clone(), w);
+                    crate::notifications::listen(w, &owner, client.clone());
                     let s = w.resource_mut::<Workshops>().unwrap();
                     s.auxiliaries.insert(owner.clone(), aux);
                     s.clients.insert(owner.clone(), client);

@@ -3614,3 +3614,63 @@ fn ssh_visual_acceptance() {
         shoot(&mut app, "identity");
     }
 }
+
+#[test]
+fn notification_switches_keep_this_devices_choices() {
+    use crate::notifications::{self, Access, Category};
+    let mut app = app();
+    // Started from a terminal, there is nothing to switch.
+    assert!(texts(app.world()).iter().any(|t| t.contains("packaged Medousa app")));
+    notifications::fixture(app.world_mut(), Access::Denied);
+    redraw(app.world_mut());
+    app.update();
+    assert!(named(app.world(), "Open System Settings").is_some());
+    notifications::fixture(app.world_mut(), Access::Allowed);
+    redraw(app.world_mut());
+    let on = |app: &App, c| notifications::choices(app.world()).on(c);
+    assert!(!on(&app, Category::Turns) && on(&app, Category::Reminders));
+    click(&mut app, "Turn updates");
+    click(&mut app, "Reminders");
+    assert!(on(&app, Category::Turns) && !on(&app, Category::Reminders));
+    click(&mut app, "Turn updates");
+    assert!(!on(&app, Category::Turns));
+    assert!(named(app.world(), "Open System Settings").is_none());
+}
+
+#[test]
+#[ignore = "writes native-settings-notifications.png to NOTES_SMOKE_DIR"]
+fn notifications_visual_acceptance() {
+    use std::sync::Arc;
+    let out = std::path::PathBuf::from(std::env::var_os("NOTES_SMOKE_DIR").unwrap());
+    let mut app = app();
+    let w = app.world_mut();
+    w.insert_resource(rndr_ui::InteractionMotion::snap());
+    w.insert_resource(Arc::new(rndr_render::ParleyText::new()) as Arc<dyn TextEngine>);
+    w.insert_resource(Viewport::new(1200., 2600.));
+    publish_system_appearance(
+        w,
+        SystemAppearance {
+            dark: Some(true),
+            ..Default::default()
+        },
+    );
+    crate::notifications::fixture(w, crate::notifications::Access::Denied);
+    redraw(w);
+    for _ in 0..4 {
+        rndr_paint::frame(&mut app);
+    }
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 1200, 2600, 1.)
+            .unwrap()
+    });
+    image::save_buffer(
+        out.join("native-settings-notifications.png"),
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}

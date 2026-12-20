@@ -317,6 +317,47 @@ fn pinned(
     }
 }
 
+fn notifications(w: &mut World, s: &mut State, page: Entity) {
+    use crate::notifications::{Access, Category};
+    let body = group(
+        w,
+        page,
+        "Notifications",
+        "From every connected workshop. Stopped turns and scheduled results always notify.",
+    );
+    let access = crate::notifications::access(w);
+    match access {
+        Access::Allowed => {}
+        Access::Unasked => note(w, body, "Your system asks for permission the first time."),
+        Access::Denied => {
+            let side = row(
+                w,
+                body,
+                "Turned off for Medousa",
+                "Allow them in System Settings to see any of these",
+            );
+            act(w, side, s, "Open System Settings", Action::NotifySystem, true);
+        }
+        Access::Unbundled => note(
+            w,
+            body,
+            "Only the packaged Medousa app can notify. This one was started from a terminal.",
+        ),
+        Access::Unsupported => note(w, body, "Not available on this system yet."),
+    }
+    let usable = !matches!(access, Access::Unbundled | Access::Unsupported);
+    let choices = crate::notifications::choices(w);
+    for (name, hint, category) in [
+        ("Turn updates", "Final answers and completed work", Category::Turns),
+        ("Needs your input", "When work is waiting on you", Category::Input),
+        ("Peer messages", "Messages from connected devices", Category::Peers),
+        ("Reminders", "Calendar reminders", Category::Reminders),
+    ] {
+        let on = choices.on(category);
+        let a = Action::Notify(category, !on);
+        switch_row(w, body, s, name, hint, on, a, usable);
+    }
+}
 fn look(w: &mut World, s: &mut State, page: Entity) {
     let dark = w
         .resource::<rndr_ui::UiTheme>()
@@ -357,6 +398,8 @@ fn look(w: &mut World, s: &mut State, page: Entity) {
         }
     }
     shell_look(w, s, page);
+
+    notifications(w, s, page);
 
     use crate::code::folders::Autosave;
     let body = group(w, page, "Files", "");
