@@ -11,7 +11,7 @@ pub(super) fn servers(w: &mut World, s: &mut State, page: Entity) {
         "SSH servers",
         "Servers this workshop can reach. The workshop keeps the keys and runs ssh; nothing is installed on the server.",
     );
-    let idle = s.ssh.busy.is_none();
+    let idle = s.ssh.busy.is_none() && s.ssh.picking.is_none();
     match s.ssh.targets.clone() {
         None if s.ssh.reading.is_some() => {
             quiet(w, body, "Reading saved servers…");
@@ -33,6 +33,7 @@ pub(super) fn servers(w: &mut World, s: &mut State, page: Entity) {
             }
         }
     }
+    transfers(w, s, body);
     if let Some((note, good)) = s.ssh.note.clone() {
         let side = actions(w, body);
         if good {
@@ -112,6 +113,22 @@ fn server(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target, idle: boo
         Action::SshAgents(t.id.clone(), !t.agents),
         idle,
     );
+    named_button(
+        w,
+        side,
+        s,
+        "Files…",
+        format!("File transfers for {name}"),
+        Action::SshTransferSelect(t.id.clone()),
+        idle,
+    );
+    if t.agents && t.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+        quiet(
+            w,
+            body,
+            "Turning Agents off clears this server’s file grants.",
+        );
+    }
     if s.ssh.confirm.as_deref() == Some(t.id.as_str()) {
         let side = actions(w, body);
         quiet(
@@ -229,4 +246,236 @@ fn add_form(w: &mut World, s: &mut State, body: Entity, form: &ssh::Form) {
         let note = form.note.clone();
         label(w, p, &note, Typography::Label);
     }
+}
+
+fn grant_details(w: &mut World, p: Entity, grant: &super::super::ssh_transfer::Grant) {
+    label(
+        w,
+        p,
+        &format!("{:?} · {} bytes", grant.direction, grant.size_bytes),
+        Typography::Label,
+    );
+    quiet(w, p, &format!("Workshop: {}", grant.local_path));
+    quiet(w, p, &format!("SSH server: {}", grant.remote_path));
+    quiet(w, p, &format!("SHA-256: {}", grant.sha256));
+}
+
+fn transfers(w: &mut World, s: &mut State, body: Entity) {
+    use super::super::ssh_transfer::Direction;
+    let Some(id) = s.ssh.selected.clone() else {
+        return;
+    };
+    let p = well(w, body);
+    label(w, p, "File Transfers", Typography::Emphasis);
+    quiet(
+        w,
+        p,
+        "Exact file permissions for the connected owner's agents, across sessions. Revoking blocks new transfers; dispatched transfers may finish. No transfer is started here.",
+    );
+    let idle = s.reading.is_empty()
+        && s.ssh.busy.is_none()
+        && s.ssh.picking.is_none()
+        && s.ssh.reading.is_none();
+    let r = actions(w, p);
+    named_button(
+        w,
+        r,
+        s,
+        "Refresh grants",
+        "Refresh file grants".into(),
+        Action::SshTransferRefresh,
+        idle,
+    );
+    if !idle {
+        quiet(w, p, "Reading or updating file permissions…");
+    }
+    let Some(t) = s.ssh.find(&id).cloned() else {
+        quiet(w, p, "Select a saved target to see its file grants.");
+        return;
+    };
+    label(
+        w,
+        p,
+        &format!("{} · {}", t.name, t.address()),
+        Typography::Label,
+    );
+    let Some(grants) = &t.grants else {
+        quiet(
+            w,
+            p,
+            "File grants unavailable. Update the daemon or refresh; existing permissions cannot be edited safely.",
+        );
+        return;
+    };
+    if let Some(change) = s.ssh.review.clone() {
+        label(
+            w,
+            p,
+            "Confirm exact permission change",
+            Typography::Emphasis,
+        );
+        let previous = change.target.grants.as_deref().unwrap_or_default();
+        for g in previous.iter().filter(|g| !change.grants.contains(g)) {
+            quiet(w, p, "Revoke:");
+            grant_details(w, p, g);
+        }
+        for g in change.grants.iter().filter(|g| !previous.contains(g)) {
+            quiet(w, p, "Grant:");
+            grant_details(w, p, g);
+        }
+        quiet(
+            w,
+            p,
+            "All other reviewed grants remain unchanged. No file is transferred.",
+        );
+        let r = actions(w, p);
+        named_button(
+            w,
+            r,
+            s,
+            "Cancel",
+            "Cancel file grant review".into(),
+            Action::SshTransferCancel,
+            true,
+        );
+        primary(
+            w,
+            r,
+            s,
+            "Confirm permission change",
+            "Confirm file grant change".into(),
+            Action::SshTransferConfirm,
+            idle,
+        );
+        return;
+    }
+    if grants.is_empty() {
+        quiet(w, p, "No exact file grants.");
+    }
+    for (i, grant) in grants.iter().enumerate() {
+        let item = well(w, p);
+        grant_details(w, item, grant);
+        let r = actions(w, item);
+        named_button(
+            w,
+            r,
+            s,
+            "Revoke…",
+            format!("Revoke file grant {}", i + 1),
+            Action::SshTransferRevoke(i),
+            idle,
+        );
+    }
+    if !t.agents {
+        quiet(
+            w,
+            p,
+            "Enable Agents for this target separately before granting files. Turning Agents off clears all file grants.",
+        );
+        return;
+    }
+    let upload = s.ssh.direction == Direction::Upload;
+    let r = actions(w, p);
+    named_button(
+        w,
+        r,
+        s,
+        if upload { "Upload ✓" } else { "Upload" },
+        "Upload file grant".into(),
+        Action::SshTransferDirection(Direction::Upload),
+        idle,
+    );
+    named_button(
+        w,
+        r,
+        s,
+        if !upload { "Download ✓" } else { "Download" },
+        "Download file grant".into(),
+        Action::SshTransferDirection(Direction::Download),
+        idle,
+    );
+    if s.transfer_picker() {
+        let r = actions(w, p);
+        named_button(
+            w,
+            r,
+            s,
+            if upload {
+                "Choose file…"
+            } else {
+                "Choose destination…"
+            },
+            "Choose local transfer path".into(),
+            Action::SshTransferPick,
+            idle,
+        );
+        if let Some(picked) = &s.ssh.picked {
+            quiet(w, p, &picked.path);
+            if let Some((size, digest)) = &picked.metadata {
+                quiet(w, p, &format!("{size} bytes · SHA-256: {digest}"));
+            }
+        }
+        quiet(
+            w,
+            p,
+            "Use a regular file and real directories, not symlinks or hard links. If needed, copy only the selected file into a private regular directory and choose that copy.",
+        );
+    } else {
+        field(
+            w,
+            p,
+            s,
+            "transfer.local",
+            "Workshop file path",
+            "On the connected workshop, not this device.",
+            "/home/operator/file",
+            false,
+        );
+    }
+    field(
+        w,
+        p,
+        s,
+        "transfer.remote",
+        "Remote exact path",
+        if upload {
+            "Absolute filename on the SSH server; destination must not exist."
+        } else {
+            "Absolute source filename on the SSH server."
+        },
+        "/home/operator/file",
+        false,
+    );
+    if !upload || !s.transfer_picker() {
+        field(
+            w,
+            p,
+            s,
+            "transfer.size",
+            "Exact byte count",
+            "At most 512 MiB; not a maximum or estimate.",
+            "123",
+            false,
+        );
+        field(
+            w,
+            p,
+            s,
+            "transfer.digest",
+            "SHA-256",
+            "Independently verified lowercase digest.",
+            "64 hexadecimal characters",
+            false,
+        );
+    }
+    let r = actions(w, p);
+    primary(
+        w,
+        r,
+        s,
+        "Review grant…",
+        "Review exact file grant".into(),
+        Action::SshTransferReview,
+        idle,
+    );
 }

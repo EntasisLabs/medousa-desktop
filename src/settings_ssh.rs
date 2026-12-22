@@ -2,6 +2,7 @@
 //! them. The workshop keeps the keys and runs `ssh`; nothing is installed on
 //! the server. A server is added only after its host keys are read and the
 //! person trusts their fingerprints, then the connection is tested at once.
+use super::ssh_transfer as transfer;
 use medousa_sdk::MedousaClient;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ pub(crate) struct Target {
     pub username: String,
     /// Medousa agents may run commands on it.
     pub agents: bool,
+    pub grants: Option<Vec<transfer::Grant>>,
 }
 
 impl Target {
@@ -30,6 +32,7 @@ impl Target {
             port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok())?,
             username: v["username"].as_str()?.into(),
             agents: v["agent_access"].as_bool().unwrap_or(false),
+            grants: serde_json::from_value(v["transfer_grants"].clone()).ok(),
             host,
         })
     }
@@ -75,12 +78,14 @@ pub(crate) enum Op {
     Test(String),
     Agents(String, bool),
     Remove(String),
+    Transfers(transfer::Change),
 }
 
 impl Op {
     pub fn id(&self) -> &str {
         match self {
             Op::Test(id) | Op::Agents(id, _) | Op::Remove(id) => id,
+            Op::Transfers(change) => &change.target.id,
         }
     }
 }
@@ -108,6 +113,12 @@ pub(crate) struct Panel {
     pub form: Option<Form>,
     /// The last outcome, and whether it went well.
     pub note: Option<(String, bool)>,
+    pub selected: Option<String>,
+    pub device_picker: bool,
+    pub direction: transfer::Direction,
+    pub picking: Option<u64>,
+    pub picked: Option<transfer::Picked>,
+    pub review: Option<transfer::Change>,
 }
 
 impl Panel {
