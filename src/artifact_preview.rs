@@ -40,6 +40,25 @@ struct State {
     viewer: Option<Viewer>,
     commands: Vec<Request>,
 }
+/// An attached native guest cannot be included in a renderer-only export.
+pub(crate) fn native_page_visible(world: &World) -> bool {
+    let Some(viewer) = world.resource::<State>().and_then(|s| s.viewer.as_ref()) else {
+        return false;
+    };
+    if viewer.html.is_none() {
+        return false;
+    }
+    let mut entity = viewer.root;
+    loop {
+        if world.has::<Hidden>(entity) || !world.is_alive(entity) {
+            return false;
+        }
+        match world.get::<Parent>(entity) {
+            Some(parent) => entity = parent.entity,
+            None => return true,
+        }
+    }
+}
 pub fn is_html(mime: &str) -> bool {
     mime.split(';')
         .next()

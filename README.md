@@ -24,6 +24,8 @@ If you need a workshop, follow the [Medousa setup guide](https://github.com/Enta
 
 ## Screenshots
 
+To capture the current app, press **⌘K**, search for **Take screenshot**, and choose native, 1.5× native, or 2× native resolution. The picker shows the actual PNG pixel dimensions; oversized options are disabled. RNDR renders the window content at that size, without the command center or OS window decorations, and prompts you to save the PNG locally. Native browser pages and HTML previews cannot be included (switch to an RNDR view first). This does not capture the entire screen or require screen-recording permission.
+
 ![Data Workbench showing a sample SQLite schema, SQL editor, and query results](docs/screenshots/data-workbench.png)
 
 | Chat | Code |

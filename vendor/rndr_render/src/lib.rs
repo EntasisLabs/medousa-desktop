@@ -144,8 +144,6 @@ use rndr_core::{
     PointerKind, Pointers, Rect, TextLayout, Viewport, Wake, WindowConfig, WindowEffect, WindowHub,
     WindowKind, MOUSE_ID, PEN_ID, TEXT_ORIGIN_X, TEXT_ORIGIN_Y,
 };
-#[cfg(not(feature = "observe"))]
-use rndr_paint::frame;
 use rndr_paint::{atlas_r8, ATLAS_H, ATLAS_W};
 use winit::application::ApplicationHandler;
 use winit::cursor::{CursorIcon, CustomCursor, CustomCursorSource};
@@ -169,6 +167,34 @@ pub use export::{
     encode_png, render_frame_rgba, render_scene_rgba, ExportError, Exporter, RgbaImage,
     EXPORT_MAX_PIXELS, EXPORT_MAX_SIDE,
 };
+/// A local, one-shot consumer of the next fully updated desktop paint frame.
+/// The callback runs on the event-loop thread before Render systems, while
+/// frame resources are still valid. It is independent of remote observation.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NextPaint(
+    std::sync::Mutex<Option<Box<dyn FnOnce(&rndr_core::World, &rndr_paint::Frame) + Send>>>,
+);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NextPaint {
+    /// Queue a callback, replacing any previous unconsumed callback.
+    pub fn new(
+        callback: impl FnOnce(&rndr_core::World, &rndr_paint::Frame) + Send + 'static,
+    ) -> Self {
+        Self(std::sync::Mutex::new(Some(Box::new(callback))))
+    }
+
+    /// Consume the callback at the paint boundary. Subsequent frames do nothing.
+    pub fn consume(world: &rndr_core::World, frame: &rndr_paint::Frame) {
+        let callback = world
+            .resource::<Self>()
+            .and_then(|request| request.0.lock().unwrap().take());
+        if let Some(callback) = callback {
+            callback(world, frame);
+        }
+    }
+}
+
 #[cfg(feature = "capture")]
 pub use export::{
     max_channel_delta, FrameFormat, FrameTexture, LinearImage, DEFAULT_CHANNEL_TOLERANCE,
@@ -1048,7 +1074,11 @@ impl Handler {
         let painted = if live_only {
             rndr_paint::frame_live(&mut self.app)
         } else {
-            frame(&mut self.app)
+            rndr_paint::frame_with_snapshot_frame(&mut self.app, |world, frame| {
+                #[cfg(not(target_arch = "wasm32"))]
+                NextPaint::consume(world, frame);
+            })
+            .0
         };
         #[cfg(feature = "observe")]
         let begin = |world: &rndr_core::World| {
@@ -1062,7 +1092,11 @@ impl Handler {
         let (painted, observation) = if live_only {
             rndr_paint::frame_live_with_snapshot(&mut self.app, begin)
         } else {
-            rndr_paint::frame_with_snapshot(&mut self.app, begin)
+            rndr_paint::frame_with_snapshot_frame(&mut self.app, |world, frame| {
+                #[cfg(not(target_arch = "wasm32"))]
+                NextPaint::consume(world, frame);
+                begin(world)
+            })
         };
         {
             let board = &mut self.os_clipboard;

@@ -49,6 +49,8 @@ mod command_preview;
 pub(crate) mod conversations;
 #[path = "model_picker.rs"]
 mod model_picker;
+#[path = "screenshot.rs"]
+mod screenshot;
 #[path = "workshop_activity.rs"]
 mod workshop_activity;
 #[path = "workshop_status.rs"]
@@ -276,6 +278,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Update, visual::sync_appearance);
     app.add_system(Schedule::Update, update);
     app.add_system(Schedule::Update, workshop_status::update);
+    app.add_system(Schedule::Update, screenshot::update);
     app.add_system(Schedule::Update, command_palette::update);
     app.add_system(Schedule::Update, crate::settings::update);
     app.add_system(Schedule::Update, crate::browser::update);

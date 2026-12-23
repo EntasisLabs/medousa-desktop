@@ -54,6 +54,8 @@ pub(super) enum Target {
     Ask(Prompt),
     /// Run the prompt on show with what is typed.
     Submit,
+    Screenshot,
+    ScreenshotSize(super::screenshot::Preset),
     SearchNotes,
     Servers,
     Server(Server),
@@ -154,6 +156,7 @@ impl Prompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Prompt(Prompt),
+    Screenshot,
     Notes,
     Servers,
     /// A question about the tasks activity is holding.
@@ -163,6 +166,7 @@ impl Step {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Prompt(p) => p.title(),
+            Self::Screenshot => "Take screenshot",
             Self::Notes => "Search notes",
             Self::Servers => "SSH terminal",
             Self::Tidy => "Tidy up",
@@ -171,6 +175,7 @@ impl Step {
     pub fn placeholder(&self) -> &'static str {
         match self {
             Self::Prompt(p) => p.wants(),
+            Self::Screenshot => "Choose PNG resolution",
             Self::Notes => "Search notes",
             Self::Servers => "Search saved SSH servers",
             Self::Tidy => "Return to go ahead, Escape to keep them",
@@ -415,6 +420,16 @@ fn gather(world: &mut World) -> Vec<Entry> {
         )
         .keywords("workspace layout panes"),
     );
+    let mut screenshot = E::new(
+        T::Screenshot,
+        K::Action,
+        Icon::Camera,
+        "Take screenshot",
+        "Export this app’s RNDR content as PNG",
+    )
+    .keywords("capture image export window resolution png");
+    screenshot.verb = "Continue";
+    out.push(screenshot);
     let mut search = E::new(
         T::SearchNotes,
         K::Action,
@@ -955,6 +970,36 @@ pub(super) fn step_rows(
 ) -> (Vec<(String, Entry)>, bool) {
     let query = typed.trim().to_lowercase();
     match step {
+        Step::Screenshot => {
+            let rows = super::screenshot::Preset::ALL
+                .into_iter()
+                .map(|preset| {
+                    let size = super::screenshot::size(world, preset);
+                    let subtitle = match &size {
+                        Ok(size) => format!("{} × {} px · lossless PNG", size.width, size.height),
+                        Err(error) => error.clone(),
+                    };
+                    let mut row = Entry::new(
+                        Target::ScreenshotSize(preset),
+                        Kind::Action,
+                        Icon::Camera,
+                        preset.title(),
+                        &subtitle,
+                    );
+                    row.verb = "Save";
+                    row.enabled = size.is_ok();
+                    ("App screenshot · no OS chrome or web views".into(), row)
+                })
+                .collect();
+            (
+                if query.is_empty() {
+                    rows
+                } else {
+                    ranked(rows, &query)
+                },
+                false,
+            )
+        }
         Step::Prompt(prompt) => {
             let row = match prompt.value(world, typed) {
                 Some(value) => {

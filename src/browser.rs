@@ -555,6 +555,13 @@ pub(crate) fn in_front(w: &World) -> bool {
         _ => false,
     }
 }
+/// A native page is separate from the RNDR display list.
+pub(crate) fn native_page_visible(w: &World) -> bool {
+    in_front(w)
+        && w.resource::<State>().is_some_and(|s| {
+            !s.shown && s.tabs.iter().any(|t| t.id == s.active && !t.url.is_empty())
+        })
+}
 /// The Workspace has the browser in a pane it is showing.
 fn in_pane(w: &World) -> bool {
     let Some(mut e) = w.resource::<State>().map(|s| s.root) else {
