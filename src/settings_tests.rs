@@ -3319,6 +3319,7 @@ fn ssh_target(id: &str, name: &str, agents: bool) -> ssh::Target {
         username: "dee".into(),
         agents,
         grants: Some(vec![]),
+        policy: Some(ssh_transfer::Policy::new(ssh_transfer::Mode::Off)),
     }
 }
 
@@ -3332,7 +3333,7 @@ fn ssh_open(targets: Vec<ssh::Target>) -> App {
         w,
         Update {
             serial: read,
-            result: Ok(Reply::SshTargets(targets, true)),
+            result: Ok(Reply::SshTargets(targets)),
         },
     );
     app.update();
@@ -3346,82 +3347,56 @@ fn type_into(app: &mut App, name: &str, value: &str) {
 }
 
 #[test]
-fn ssh_file_grant_requires_review_and_revocation_refreshes() {
-    let target = ssh_target("ssh-1", "Media", true);
+fn ssh_file_switch_revokes_and_waits_for_authoritative_read() {
+    use ssh_transfer::Mode;
+    let mut target = ssh_target("ssh-1", "Media", true);
+    target.policy = Some(ssh_transfer::Policy::Full);
     let mut app = ssh_open(vec![target.clone()]);
-    // The remote-workshop form accepts exact verified metadata without a
-    // device-local picker. The local picker itself is covered independently.
     with_state(app.world_mut(), |_, s| {
         s.reading.clear();
-        s.workshop = Some(Workshop {
-            label: "Remote".into(),
-            kind: "remote".into(),
-            url: "https://workshop.example".into(),
-            data_dir: None,
-        });
         s.redraw = true;
     });
-    click(&mut app, "File transfers for Media");
-    let serial = state(app.world()).unwrap().ssh.reading.unwrap();
-    apply(
-        app.world_mut(),
-        Update {
-            serial,
-            result: Ok(Reply::SshTargets(vec![target.clone()], false)),
-        },
-    );
     app.update();
-    click(&mut app, "Review exact file grant");
-    assert!(state(app.world()).unwrap().ssh.review.is_none());
-    type_into(&mut app, "Workshop file path", "/home/operator/a.crate");
-    type_into(&mut app, "Remote exact path", "/home/runner/a.crate");
-    type_into(&mut app, "Exact byte count", "3");
-    type_into(&mut app, "SHA-256", &"a".repeat(64));
-    click(&mut app, "Review exact file grant");
+    click(&mut app, "File transfers for Media");
     let panel = &state(app.world()).unwrap().ssh;
-    assert!(panel.busy.is_none());
-    let change = panel.review.clone().unwrap();
-    assert_eq!(change.grants.len(), 1);
-    click(&mut app, "Cancel file grant review");
-    assert!(state(app.world()).unwrap().ssh.review.is_none());
-    click(&mut app, "Review exact file grant");
-    click(&mut app, "Confirm file grant change");
-    let (serial, op) = state(app.world()).unwrap().ssh.busy.clone().unwrap();
-    assert_eq!(op, ssh::Op::Transfers(change.clone()));
+    assert!(
+        matches!(panel.busy, Some((_, ssh::Op::Transfers(ref c))) if c.policy.mode() == Mode::Off)
+    );
+    assert_eq!(
+        panel.find("ssh-1").unwrap().policy,
+        Some(ssh_transfer::Policy::Full)
+    );
+    let serial = panel.busy.as_ref().unwrap().0;
     apply(
         app.world_mut(),
         Update {
             serial,
-            result: Ok(Reply::Done),
+            result: Err("Conflict".into()),
         },
     );
     let read = state(app.world()).unwrap().ssh.reading.unwrap();
-    let granted = ssh::Target {
-        grants: Some(change.grants),
-        ..target
-    };
+    assert_eq!(
+        state(app.world())
+            .unwrap()
+            .ssh
+            .find("ssh-1")
+            .unwrap()
+            .policy,
+        Some(ssh_transfer::Policy::Full)
+    );
+    target.policy = Some(ssh_transfer::Policy::Off);
     apply(
         app.world_mut(),
         Update {
             serial: read,
-            result: Ok(Reply::SshTargets(vec![granted], false)),
+            result: Ok(Reply::SshTargets(vec![target])),
         },
     );
-    click(&mut app, "Revoke file grant 1");
+    app.update();
     assert!(
-        state(app.world())
-            .unwrap()
-            .ssh
-            .review
-            .as_ref()
-            .unwrap()
-            .grants
-            .is_empty()
-    );
-    assert!(state(app.world()).unwrap().ssh.busy.is_none());
-    click(&mut app, "Confirm file grant change");
-    assert!(
-        matches!(state(app.world()).unwrap().ssh.busy, Some((_, ssh::Op::Transfers(ref c))) if c.grants.is_empty())
+        texts(app.world())
+            .iter()
+            .any(|t| t == "Off — update daemon to enable safely")
     );
 }
 
@@ -3461,7 +3436,7 @@ fn connection_lists_ssh_servers_and_tests_one() {
 }
 
 #[test]
-fn agent_access_switches_at_once_and_removal_takes_a_second_press() {
+fn agent_access_waits_for_confirmation_and_removal_takes_a_second_press() {
     let mut app = ssh_open(vec![ssh_target("ssh-1", "Media", false)]);
     click(&mut app, "Agents can use Media");
     let s = state(app.world()).unwrap();
@@ -3469,7 +3444,10 @@ fn agent_access_switches_at_once_and_removal_takes_a_second_press() {
         s.ssh.busy.as_ref().map(|b| b.1.clone()),
         Some(ssh::Op::Agents("ssh-1".into(), true))
     );
-    assert!(s.ssh.find("ssh-1").unwrap().agents, "shown on at once");
+    assert!(
+        !s.ssh.find("ssh-1").unwrap().agents,
+        "waits for server response"
+    );
     let serial = s.ssh.busy.as_ref().unwrap().0;
     apply(
         app.world_mut(),
@@ -3478,6 +3456,15 @@ fn agent_access_switches_at_once_and_removal_takes_a_second_press() {
             result: Ok(Reply::Done),
         },
     );
+    let read = state(app.world()).unwrap().ssh.reading.unwrap();
+    apply(
+        app.world_mut(),
+        Update {
+            serial: read,
+            result: Ok(Reply::SshTargets(vec![ssh_target("ssh-1", "Media", true)])),
+        },
+    );
+    app.update();
     click(&mut app, "Options for Media");
     click(&mut app, "Remove…");
     let s = state(app.world()).unwrap();
@@ -3701,7 +3688,11 @@ fn notification_switches_keep_this_devices_choices() {
     use crate::notifications::{self, Access, Category};
     let mut app = app();
     // Started from a terminal, there is nothing to switch.
-    assert!(texts(app.world()).iter().any(|t| t.contains("packaged Medousa app")));
+    assert!(
+        texts(app.world())
+            .iter()
+            .any(|t| t.contains("packaged Medousa app"))
+    );
     notifications::fixture(app.world_mut(), Access::Denied);
     redraw(app.world_mut());
     app.update();

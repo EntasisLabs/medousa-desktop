@@ -21,6 +21,7 @@ pub(crate) struct Target {
     /// Medousa agents may run commands on it.
     pub agents: bool,
     pub grants: Option<Vec<transfer::Grant>>,
+    pub policy: Option<transfer::Policy>,
 }
 
 impl Target {
@@ -33,6 +34,7 @@ impl Target {
             username: v["username"].as_str()?.into(),
             agents: v["agent_access"].as_bool().unwrap_or(false),
             grants: serde_json::from_value(v["transfer_grants"].clone()).ok(),
+            policy: serde_json::from_value(v["transfer_policy"].clone()).ok(),
             host,
         })
     }
@@ -114,10 +116,8 @@ pub(crate) struct Panel {
     /// The last outcome, and whether it went well.
     pub note: Option<(String, bool)>,
     pub selected: Option<String>,
-    pub device_picker: bool,
-    pub direction: transfer::Direction,
-    pub picking: Option<u64>,
-    pub picked: Option<transfer::Picked>,
+    pub local_kind: transfer::PathKind,
+    pub remote_kind: transfer::PathKind,
     pub review: Option<transfer::Change>,
 }
 

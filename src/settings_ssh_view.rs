@@ -11,7 +11,7 @@ pub(super) fn servers(w: &mut World, s: &mut State, page: Entity) {
         "SSH servers",
         "Servers this workshop can reach. The workshop keeps the keys and runs ssh; nothing is installed on the server.",
     );
-    let idle = s.ssh.busy.is_none() && s.ssh.picking.is_none();
+    let idle = s.ssh.busy.is_none() && s.ssh.reading.is_none();
     match s.ssh.targets.clone() {
         None if s.ssh.reading.is_some() => {
             quiet(w, body, "Reading saved servers…");
@@ -33,7 +33,6 @@ pub(super) fn servers(w: &mut World, s: &mut State, page: Entity) {
             }
         }
     }
-    transfers(w, s, body);
     if let Some((note, good)) = s.ssh.note.clone() {
         let side = actions(w, body);
         if good {
@@ -113,21 +112,42 @@ fn server(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target, idle: boo
         Action::SshAgents(t.id.clone(), !t.agents),
         idle,
     );
+    let mode = t.policy.as_ref().map(|p| p.mode());
+    use super::super::ssh_transfer::Mode;
+    let hint = match mode {
+        Some(Mode::Off) => "Off — update daemon to enable safely",
+        Some(Mode::Full) => "Full — upload and download",
+        Some(Mode::Restricted) => "Restricted — whitelist only",
+        None => "Policy unsupported — update the daemon",
+    };
+    let side = row(w, body, "File transfers", hint);
+    switch(
+        w,
+        side,
+        s,
+        &format!("File transfers for {name}"),
+        mode.is_some_and(|m| m != Mode::Off),
+        Action::SshTransferMode(
+            t.id.clone(),
+            if mode == Some(Mode::Off) {
+                Mode::Full
+            } else {
+                Mode::Off
+            },
+        ),
+        idle && s.reading.is_empty() && mode.is_some_and(|m| m != Mode::Off),
+    );
     named_button(
         w,
         side,
         s,
-        "Files…",
-        format!("File transfers for {name}"),
+        "Permissions…",
+        format!("File permissions for {name}"),
         Action::SshTransferSelect(t.id.clone()),
         idle,
     );
-    if t.agents && t.grants.as_ref().is_some_and(|g| !g.is_empty()) {
-        quiet(
-            w,
-            body,
-            "Turning Agents off clears this server’s file grants.",
-        );
+    if s.ssh.selected.as_deref() == Some(&t.id) {
+        transfers(w, s, body, t);
     }
     if s.ssh.confirm.as_deref() == Some(t.id.as_str()) {
         let side = actions(w, body);
@@ -260,81 +280,93 @@ fn grant_details(w: &mut World, p: Entity, grant: &super::super::ssh_transfer::G
     quiet(w, p, &format!("SHA-256: {}", grant.sha256));
 }
 
-fn transfers(w: &mut World, s: &mut State, body: Entity) {
-    use super::super::ssh_transfer::Direction;
-    let Some(id) = s.ssh.selected.clone() else {
-        return;
-    };
+fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
+    use super::super::ssh_transfer::{Mode, PathKind, Policy};
     let p = well(w, body);
-    label(w, p, "File Transfers", Typography::Emphasis);
+    label(
+        w,
+        p,
+        &format!("File transfer permissions · {}", t.name),
+        Typography::Emphasis,
+    );
     quiet(
         w,
         p,
-        "Exact file permissions for the connected owner's agents, across sessions. Revoking blocks new transfers; dispatched transfers may finish. No transfer is started here.",
+        "Full access allows uploads and downloads anywhere the workshop computer's and SSH server's OS accounts can access. This is separate from SSH command access.",
     );
-    let idle = s.reading.is_empty()
-        && s.ssh.busy.is_none()
-        && s.ssh.picking.is_none()
-        && s.ssh.reading.is_none();
+    let idle = s.reading.is_empty() && s.ssh.busy.is_none() && s.ssh.reading.is_none();
     let r = actions(w, p);
     named_button(
         w,
         r,
         s,
-        "Refresh grants",
-        "Refresh file grants".into(),
+        "Refresh",
+        "Refresh file permissions".into(),
         Action::SshTransferRefresh,
         idle,
     );
-    if !idle {
-        quiet(w, p, "Reading or updating file permissions…");
-    }
-    let Some(t) = s.ssh.find(&id).cloned() else {
-        quiet(w, p, "Select a saved target to see its file grants.");
-        return;
-    };
-    label(
+    named_button(
         w,
-        p,
-        &format!("{} · {}", t.name, t.address()),
-        Typography::Label,
+        r,
+        s,
+        "Close",
+        "Close file permissions".into(),
+        Action::SshTransferSelect(t.id.clone()),
+        idle,
     );
-    let Some(grants) = &t.grants else {
+    let Some(policy) = &t.policy else {
         quiet(
             w,
             p,
-            "File grants unavailable. Update the daemon or refresh; existing permissions cannot be edited safely.",
+            "This daemon does not report supported file transfer policy. No policy changes can be made. Existing exact grants may still apply; turning Agents off revokes them.",
         );
+        for grant in t.grants.iter().flatten() {
+            grant_details(w, p, grant);
+        }
         return;
     };
+    quiet(
+        w,
+        p,
+        "This daemon lacks atomic permission updates. Enabling or changing restrictions is unavailable until it is updated. You can still turn transfers off.",
+    );
     if let Some(change) = s.ssh.review.clone() {
         label(
             w,
             p,
-            "Confirm exact permission change",
+            &format!("Confirm {:?} access", change.policy.mode()),
             Typography::Emphasis,
         );
-        let previous = change.target.grants.as_deref().unwrap_or_default();
-        for g in previous.iter().filter(|g| !change.grants.contains(g)) {
-            quiet(w, p, "Revoke:");
-            grant_details(w, p, g);
+        if change.policy.mode() == Mode::Full {
+            quiet(
+                w,
+                p,
+                "Allow full bidirectional filesystem access within the respective OS permissions? This removes whitelist restrictions.",
+            );
+        } else {
+            if let Policy::Restricted {
+                rules,
+                legacy_grants,
+            } = &change.policy
+            {
+                for rule in rules {
+                    rule_details(w, p, rule);
+                }
+                for grant in legacy_grants {
+                    grant_details(w, p, grant);
+                }
+                if rules.is_empty() && legacy_grants.is_empty() {
+                    quiet(w, p, "No paths allowed — all transfers denied.");
+                }
+            }
         }
-        for g in change.grants.iter().filter(|g| !previous.contains(g)) {
-            quiet(w, p, "Grant:");
-            grant_details(w, p, g);
-        }
-        quiet(
-            w,
-            p,
-            "All other reviewed grants remain unchanged. No file is transferred.",
-        );
         let r = actions(w, p);
         named_button(
             w,
             r,
             s,
             "Cancel",
-            "Cancel file grant review".into(),
+            "Cancel file permission change".into(),
             Action::SshTransferCancel,
             true,
         );
@@ -342,140 +374,147 @@ fn transfers(w: &mut World, s: &mut State, body: Entity) {
             w,
             r,
             s,
-            "Confirm permission change",
-            "Confirm file grant change".into(),
+            "Confirm",
+            "Confirm file permission change".into(),
             Action::SshTransferConfirm,
-            idle,
+            false,
         );
         return;
     }
-    if grants.is_empty() {
-        quiet(w, p, "No exact file grants.");
-    }
-    for (i, grant) in grants.iter().enumerate() {
-        let item = well(w, p);
-        grant_details(w, item, grant);
-        let r = actions(w, item);
+    let r = actions(w, p);
+    for (mode, name) in [
+        (Mode::Full, "Full access"),
+        (Mode::Restricted, "Restricted access"),
+    ] {
         named_button(
             w,
             r,
             s,
-            "Revoke…",
-            format!("Revoke file grant {}", i + 1),
-            Action::SshTransferRevoke(i),
-            idle,
+            if policy.mode() == mode {
+                if mode == Mode::Full {
+                    "Full access ✓"
+                } else {
+                    "Restricted access ✓"
+                }
+            } else {
+                name
+            },
+            name.into(),
+            Action::SshTransferMode(t.id.clone(), mode),
+            false,
         );
     }
-    if !t.agents {
+    if let Policy::Restricted {
+        rules,
+        legacy_grants,
+    } = policy
+    {
         quiet(
             w,
             p,
-            "Enable Agents for this target separately before granting files. Turning Agents off clears all file grants.",
+            "Both paths must match the same whitelist rule. Directories include subdirectories. Empty restrictions deny all transfers.",
         );
-        return;
-    }
-    let upload = s.ssh.direction == Direction::Upload;
-    let r = actions(w, p);
-    named_button(
-        w,
-        r,
-        s,
-        if upload { "Upload ✓" } else { "Upload" },
-        "Upload file grant".into(),
-        Action::SshTransferDirection(Direction::Upload),
-        idle,
-    );
-    named_button(
-        w,
-        r,
-        s,
-        if !upload { "Download ✓" } else { "Download" },
-        "Download file grant".into(),
-        Action::SshTransferDirection(Direction::Download),
-        idle,
-    );
-    if s.transfer_picker() {
+        for rule in rules {
+            rule_details(w, p, rule);
+            let r = actions(w, p);
+            named_button(
+                w,
+                r,
+                s,
+                "Remove",
+                format!("Remove rule {} → {}", rule.local.path, rule.remote.path),
+                Action::SshTransferRemove(rule.clone()),
+                false,
+            );
+        }
+        for (local, key, title, kind) in [
+            (true, "transfer.local", "Workshop path", s.ssh.local_kind),
+            (false, "transfer.remote", "Server path", s.ssh.remote_kind),
+        ] {
+            let r = actions(w, p);
+            for (k, name) in [
+                (PathKind::Directory, "Directory"),
+                (PathKind::Exact, "Exact file"),
+            ] {
+                named_button(
+                    w,
+                    r,
+                    s,
+                    if k == kind {
+                        if k == PathKind::Directory {
+                            "Directory ✓"
+                        } else {
+                            "Exact file ✓"
+                        }
+                    } else {
+                        name
+                    },
+                    format!("{title}: {name}"),
+                    Action::SshTransferKind(local, k),
+                    idle,
+                );
+            }
+            field(
+                w,
+                p,
+                s,
+                key,
+                title,
+                "Absolute path on this filesystem.",
+                "/home/operator/project",
+                false,
+            );
+        }
         let r = actions(w, p);
-        named_button(
+        primary(
             w,
             r,
             s,
-            if upload {
-                "Choose file…"
-            } else {
-                "Choose destination…"
-            },
-            "Choose local transfer path".into(),
-            Action::SshTransferPick,
-            idle,
+            "Review rule",
+            "Review whitelist rule".into(),
+            Action::SshTransferAdd,
+            false,
         );
-        if let Some(picked) = &s.ssh.picked {
-            quiet(w, p, &picked.path);
-            if let Some((size, digest)) = &picked.metadata {
-                quiet(w, p, &format!("{size} bytes · SHA-256: {digest}"));
+        if !legacy_grants.is_empty() {
+            label(w, p, "Legacy exact grants", Typography::Label);
+            quiet(
+                w,
+                p,
+                "These retain their original direction, exact paths, byte count and digest; they are not widened to whitelist entries.",
+            );
+            for grant in legacy_grants {
+                grant_details(w, p, grant);
+                let r = actions(w, p);
+                named_button(
+                    w,
+                    r,
+                    s,
+                    "Revoke…",
+                    format!("Revoke exact grant {}", grant.local_path),
+                    Action::SshTransferRevoke(grant.clone()),
+                    false,
+                );
             }
         }
-        quiet(
-            w,
-            p,
-            "Use a regular file and real directories, not symlinks or hard links. If needed, copy only the selected file into a private regular directory and choose that copy.",
-        );
-    } else {
-        field(
-            w,
-            p,
-            s,
-            "transfer.local",
-            "Workshop file path",
-            "On the connected workshop, not this device.",
-            "/home/operator/file",
-            false,
-        );
     }
-    field(
+    quiet(
         w,
         p,
-        s,
-        "transfer.remote",
-        "Remote exact path",
-        if upload {
-            "Absolute filename on the SSH server; destination must not exist."
-        } else {
-            "Absolute source filename on the SSH server."
-        },
-        "/home/operator/file",
-        false,
+        "Switch File transfers off to revoke transfer access. SSH command access is independent.",
     );
-    if !upload || !s.transfer_picker() {
-        field(
-            w,
-            p,
-            s,
-            "transfer.size",
-            "Exact byte count",
-            "At most 512 MiB; not a maximum or estimate.",
-            "123",
-            false,
-        );
-        field(
-            w,
-            p,
-            s,
-            "transfer.digest",
-            "SHA-256",
-            "Independently verified lowercase digest.",
-            "64 hexadecimal characters",
-            false,
-        );
-    }
-    let r = actions(w, p);
-    primary(
+}
+fn rule_details(w: &mut World, p: Entity, rule: &super::super::ssh_transfer::Rule) {
+    quiet(
         w,
-        r,
-        s,
-        "Review grant…",
-        "Review exact file grant".into(),
-        Action::SshTransferReview,
-        idle,
+        p,
+        &format!(
+            "{:?} · Workshop {:?}: {}",
+            rule.direction, rule.local.kind, rule.local.path
+        ),
+    );
+    quiet(
+        w,
+        p,
+        &format!("Server {:?}: {}", rule.remote.kind, rule.remote.path),
     );
 }

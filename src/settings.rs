@@ -245,10 +245,11 @@ enum Action {
     SshTerminal(String),
     SshRemove(String),
     SshTransferSelect(String),
-    SshTransferDirection(ssh_transfer::Direction),
-    SshTransferPick,
-    SshTransferReview,
-    SshTransferRevoke(usize),
+    SshTransferMode(String, ssh_transfer::Mode),
+    SshTransferKind(bool, ssh_transfer::PathKind),
+    SshTransferAdd,
+    SshTransferRemove(ssh_transfer::Rule),
+    SshTransferRevoke(ssh_transfer::Grant),
     SshTransferConfirm,
     SshTransferCancel,
     SshTransferRefresh,
@@ -347,7 +348,6 @@ enum Kind {
     SshAgents(String, bool),
     SshTest(String),
     SshRemove(String),
-    SshTransferPick(ssh_transfer::Direction),
     SshTransfers(ssh_transfer::Change),
 }
 pub struct Update {
@@ -394,8 +394,7 @@ enum Reply {
     Pairing(Box<external::PairingRead>),
     Discovery(Box<medousa_types::ExternalMuseDiscoveryStatus>),
     Created(Box<medousa_types::CreateExternalConversationResponse>),
-    SshTargets(Vec<ssh::Target>, bool),
-    SshTransferPicked(Option<ssh_transfer::Picked>),
+    SshTargets(Vec<ssh::Target>),
     SshInspected(Box<ssh::Inspection>),
     /// A server was saved: its id and name.
     SshSaved(String, String),
@@ -758,9 +757,6 @@ impl State {
         self.started
             && self.reading.is_empty()
             && self.workshop.as_ref().is_none_or(|w| w.kind == "local")
-    }
-    fn transfer_picker(&self) -> bool {
-        cfg!(unix) && self.local() && self.ssh.device_picker
     }
     fn agent_step(&mut self, account: &'static str, kind: Kind) {
         if self.agent_busy.is_none() && self.local() {
@@ -1623,99 +1619,91 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     }
                 }
             }
-            Action::SshTransferSelect(id) if s.ssh.busy.is_none() && s.ssh.picking.is_none() => {
+            Action::SshTransferSelect(id) if s.ssh.busy.is_none() && s.ssh.reading.is_none() => {
                 s.forget_fields(&ssh_transfer::FIELDS);
-                s.ssh.selected = Some(id);
-                s.ssh.picked = None;
                 s.ssh.review = None;
-                s.ssh.direction = ssh_transfer::Direction::Upload;
+                s.ssh.local_kind = Default::default();
+                s.ssh.remote_kind = Default::default();
+                s.ssh.selected = if s.ssh.selected.as_ref() == Some(&id) {
+                    None
+                } else {
+                    Some(id)
+                };
                 s.ssh.note = None;
-                s.read_ssh();
             }
-            Action::SshTransferDirection(direction)
-                if s.ssh.picking.is_none() && s.ssh.busy.is_none() =>
+            Action::SshTransferMode(id, mode)
+                if s.ssh.busy.is_none() && s.ssh.reading.is_none() && s.reading.is_empty() =>
             {
-                s.forget_fields(&ssh_transfer::FIELDS);
-                s.ssh.direction = direction;
-                s.ssh.picked = None;
-                s.ssh.review = None;
-            }
-            Action::SshTransferPick if s.ssh.picking.is_none() && s.ssh.busy.is_none() => {
-                s.ssh.review = None;
-                s.ssh.picked = None;
-                s.ssh.note = None;
-                s.ssh.picking = Some(s.enqueue(Kind::SshTransferPick(s.ssh.direction)));
-            }
-            Action::SshTransferReview
-                if s.reading.is_empty()
-                    && s.ssh.picking.is_none()
-                    && s.ssh.busy.is_none()
-                    && s.ssh.reading.is_none() =>
-            {
-                let result = (|| {
-                    let target = s
-                        .ssh
-                        .selected
-                        .as_deref()
-                        .and_then(|id| s.ssh.find(id))
-                        .cloned()
-                        .ok_or("Select a target first.")?;
-                    let get = |k| s.drafts.get(k).cloned().unwrap_or_default();
-                    let local_path = s
-                        .ssh
-                        .picked
-                        .as_ref()
-                        .map(|p| p.path.clone())
-                        .unwrap_or_else(|| get("transfer.local"));
-                    if s.transfer_picker() && s.ssh.picked.is_none() {
-                        return Err("Choose a local file or destination first.".into());
-                    }
-                    let (size_bytes, sha256) =
-                        match s.ssh.picked.as_ref().and_then(|p| p.metadata.clone()) {
-                            Some(metadata) => metadata,
-                            None => (
-                                get("transfer.size")
-                                    .trim()
-                                    .parse::<u64>()
-                                    .map_err(|_| "Enter an exact byte count.")?,
-                                get("transfer.digest").trim().to_owned(),
-                            ),
-                        };
-                    ssh_transfer::Change::add(
-                        target,
-                        ssh_transfer::Grant {
-                            direction: s.ssh.direction,
-                            local_path,
-                            remote_path: get("transfer.remote"),
-                            size_bytes,
-                            sha256,
-                        },
-                    )
-                })();
-                match result {
-                    Ok(change) => {
-                        s.ssh.review = Some(change);
-                        s.ssh.note = None;
-                    }
-                    Err(e) => {
-                        s.ssh.review = None;
-                        s.ssh.note = Some((e, false));
+                if let Some(target) = s.ssh.find(&id).cloned() {
+                    s.ssh.selected = Some(id);
+                    s.ssh.review = None;
+                    match ssh_transfer::Change::mode(target, mode) {
+                        Ok(change) if mode == ssh_transfer::Mode::Off => {
+                            s.ssh_change(ssh::Op::Transfers(change))
+                        }
+                        Ok(change) => s.ssh.review = Some(change),
+                        Err(e) => s.ssh.note = Some((e, false)),
                     }
                 }
             }
-            Action::SshTransferRevoke(index)
-                if s.ssh.picking.is_none() && s.ssh.busy.is_none() && s.ssh.reading.is_none() =>
+            Action::SshTransferKind(local, kind) => {
+                if local {
+                    s.ssh.local_kind = kind;
+                } else {
+                    s.ssh.remote_kind = kind;
+                }
+            }
+            Action::SshTransferAdd
+            | Action::SshTransferRemove(..)
+            | Action::SshTransferRevoke(_)
+                if s.ssh.busy.is_none() && s.ssh.reading.is_none() && s.reading.is_empty() =>
             {
-                s.ssh.review = s
+                let target = s
                     .ssh
                     .selected
                     .as_deref()
                     .and_then(|id| s.ssh.find(id))
-                    .cloned()
-                    .and_then(|t| ssh_transfer::Change::revoke(t, index));
+                    .cloned();
+                if let Some(target) = target {
+                    let result = match a {
+                        Action::SshTransferAdd => ssh_transfer::Change::add(
+                            target,
+                            ssh_transfer::Rule {
+                                local: ssh_transfer::PathRule {
+                                    kind: s.ssh.local_kind,
+                                    path: s
+                                        .drafts
+                                        .get("transfer.local")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                },
+                                remote: ssh_transfer::PathRule {
+                                    kind: s.ssh.remote_kind,
+                                    path: s
+                                        .drafts
+                                        .get("transfer.remote")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                },
+                                direction: ssh_transfer::RuleDirection::Both,
+                            },
+                        ),
+                        Action::SshTransferRemove(rule) => {
+                            ssh_transfer::Change::remove(target, &rule)
+                        }
+                        Action::SshTransferRevoke(grant) => {
+                            ssh_transfer::Change::revoke(target, &grant)
+                        }
+                        _ => unreachable!(),
+                    };
+                    match result {
+                        Ok(change) => s.ssh.review = Some(change),
+                        Err(e) => s.ssh.note = Some((e, false)),
+                    }
+                }
             }
             Action::SshTransferConfirm
-                if s.ssh.busy.is_none() && s.ssh.reading.is_none() && s.ssh.picking.is_none() =>
+                if s.ssh.busy.is_none() && s.ssh.reading.is_none() && s.reading.is_empty() =>
             {
                 if let Some(change) = s.ssh.review.take() {
                     s.ssh_change(ssh::Op::Transfers(change));
@@ -1725,23 +1713,16 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.ssh.review = None;
             }
             Action::SshTransferRefresh => {
-                s.ssh.review = None;
                 s.read_ssh();
             }
             Action::SshTransferSelect(_)
-            | Action::SshTransferDirection(_)
-            | Action::SshTransferPick
-            | Action::SshTransferReview
+            | Action::SshTransferMode(..)
+            | Action::SshTransferAdd
+            | Action::SshTransferRemove(..)
             | Action::SshTransferRevoke(_)
             | Action::SshTransferConfirm => {}
             Action::SshAgents(id, on) => {
                 if s.ssh.busy.is_none() {
-                    // Shown at once; the list read after confirms it.
-                    if let Some(Ok(list)) = s.ssh.targets.as_mut()
-                        && let Some(t) = list.iter_mut().find(|t| t.id == id)
-                    {
-                        t.agents = on;
-                    }
                     s.ssh_change(ssh::Op::Agents(id, on));
                 }
             }
@@ -2492,12 +2473,7 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
                 Err(e) => Err(e.to_string()),
             }
         }
-        Kind::SshList => ssh::list(client).await.map(|targets| {
-            Reply::SshTargets(targets, ssh_transfer::is_loopback(client.base_url()))
-        }),
-        Kind::SshTransferPick(direction) => ssh_transfer::pick(client, direction)
-            .await
-            .map(Reply::SshTransferPicked),
+        Kind::SshList => ssh::list(client).await.map(Reply::SshTargets),
         Kind::SshTransfers(change) => ssh_transfer::apply(client, change)
             .await
             .map(|()| Reply::Done),
@@ -2966,22 +2942,12 @@ async fn save_channel(client: &MedousaClient, plan: channels::Plan) -> Result<Re
 fn ssh_apply(w: &mut World, s: &mut State, u: &Update) -> bool {
     let serial = u.serial;
     let result = &u.result;
-    if s.ssh.picking == Some(serial) {
-        s.ssh.picking = None;
-        match result {
-            Ok(Reply::SshTransferPicked(picked)) => s.ssh.picked = picked.clone(),
-            Err(e) => s.ssh.note = Some((e.clone(), false)),
-            _ => {}
-        }
-        return true;
-    }
     if s.ssh.reading == Some(serial) {
         s.ssh.reading = None;
         s.ssh.review = None;
         match result {
-            Ok(Reply::SshTargets(list, device_picker)) => {
+            Ok(Reply::SshTargets(list)) => {
                 s.ssh.targets = Some(Ok(list.clone()));
-                s.ssh.device_picker = *device_picker;
             }
             Err(e) => s.ssh.targets = Some(Err(e.clone())),
             _ => {}
@@ -3039,13 +3005,15 @@ fn ssh_apply(w: &mut World, s: &mut State, u: &Update) -> bool {
         }
         (ssh::Op::Transfers(_), Ok(_)) => {
             s.forget_fields(&ssh_transfer::FIELDS);
-            s.ssh.picked = None;
             s.read_ssh();
-            Some((format!("File grants updated for {name}."), true))
+            Some((
+                format!("File transfer permissions updated for {name}."),
+                true,
+            ))
         }
         (ssh::Op::Transfers(_), Err(e)) => {
             s.read_ssh();
-            Some((format!("File grant update not confirmed: {e}"), false))
+            Some((format!("File transfer update not confirmed: {e}"), false))
         }
         (ssh::Op::Agents(..), Err(e)) => {
             s.read_ssh();
@@ -3761,7 +3729,6 @@ pub fn apply(w: &mut World, u: Update) {
                 | Reply::Discovery(_)
                 | Reply::Created(_)
                 | Reply::SshTargets(..)
-                | Reply::SshTransferPicked(_)
                 | Reply::SshInspected(_)
                 | Reply::SshSaved(..),
             ) => {}
