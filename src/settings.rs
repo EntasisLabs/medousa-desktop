@@ -247,6 +247,7 @@ enum Action {
     SshTransferSelect(String),
     SshTransferMode(String, ssh_transfer::Mode),
     SshTransferKind(bool, ssh_transfer::PathKind),
+    SshTransferDirection(ssh_transfer::RuleDirection),
     SshTransferAdd,
     SshTransferRemove(ssh_transfer::Rule),
     SshTransferRevoke(ssh_transfer::Grant),
@@ -1624,6 +1625,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.ssh.review = None;
                 s.ssh.local_kind = Default::default();
                 s.ssh.remote_kind = Default::default();
+                s.ssh.direction = Default::default();
                 s.ssh.selected = if s.ssh.selected.as_ref() == Some(&id) {
                     None
                 } else {
@@ -1635,6 +1637,12 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 if s.ssh.busy.is_none() && s.ssh.reading.is_none() && s.reading.is_empty() =>
             {
                 if let Some(target) = s.ssh.find(&id).cloned() {
+                    if s.ssh.selected.as_ref() != Some(&id) {
+                        s.forget_fields(&ssh_transfer::FIELDS);
+                        s.ssh.local_kind = Default::default();
+                        s.ssh.remote_kind = Default::default();
+                        s.ssh.direction = Default::default();
+                    }
                     s.ssh.selected = Some(id);
                     s.ssh.review = None;
                     match ssh_transfer::Change::mode(target, mode) {
@@ -1652,6 +1660,9 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 } else {
                     s.ssh.remote_kind = kind;
                 }
+            }
+            Action::SshTransferDirection(direction) => {
+                s.ssh.direction = direction;
             }
             Action::SshTransferAdd
             | Action::SshTransferRemove(..)
@@ -1685,7 +1696,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                                         .cloned()
                                         .unwrap_or_default(),
                                 },
-                                direction: ssh_transfer::RuleDirection::Both,
+                                direction: s.ssh.direction,
                             },
                         ),
                         Action::SshTransferRemove(rule) => {

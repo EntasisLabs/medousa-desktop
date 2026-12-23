@@ -115,10 +115,15 @@ fn server(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target, idle: boo
     let mode = t.policy.as_ref().map(|p| p.mode());
     use super::super::ssh_transfer::Mode;
     let hint = match mode {
-        Some(Mode::Off) => "Off — update daemon to enable safely",
+        Some(Mode::Off) => "Off",
         Some(Mode::Full) => "Full — upload and download",
         Some(Mode::Restricted) => "Restricted — whitelist only",
         None => "Policy unsupported — update the daemon",
+    };
+    let hint = if t.supports_policy_updates() {
+        hint
+    } else {
+        "Policy updates unavailable — update daemon"
     };
     let side = row(w, body, "File transfers", hint);
     switch(
@@ -135,7 +140,7 @@ fn server(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target, idle: boo
                 Mode::Off
             },
         ),
-        idle && s.reading.is_empty() && mode.is_some_and(|m| m != Mode::Off),
+        idle && s.reading.is_empty() && t.supports_policy_updates(),
     );
     named_button(
         w,
@@ -281,7 +286,7 @@ fn grant_details(w: &mut World, p: Entity, grant: &super::super::ssh_transfer::G
 }
 
 fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
-    use super::super::ssh_transfer::{Mode, PathKind, Policy};
+    use super::super::ssh_transfer::{Mode, PathKind, Policy, RuleDirection};
     let p = well(w, body);
     label(
         w,
@@ -318,18 +323,21 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
         quiet(
             w,
             p,
-            "This daemon does not report supported file transfer policy. No policy changes can be made. Existing exact grants may still apply; turning Agents off revokes them.",
+            "This daemon does not report supported file transfer policy. No policy changes can be made. Existing exact grants may still apply. Update the daemon to manage them.",
         );
         for grant in t.grants.iter().flatten() {
             grant_details(w, p, grant);
         }
         return;
     };
-    quiet(
-        w,
-        p,
-        "This daemon lacks atomic permission updates. Enabling or changing restrictions is unavailable until it is updated. You can still turn transfers off.",
-    );
+    let editable = idle && t.supports_policy_updates();
+    if !t.supports_policy_updates() {
+        quiet(
+            w,
+            p,
+            "This daemon lacks atomic permission updates. Update it before changing transfer permissions.",
+        );
+    }
     if let Some(change) = s.ssh.review.clone() {
         label(
             w,
@@ -341,7 +349,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
             quiet(
                 w,
                 p,
-                "Allow full bidirectional filesystem access within the respective OS permissions? This removes whitelist restrictions.",
+                "Allow full bidirectional filesystem access within the respective OS permissions? This replaces all whitelist rules and legacy exact grants.",
             );
         } else {
             if let Policy::Restricted {
@@ -377,7 +385,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
             "Confirm",
             "Confirm file permission change".into(),
             Action::SshTransferConfirm,
-            false,
+            editable,
         );
         return;
     }
@@ -401,7 +409,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
             },
             name.into(),
             Action::SshTransferMode(t.id.clone(), mode),
-            false,
+            editable && policy.mode() != mode,
         );
     }
     if let Policy::Restricted {
@@ -424,7 +432,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
                 "Remove",
                 format!("Remove rule {} → {}", rule.local.path, rule.remote.path),
                 Action::SshTransferRemove(rule.clone()),
-                false,
+                editable,
             );
         }
         for (local, key, title, kind) in [
@@ -451,7 +459,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
                     },
                     format!("{title}: {name}"),
                     Action::SshTransferKind(local, k),
-                    idle,
+                    editable,
                 );
             }
             field(
@@ -466,6 +474,27 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
             );
         }
         let r = actions(w, p);
+        for (direction, name) in [
+            (RuleDirection::Both, "Both"),
+            (RuleDirection::Upload, "Upload"),
+            (RuleDirection::Download, "Download"),
+        ] {
+            let shown = if s.ssh.direction == direction {
+                format!("{name} ✓")
+            } else {
+                name.into()
+            };
+            named_button(
+                w,
+                r,
+                s,
+                &shown,
+                format!("Transfer direction: {name}"),
+                Action::SshTransferDirection(direction),
+                editable,
+            );
+        }
+        let r = actions(w, p);
         primary(
             w,
             r,
@@ -473,7 +502,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
             "Review rule",
             "Review whitelist rule".into(),
             Action::SshTransferAdd,
-            false,
+            editable,
         );
         if !legacy_grants.is_empty() {
             label(w, p, "Legacy exact grants", Typography::Label);
@@ -492,7 +521,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
                     "Revoke…",
                     format!("Revoke exact grant {}", grant.local_path),
                     Action::SshTransferRevoke(grant.clone()),
-                    false,
+                    editable,
                 );
             }
         }
@@ -500,7 +529,7 @@ fn transfers(w: &mut World, s: &mut State, body: Entity, t: &ssh::Target) {
     quiet(
         w,
         p,
-        "Switch File transfers off to revoke transfer access. SSH command access is independent.",
+        "Switch File transfers off to revoke access, clear permissions and cancel active transfers. Already published files remain. SSH command access is independent.",
     );
 }
 fn rule_details(w: &mut World, p: Entity, rule: &super::super::ssh_transfer::Rule) {

@@ -22,10 +22,11 @@ pub(crate) struct Target {
     pub agents: bool,
     pub grants: Option<Vec<transfer::Grant>>,
     pub policy: Option<transfer::Policy>,
+    pub policy_revision: Option<String>,
 }
 
 impl Target {
-    fn parse(v: &Value) -> Option<Self> {
+    pub(super) fn parse(v: &Value) -> Option<Self> {
         let host = v["host"].as_str()?.to_string();
         Some(Self {
             id: v["target_id"].as_str()?.into(),
@@ -35,8 +36,15 @@ impl Target {
             agents: v["agent_access"].as_bool().unwrap_or(false),
             grants: serde_json::from_value(v["transfer_grants"].clone()).ok(),
             policy: serde_json::from_value(v["transfer_policy"].clone()).ok(),
+            policy_revision: v["transfer_policy_revision"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned),
             host,
         })
+    }
+    pub fn supports_policy_updates(&self) -> bool {
+        self.policy.is_some() && self.policy_revision.as_ref().is_some_and(|r| !r.is_empty())
     }
     /// `user@host`, with the port when it isn't the usual one.
     pub fn address(&self) -> String {
@@ -118,6 +126,7 @@ pub(crate) struct Panel {
     pub selected: Option<String>,
     pub local_kind: transfer::PathKind,
     pub remote_kind: transfer::PathKind,
+    pub direction: transfer::RuleDirection,
     pub review: Option<transfer::Change>,
 }
 

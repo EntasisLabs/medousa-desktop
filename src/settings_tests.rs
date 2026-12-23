@@ -3320,6 +3320,7 @@ fn ssh_target(id: &str, name: &str, agents: bool) -> ssh::Target {
         agents,
         grants: Some(vec![]),
         policy: Some(ssh_transfer::Policy::new(ssh_transfer::Mode::Off)),
+        policy_revision: Some("fixture-revision".into()),
     }
 }
 
@@ -3393,11 +3394,107 @@ fn ssh_file_switch_revokes_and_waits_for_authoritative_read() {
         },
     );
     app.update();
+    assert!(texts(app.world()).iter().any(|t| t == "Off"));
+}
+
+#[test]
+fn ssh_full_enable_requires_fresh_confirmation_after_conflict() {
+    use ssh_transfer::{Mode, Policy};
+    let mut target = ssh_target("ssh-1", "Media", false);
+    let mut app = ssh_open(vec![target.clone()]);
+    with_state(app.world_mut(), |_, s| {
+        s.reading.clear();
+        s.redraw = true;
+    });
+    click(&mut app, "File transfers for Media");
+    let panel = &state(app.world()).unwrap().ssh;
+    assert!(panel.busy.is_none());
+    assert_eq!(panel.review.as_ref().unwrap().policy, Policy::Full);
+    click(&mut app, "Confirm file permission change");
+    let panel = &state(app.world()).unwrap().ssh;
+    let (serial, op) = panel.busy.clone().unwrap();
     assert!(
-        texts(app.world())
-            .iter()
-            .any(|t| t == "Off — update daemon to enable safely")
+        matches!(op, ssh::Op::Transfers(c) if c.target.policy_revision.as_deref() == Some("fixture-revision") && c.policy.mode() == Mode::Full)
     );
+    assert_eq!(panel.find("ssh-1").unwrap().policy, Some(Policy::Off));
+    apply(app.world_mut(), Update { serial, result: Err("Permissions changed elsewhere. Review the refreshed permissions and confirm your edit again.".into()) });
+    let panel = &state(app.world()).unwrap().ssh;
+    assert!(panel.review.is_none() && panel.busy.is_none());
+    let read = panel.reading.unwrap();
+    target.policy_revision = Some("new-revision".into());
+    target.policy = Some(Policy::new(Mode::Restricted));
+    apply(
+        app.world_mut(),
+        Update {
+            serial: read,
+            result: Ok(Reply::SshTargets(vec![target])),
+        },
+    );
+    app.update();
+    let panel = &state(app.world()).unwrap().ssh;
+    assert!(panel.review.is_none() && panel.busy.is_none());
+    assert!(named(app.world(), "Confirm file permission change").is_none());
+    click(&mut app, "Full access");
+    let panel = &state(app.world()).unwrap().ssh;
+    assert_eq!(
+        panel
+            .review
+            .as_ref()
+            .unwrap()
+            .target
+            .policy_revision
+            .as_deref(),
+        Some("new-revision")
+    );
+    assert!(panel.busy.is_none());
+    click(&mut app, "Cancel file permission change");
+    assert!(state(app.world()).unwrap().ssh.review.is_none());
+}
+
+#[test]
+fn ssh_whitelist_review_preserves_migrated_grant_and_direction() {
+    use ssh_transfer::{Direction, Grant, Policy, RuleDirection};
+    let grant = Grant {
+        direction: Direction::Download,
+        local_path: "/tmp/legacy".into(),
+        remote_path: "/data/legacy".into(),
+        size_bytes: 3,
+        sha256: "a".repeat(64),
+    };
+    let mut target = ssh_target("ssh-1", "Media", false);
+    target.policy = Some(Policy::Restricted {
+        rules: vec![],
+        legacy_grants: vec![grant.clone()],
+    });
+    let mut app = ssh_open(vec![target]);
+    with_state(app.world_mut(), |_, s| {
+        s.reading.clear();
+        s.redraw = true;
+    });
+    click(&mut app, "File permissions for Media");
+    click(&mut app, "Transfer direction: Upload");
+    type_into(&mut app, "Workshop path", "/tmp/project");
+    type_into(&mut app, "Server path", "/data/project");
+    click(&mut app, "Review whitelist rule");
+    let panel = &state(app.world()).unwrap().ssh;
+    assert!(panel.busy.is_none());
+    let Policy::Restricted {
+        rules,
+        legacy_grants,
+    } = &panel.review.as_ref().unwrap().policy
+    else {
+        panic!("restricted policy")
+    };
+    assert_eq!(legacy_grants, &[grant]);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].direction, RuleDirection::Upload);
+    assert_eq!(rules[0].local.path, "/tmp/project");
+    assert_eq!(rules[0].remote.path, "/data/project");
+    click(&mut app, "Confirm file permission change");
+    assert!(matches!(
+        state(app.world()).unwrap().ssh.busy,
+        Some((_, ssh::Op::Transfers(_)))
+    ));
 }
 
 #[test]

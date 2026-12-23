@@ -14,6 +14,7 @@ pub enum Direction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub direction: Direction,
     pub local_path: String,
@@ -73,11 +74,12 @@ pub struct PathRule {
     pub kind: PathKind,
     pub path: String,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleDirection {
     Upload,
     Download,
+    #[default]
     Both,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +95,9 @@ pub enum Policy {
     Off,
     Full,
     Restricted {
+        #[serde(default)]
         rules: Vec<Rule>,
+        #[serde(default)]
         legacy_grants: Vec<Grant>,
     },
 }
@@ -123,6 +127,11 @@ pub struct Change {
 }
 impl Change {
     pub fn mode(target: Target, mode: Mode) -> Result<Self, String> {
+        if !target.supports_policy_updates() {
+            return Err(
+                "Atomic file transfer policy updates unavailable. Update the daemon.".into(),
+            );
+        }
         let previous = target
             .policy
             .as_ref()
@@ -181,15 +190,23 @@ impl Change {
     }
 }
 
-// The observed daemon contract accepts a whole policy, without CAS. Off
-// is safe even against a concurrent edit: it cannot broaden access. Full
-// and restricted replacement must wait for atomic compare-and-set support.
+// Send the revision captured with the reviewed policy, never a freshly fetched
+// revision. A stale edit must be reconstructed and confirmed by the operator.
+#[derive(Serialize)]
+struct PolicyUpdate<'a> {
+    expected_revision: &'a str,
+    #[serde(flatten)]
+    policy: &'a Policy,
+}
+
 pub async fn apply(client: &MedousaClient, change: Change) -> Result<(), String> {
-    if change.target.policy.is_none() || change.policy != Policy::Off {
-        return Err(
-            "Daemon does not support atomic file transfer policy updates; update required.".into(),
-        );
+    if !change.target.supports_policy_updates() {
+        return Err("Atomic file transfer policy updates unavailable. Update the daemon.".into());
     }
+    let update = PolicyUpdate {
+        expected_revision: change.target.policy_revision.as_deref().unwrap(),
+        policy: &change.policy,
+    };
     let response: serde_json::Value = client
         .http()
         .post(
@@ -197,12 +214,20 @@ pub async fn apply(client: &MedousaClient, change: Change) -> Result<(), String>
                 "/v1/ssh/targets/{}/transfer-policy",
                 urlencoding::encode(&change.target.id)
             ),
-            &change.policy,
+            &update,
         )
         .await
-        .map_err(super::ssh::reason)?;
+        .map_err(|e| {
+            if matches!(&e, medousa_sdk::SdkError::Http(message) if message.starts_with("409 ")) {
+                "Permissions changed elsewhere. Review the refreshed permissions and confirm your edit again.".into()
+            } else {
+                super::ssh::reason(e)
+            }
+        })?;
     if response["ok"] != true {
-        return Err("Daemon did not confirm revocation; refresh before retrying.".into());
+        return Err(
+            "Daemon did not confirm the permission update; refresh before retrying.".into(),
+        );
     }
     Ok(())
 }
@@ -221,6 +246,7 @@ mod tests {
             agents: false,
             grants: None,
             policy,
+            policy_revision: Some("revision-opaque".into()),
         }
     }
     #[test]
@@ -237,9 +263,36 @@ mod tests {
         );
         assert!(Change::mode(target(None), Mode::Full).is_err());
     }
+    #[test]
+    fn migrated_listing_preserves_legacy_grants_on_rule_edits() {
+        let grant = json!({"direction":"download","local_path":"/tmp/a","remote_path":"/data/b","size_bytes":3,"sha256":"a".repeat(64)});
+        let rule = json!({"local":{"kind":"directory","path":"/tmp/project"},"remote":{"kind":"exact","path":"/data/b"},"direction":"upload"});
+        let mut listing = json!({"target_id":"fixture","name":"Fixture","host":"fixture.invalid","port":22,"username":"fixture","agent_access":false,"transfer_grants":[],"transfer_policy_revision":"opaque:27","transfer_policy":{"mode":"restricted","rules":[],"legacy_grants":[grant.clone()]}});
+        let target = Target::parse(&listing).unwrap();
+        let change = Change::add(target, serde_json::from_value(rule.clone()).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(PolicyUpdate {
+                expected_revision: change.target.policy_revision.as_deref().unwrap(),
+                policy: &change.policy
+            })
+            .unwrap(),
+            json!({"mode":"restricted","expected_revision":"opaque:27","rules":[rule],"legacy_grants":[grant]})
+        );
+        for revision in [json!(null), json!(1), json!("")] {
+            listing["transfer_policy_revision"] = revision;
+            let old = Target::parse(&listing).unwrap();
+            assert!(!old.supports_policy_updates());
+            assert!(Change::mode(old.clone(), Mode::Full).is_err());
+            assert!(Change::mode(old, Mode::Off).is_err());
+        }
+    }
+
     #[tokio::test]
-    async fn mock_contract_only_revokes_and_rejects_unconfirmed_response() {
-        use axum::{Json, Router, routing::post};
+    async fn mock_contract_posts_captured_revision_once_and_handles_conflict() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::{Arc, Mutex};
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = MedousaClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
@@ -247,32 +300,72 @@ mod tests {
                 listener,
                 Router::new().route(
                     "/v1/ssh/targets/fixture/transfer-policy",
-                    post(|Json(body): Json<serde_json::Value>| async move {
-                        assert_eq!(body, json!({"mode":"off"}));
-                        Json(json!({"ok":false}))
+                    post(move |Json(body): Json<serde_json::Value>| {
+                        let observed = observed.clone();
+                        async move {
+                            observed.lock().unwrap().push(body.clone());
+                            match body["expected_revision"].as_str() {
+                                Some("stale") => {
+                                    (StatusCode::CONFLICT, "stale transfer policy").into_response()
+                                }
+                                Some("active") => (
+                                    StatusCode::BAD_REQUEST,
+                                    "wait for active transfers before modifying policy",
+                                )
+                                    .into_response(),
+                                Some("invalid") => {
+                                    (StatusCode::UNPROCESSABLE_ENTITY, "invalid revision")
+                                        .into_response()
+                                }
+                                Some("unconfirmed") => Json(json!({"ok":false})).into_response(),
+                                _ => Json(json!({"ok":true})).into_response(),
+                            }
+                        }
                     }),
                 ),
             )
             .await
             .unwrap()
         });
+        for (revision, mode, expected) in [
+            ("revision-opaque", Mode::Full, None),
+            ("stale", Mode::Off, Some("confirm your edit again")),
+            ("active", Mode::Restricted, Some("active transfers")),
+            ("invalid", Mode::Off, Some("revision")),
+            ("unconfirmed", Mode::Off, Some("did not confirm")),
+        ] {
+            let mut target = target(Some(Policy::Off));
+            target.policy_revision = Some(revision.into());
+            let change = Change::mode(target, mode).unwrap();
+            let result = apply(&client, change).await;
+            if let Some(expected) = expected {
+                assert!(result.unwrap_err().contains(expected));
+            } else {
+                result.unwrap();
+            }
+        }
+        let mut old = target(Some(Policy::Full));
+        old.policy_revision = None;
         assert!(
             apply(
                 &client,
-                Change::mode(target(Some(Policy::Off)), Mode::Full).unwrap()
+                Change {
+                    target: old,
+                    policy: Policy::Off
+                }
             )
             .await
-            .unwrap_err()
-            .contains("atomic")
+            .is_err()
         );
-        assert!(
-            apply(
-                &client,
-                Change::mode(target(Some(Policy::Full)), Mode::Off).unwrap()
-            )
-            .await
-            .unwrap_err()
-            .contains("did not confirm")
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                json!({"mode":"full","expected_revision":"revision-opaque"}),
+                json!({"mode":"off","expected_revision":"stale"}),
+                json!({"mode":"restricted","expected_revision":"active","rules":[],"legacy_grants":[]}),
+                json!({"mode":"off","expected_revision":"invalid"}),
+                json!({"mode":"off","expected_revision":"unconfirmed"})
+            ]
         );
         server.abort();
     }
