@@ -44,14 +44,14 @@ pub(crate) const BACKENDS: [Choice; 3] = [
     (
         "surreal-mem",
         "Surreal (memory)",
-        "Default — fast in-process store",
+        "Cleared when the engine stops",
     ),
     (
         "in-memory",
         "In-memory",
         "Ephemeral — cleared when the engine stops",
     ),
-    ("surreal-kv", "Surreal (disk)", "Persists across restarts"),
+    ("surreal-kv", "Surreal (disk)", "Default — persists across restarts"),
 ];
 
 /// A picker: its record field, its default, and its choices.
@@ -78,7 +78,7 @@ pub(crate) const WEB_SEARCH: Pick = Pick {
 };
 pub(crate) const BACKEND: Pick = Pick {
     key: "backend",
-    default: "surreal-mem",
+    default: "surreal-kv",
     choices: &BACKENDS,
 };
 
@@ -558,7 +558,11 @@ mod tests {
         assert_eq!(SPECIALIST.chosen(&d).1, "When needed");
         assert!(!SHELL_TOOLS.on(&d));
         assert_eq!(TOOL_ROUNDS.value(&d).round(), 30.);
-        assert_eq!(BACKEND.chosen(&d).1, "Surreal (memory)");
+        assert_eq!(BACKEND.chosen(&d).1, "Surreal (disk)");
+        assert_eq!(
+            BACKEND.chosen(&json!({"backend": "surreal-mem"})).1,
+            "Surreal (memory)"
+        );
         assert_eq!(WEB_SEARCH.chosen(&d).1, "Auto (capability order)");
         assert!(SEARCH_FALLBACKS.on(&d));
         assert_eq!(SHELL_TIMEOUT.shown(&d), "30 s");
