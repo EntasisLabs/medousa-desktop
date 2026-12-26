@@ -128,7 +128,7 @@ pub async fn execute(client: &MedousaClient, request: Request) -> Update {
 async fn execute_inner(client: &MedousaClient, request: &Request) -> Result<Outcome, String> {
     validate(&request.command)?;
     if request.binding.authority.is_empty() {
-        return Err("Choose an owning workshop before accessing Bots.".into());
+        return Err("Choose a workshop to see its bots.".into());
     }
     // Identity comes from authenticated /v1/health through the same pinned SDK
     // transport, never the anonymous liveness endpoint or a URL-derived label.
@@ -344,6 +344,7 @@ mod tests {
                         Err(e) => panic!("{e}"),
                     }
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

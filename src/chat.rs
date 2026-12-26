@@ -113,7 +113,7 @@ impl Chat {
         }
         self.uncertain = false;
         self.status = if self.busy() {
-            "Reattached · receiving daemon events"
+            "Reconnected · receiving updates"
         } else {
             "Connected"
         }

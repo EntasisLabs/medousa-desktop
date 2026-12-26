@@ -116,6 +116,10 @@ pub enum Update {
         summaries: Vec<medousa_types::SessionHistorySummary>,
     },
     Sessions(Vec<(String, String)>),
+    ChatListFailed {
+        query: String,
+        revision: Option<u64>,
+    },
     SessionsPage {
         query: String,
         rows: Vec<(String, String)>,
@@ -266,7 +270,7 @@ impl Command {
         };
         crate::routing::SessionKey::parse(session).map(|k| k.authority)
     }
-    fn into_wire(mut self, authority: &str) -> Result<Self, String> {
+    pub(crate) fn into_wire(mut self, authority: &str) -> Result<Self, String> {
         let session = match &mut self {
             Self::Open(s)
             | Self::Refresh(s, _)
@@ -293,7 +297,7 @@ pub fn client(origin: &str, data_dir: &std::path::Path) -> Result<MedousaClient,
     // Same first-party local boundary as Tauri. Load only: never provision,
     // rotate, copy, or persist credentials. No pairing or remote fallback.
     let secret = medousa_local_credential::load_home_local_secret(data_dir)
-        .map_err(|_| "Local credential unavailable for the selected workshop. Check its daemon startup/auth state and matching data directory; Medousa does not create or copy credentials.".to_string())?;
+        .map_err(|_| "Couldn't sign in to this workshop on this Mac. Make sure the workshop is running and uses this Mac's Medousa data folder.".to_string())?;
     let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", secret.token()))
         .map_err(|_| "Invalid local credential".to_string())?;
     auth.set_sensitive(true);
@@ -418,20 +422,7 @@ async fn sessions(
     let summaries = page.sessions;
     let rows = summaries
         .iter()
-        .cloned()
-        .map(|session| {
-            let label = session
-                .display_name
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if session.preview.is_empty() {
-                        session.session_id.clone()
-                    } else {
-                        session.preview
-                    }
-                });
-            (session.session_id, label)
-        })
+        .map(|session| (session.session_id.clone(), session_label(session)))
         .collect();
     Ok(Update::SessionsPage {
         query: query.into(),
@@ -440,6 +431,40 @@ async fn sessions(
         cursor: page.next_cursor,
         append: cursor.is_some(),
     })
+}
+
+/// The name this native app gave every new chat before the workshop could
+/// name it from its first message. Such chats read as unnamed.
+pub(crate) const LEGACY_DEFAULT_NAME: &str = "Today";
+/// A chat's name, or for an unnamed one, the start of its first line.
+pub(crate) fn session_label(session: &medousa_types::SessionHistorySummary) -> String {
+    session
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != LEGACY_DEFAULT_NAME)
+        .map(str::to_owned)
+        .or_else(|| short_title(&session.preview))
+        .unwrap_or_else(|| session.session_id.clone())
+}
+/// The first line of some text, without markdown marks, at most 48 characters:
+/// the same length the workshop uses when it names a chat.
+pub(crate) fn short_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut short: String = line.chars().take(48).collect();
+    if short.len() < line.len() {
+        short = short.trim_end().to_owned();
+        short.push('…');
+    }
+    Some(short)
 }
 
 fn discover_page(update: &Update, pages: &mpsc::UnboundedSender<Vec<(String, String)>>) {
@@ -634,7 +659,8 @@ async fn create_chat(
             catalog: Some("single".into()),
             member_profile_ids: None,
             agent_profile_id: None,
-            display_name: Some("Today".into()),
+            // Unnamed, so the workshop names it from the first message.
+            display_name: None,
         })
         .await?;
     client
@@ -860,7 +886,7 @@ pub(crate) async fn serve(
             incoming,
         )))
     };
-    {
+    if tx.authority.is_empty() {
         let client = client.clone();
         let tx = tx.clone();
         let pages = pages.clone();
@@ -868,7 +894,7 @@ pub(crate) async fn serve(
             let started = std::time::Instant::now();
             let initial = sessions(&client, "", None).await.unwrap_or_else(|_| {
                 Update::Notice(
-                    "Chat list unavailable. Check the local daemon connection and retry.".into(),
+                    "Couldn't load your chats. Make sure your workshop is running, then try again.".into(),
                 )
             });
             discover_page(&initial, &pages);
@@ -1128,7 +1154,10 @@ pub(crate) async fn serve(
             });
             continue;
         }
-        let metadata = matches!(command, Command::List(_) | Command::More { .. });
+        let list_query = match &command {
+            Command::List(query) | Command::More { query, .. } => Some(query.trim().to_owned()),
+            _ => None,
+        };
         let mutation = matches!(
             command,
             Command::Rename { .. } | Command::Delete(_) | Command::Fork(..)
@@ -1155,7 +1184,15 @@ pub(crate) async fn serve(
                             ..Default::default()
                         };
                         let Ok(page) = client.sessions().list_page(&request).await else {
-                            break;
+                            emit(
+                                &tx,
+                                generation,
+                                Update::ChatListFailed {
+                                    query,
+                                    revision: Some(revision),
+                                },
+                            );
+                            return;
                         };
                         if page.sessions.is_empty() {
                             break;
@@ -1230,7 +1267,7 @@ pub(crate) async fn serve(
                     let response = match c.interactive().start_turn(&request).await {
                         Ok(r) => r,
                         Err(_) => {
-                            emit(&out, generation, Update::Failure("Turn admission failed (check daemon/auth); outcome may be unknown".into()));
+                            emit(&out, generation, Update::Failure("Couldn't confirm the workshop received this message. Check the chat before sending it again.".into()));
                             return;
                         }
                     };
@@ -1256,8 +1293,8 @@ pub(crate) async fn serve(
         };
         // Avoid raw server response bodies: they can carry sensitive diagnostics.
         let update = result.unwrap_or_else(|_| {
-            if metadata {
-                Update::Notice("Chat list/search unavailable. Check the local daemon connection and retry.".into())
+            if let Some(query) = list_query {
+                Update::ChatListFailed { query, revision: None }
             } else if mutation {
                 Update::Notice("Session change failed; outcome may be unknown. Reload to reconcile before retrying; no automatic replay.".into())
             } else {

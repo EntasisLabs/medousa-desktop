@@ -25,6 +25,90 @@ pub(super) fn remote(v: &Value) -> bool {
         && v["session_id"].as_str().is_some_and(|s| !s.is_empty())
 }
 
+/// The workshop sets HostKeyAlias to the saved target ID. Never infer a
+/// target from a display name or show the SSH arguments (including key paths).
+pub(super) fn live_target(v: &Value) -> Option<&str> {
+    if !remote(v) || !v["work_id"].is_null() || v["exited"].as_bool() != Some(false) {
+        return None;
+    }
+    let args = v["argv"].as_array()?;
+    if args.first()?.as_str()? != "ssh" {
+        return None;
+    }
+    args.windows(2).find_map(|pair| {
+        if pair[0] != "-o" {
+            return None;
+        }
+        pair[1]
+            .as_str()?
+            .strip_prefix("HostKeyAlias=")
+            .filter(|id| !id.is_empty())
+    })
+}
+
+pub(super) fn name(d: &View, target: &str) -> String {
+    if let Servers::Ready(servers) = &d.servers
+        && let Some(server) = servers.iter().find(|server| server.id == target)
+    {
+        return server.name.clone();
+    }
+    "SSH session".into()
+}
+
+pub(super) fn running(w: &mut World, d: &mut View, parent: Entity, landing: bool) {
+    let mut first = true;
+    for session in &d.sessions {
+        let Some(target) = live_target(session) else {
+            continue;
+        };
+        if first {
+            if landing {
+                visual::landing_section(w, parent, "Live SSH sessions");
+            } else {
+                sidebar_heading(w, parent, "Live SSH sessions");
+            }
+            first = false;
+        }
+        let shell = session["session_id"].as_str().unwrap();
+        let short: String = shell.chars().take(8).collect();
+        let server = name(d, target);
+        let attached = d
+            .panes
+            .iter()
+            .find(|(_, p)| p.session.as_deref() == Some(shell));
+        let selected = attached.is_some_and(|(id, _)| d.selected == Some(*id));
+        let verb = if attached.is_some_and(|(_, p)| p.connected) {
+            "Open"
+        } else {
+            "Take over"
+        };
+        let id = next();
+        d.actions
+            .insert(id, Action::Attach(String::new(), shell.into()));
+        let h = if landing {
+            visual::landing_row(w, parent, id, &format!("{verb} · {server}"), Some(short))
+        } else {
+            sidebar_row(
+                w,
+                parent,
+                id,
+                Icon::Globe,
+                &server,
+                Some(format!("{verb} · {short}")),
+                selected,
+                true,
+            )
+        };
+        visual::action_hint(
+            w,
+            h.root,
+            &format!(
+                "{verb} · {server}\nThis terminal stays shared with other participants.\nSession: {shell}"
+            ),
+        );
+    }
+}
+
 pub(super) async fn list(client: &MedousaClient) -> Result<Vec<Server>, String> {
     let value: Value = client
         .http()
@@ -82,12 +166,14 @@ pub fn servers(w: &World) -> Servers {
         .map(|d| d.servers.clone())
         .unwrap_or_default()
 }
+pub(super) fn request_list(w: &World) -> bool {
+    w.resource::<Service>()
+        .and_then(|s| s.servers.as_ref())
+        .is_some_and(|tx| tx.try_send(()).is_ok())
+}
 /// Fetch them again, keeping what is listed until the answer arrives.
 pub fn load_servers(w: &mut World) {
-    let asked = w
-        .resource::<Service>()
-        .and_then(|s| s.servers.as_ref())
-        .is_some_and(|tx| tx.try_send(()).is_ok());
+    let asked = request_list(w);
     if let Some(d) = w.resource_mut::<ViewState>().and_then(|s| s.0.as_mut()) {
         match (&d.servers, asked) {
             (Servers::Ready(_), _) => {}

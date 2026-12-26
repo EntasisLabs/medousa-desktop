@@ -2,7 +2,8 @@
 //! Wire summaries stay intact; grouping never changes catalog indices/routes.
 use super::*;
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use medousa_types::SessionHistorySummary;
+use medousa_app_core::session_sidebar::{Status, StatusTone, context};
+use medousa_types::{SessionHistorySummary, SessionSidebar};
 use std::collections::HashSet;
 
 const SECTION: u64 = 80;
@@ -460,6 +461,8 @@ pub(super) struct State {
     expanded: HashSet<String>,
     revealed: Option<(String, String)>,
     header_chip: Option<(Entity, Entity)>,
+    history_source: Option<String>,
+    source_menu: Option<SourceMenu>,
     collapsed: HashSet<usize>,
     initialized: bool,
     sections: [Option<Entity>; 5],
@@ -484,6 +487,15 @@ pub(super) fn receive(world: &mut World, summaries: Vec<SessionHistorySummary>, 
         s.summaries.insert(row.session_id.clone(), row);
     }
     s.revision += 1;
+}
+/// Still carries the placeholder name older builds gave every new chat.
+pub(super) fn legacy_named(world: &World, session: &str) -> bool {
+    world
+        .resource::<State>()
+        .and_then(|s| s.summaries.get(session))
+        .is_some_and(|r| {
+            r.display_name.as_deref().map(str::trim) == Some(crate::backend::LEGACY_DEFAULT_NAME)
+        })
 }
 pub(super) fn action(world: &mut World, id: u64) -> bool {
     ensure(world);
@@ -567,6 +579,140 @@ fn show(w: &mut World, entity: Entity, visible: bool) {
     }
 }
 
+struct SourceAnchor(u64);
+impl Component for SourceAnchor {}
+struct SourceMenu {
+    handle: MenuHandle,
+    choices: Vec<Option<String>>,
+    draft_route: Option<u64>,
+}
+pub(super) fn mark_owner_anchor(w: &mut World, anchor: Entity) {
+    w.insert(anchor, SourceAnchor(CHAT_OWNER));
+}
+pub(super) fn source(w: &World) -> Option<&str> {
+    w.resource::<State>()?.history_source.as_deref()
+}
+pub(super) fn open_sources(w: &mut World, draft: bool) {
+    if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Chat {
+        return;
+    }
+    let m = w.resource::<Model>().unwrap();
+    if draft && !draft_owner_editable(m) {
+        return;
+    }
+    let id = if draft { CHAT_OWNER } else { CHAT_SOURCE };
+    let ui = *w.resource::<Ui>().unwrap();
+    let parent = if draft {
+        ui.context_line
+    } else {
+        let Some((chip, _)) = w.resource::<State>().and_then(|s| s.header_chip) else {
+            return;
+        };
+        w.get::<Parent>(chip).unwrap().entity
+    };
+    let Some(anchor) = children_of(w, parent)
+        .into_iter()
+        .find(|e| w.get::<SourceAnchor>(*e).is_some_and(|a| a.0 == id) && !w.has::<Hidden>(*e))
+    else {
+        return;
+    };
+    let draft_route = draft.then_some(m.generation);
+    let current = if draft {
+        Some(m.owner.as_str())
+    } else {
+        source(w)
+    };
+    let choices: Vec<_> = (!draft)
+        .then_some(None)
+        .into_iter()
+        .chain(crate::workshops::owners(w).into_iter().map(Some))
+        .collect();
+    let items: Vec<_> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, owner)| {
+            let label = owner.as_ref().map_or_else(
+                || "All workshops".into(),
+                |owner| {
+                    let label = crate::workshops::source_label(w, owner);
+                    if crate::workshops::chat_available(w, owner) {
+                        label
+                    } else {
+                        format!("{label} (unavailable)")
+                    }
+                },
+            );
+            MenuItem::new(i as u64, label)
+                .checked(current == owner.as_deref())
+                .into()
+        })
+        .collect();
+    if let Ok(handle) = open_menu(w, anchor, MenuAt::Below, &items) {
+        w.resource_mut::<State>().unwrap().source_menu = Some(SourceMenu {
+            handle,
+            choices,
+            draft_route,
+        });
+    }
+}
+#[cfg(test)]
+pub(super) fn pick_source_fixture(w: &mut World, owner: Option<&str>) {
+    let menu = w
+        .resource::<State>()
+        .unwrap()
+        .source_menu
+        .as_ref()
+        .expect("source menu mounted");
+    let handle = menu.handle;
+    let item = menu
+        .choices
+        .iter()
+        .position(|o| o.as_deref() == owner)
+        .unwrap() as u64;
+    handle.close(w);
+    send(
+        w,
+        MenuPicked {
+            menu: handle.root,
+            item,
+        },
+    );
+    source_input(w);
+}
+pub(super) fn source_input(w: &mut World) {
+    let Some(menu) = w.resource::<State>().and_then(|s| s.source_menu.as_ref()) else {
+        return;
+    };
+    let root = menu.handle.root;
+    let Some(event) = events::<MenuPicked>(w)
+        .iter()
+        .find(|e| e.menu == root)
+        .copied()
+    else {
+        return;
+    };
+    let menu = w
+        .resource_mut::<State>()
+        .unwrap()
+        .source_menu
+        .take()
+        .unwrap();
+    let Some(choice) = menu.choices.get(event.item as usize) else {
+        return;
+    };
+    if let Some(route) = menu.draft_route {
+        if w.resource::<Model>().unwrap().generation == route
+            && let Some(owner) = choice
+        {
+            conversations::choose_draft_owner(w, owner);
+        }
+    } else {
+        w.resource_mut::<State>()
+            .unwrap()
+            .history_source
+            .clone_from(choice);
+    }
+}
 pub(super) fn header(w: &mut World, parent: Entity) {
     ensure(w);
     let identity = container(
@@ -621,9 +767,23 @@ pub(super) fn header(w: &mut World, parent: Entity) {
     w.get_mut::<Label>(label).unwrap().overflow = TextOverflow::Ellipsis;
     show(w, chip, false);
     w.resource_mut::<State>().unwrap().header_chip = Some((chip, label));
+    let retry = history_retry(w, parent, "Retry chat history");
+    show(w, retry, false);
 }
 
-// Keep both toolbar actions reachable at the minimum sidebar width.
+fn history_retry(w: &mut World, header: Entity, hint: &str) -> Entity {
+    let h = visual::icon_action(w, header, CHAT_HISTORY_RETRY, Icon::CircleAlert, hint, true);
+    w.insert(
+        h.label,
+        UiStyle {
+            foreground: Some(Token::WarningText.into()),
+            ..Default::default()
+        },
+    );
+    h.root
+}
+
+// Keep toolbar actions reachable at the minimum sidebar width.
 fn fit_header(w: &mut World, chip: Entity, label: Entity) {
     let identity = w.get::<Parent>(chip).unwrap().entity;
     let header = w.get::<Parent>(identity).unwrap().entity;
@@ -642,6 +802,13 @@ fn fit_header(w: &mut World, chip: Entity, label: Entity) {
     w.get_mut::<Layout>(header).unwrap().height = Size::Px(if stacked { 46. } else { 32. });
     w.get_mut::<visual::FitLabel>(label).unwrap().max =
         (width - if stacked { 32. } else { 79. }).clamp(12., 120.);
+    if let Some(filter) = children_of(w, identity)
+        .into_iter()
+        .find(|&e| rndr_ui::identity(w, e) == Some(UiId(CHAT_SOURCE)))
+    {
+        let fit = w.get_mut::<visual::FitLabel>(filter).unwrap();
+        fit.max = width.clamp(fit.min, 145.);
+    }
 }
 
 fn age(timestamp: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -665,14 +832,14 @@ struct FamilyLayout {
 fn family_layout(
     rows: &[(String, String)],
     state: &State,
-    bots: &HashSet<&str>,
+    excluded: &HashSet<&str>,
     pinned: &HashSet<usize>,
 ) -> FamilyLayout {
     let mut layout = FamilyLayout::default();
     let loaded: HashMap<_, _> = rows
         .iter()
         .enumerate()
-        .filter(|(_, (id, _))| !bots.contains(id.as_str()))
+        .filter(|(_, (id, _))| !excluded.contains(id.as_str()))
         .map(|(i, (id, _))| (id.as_str(), i))
         .collect();
     // A child with conflicting ownership stays independently reachable.
@@ -760,14 +927,146 @@ fn family_layout(
     layout
 }
 
+// Home/Tauri assigns connected provider records a separate shell address.
+// A native workshop chat's runtime (Codex, Hermes, etc.) is not its address.
+fn external_address(raw: &str) -> bool {
+    raw.strip_prefix("external-conversation:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(provider, id)| {
+            matches!(provider, "muse" | "grok_bot" | "instinct" | "dots") && !id.trim().is_empty()
+        })
+}
+
+const MARK_SIZE: f32 = 14.;
+
+#[derive(Clone, Copy)]
+enum RuntimeMark {
+    Medousa,
+    Codex,
+    Cursor,
+}
+
+impl RuntimeMark {
+    fn for_runtime(runtime: &str) -> Option<Self> {
+        match runtime {
+            "medousa" => Some(Self::Medousa),
+            "codex" => Some(Self::Codex),
+            "cursor" => Some(Self::Cursor),
+            // Tauri renders Hermes with a caduceus text glyph, not a logo asset.
+            _ => None,
+        }
+    }
+
+    fn image(self, w: &mut World, dark: bool) -> u64 {
+        // Vendor variants from Home/Tauri's ExternalAgentLogo.
+        let (index, svg): (u64, &[u8]) = match (self, dark) {
+            (Self::Medousa, _) => {
+                return crate::bot_assets::texture(w, crate::bot_assets::DEFAULT_KEY, MARK_SIZE);
+            }
+            (Self::Codex, true) => (0, include_bytes!("../assets/openai-blossom-white.svg")),
+            (Self::Codex, false) => (1, include_bytes!("../assets/openai-blossom-black.svg")),
+            (Self::Cursor, true) => (2, include_bytes!("../assets/cursor-cube-dark.svg")),
+            (Self::Cursor, false) => (3, include_bytes!("../assets/cursor-cube-light.svg")),
+        };
+        let id = 0x5347_4c4f_474f_0000 | index;
+        if !w.has_resource::<RuntimeMarksLoaded>() {
+            w.insert_resource(RuntimeMarksLoaded::default());
+        }
+        if w.resource_mut::<RuntimeMarksLoaded>().unwrap().0.insert(id) {
+            let image = rndr_render::decode_svg(svg, 64, 64).expect("bundled runtime mark");
+            rndr_render::load_rgba(w, id, image.width, image.height, image.rgba).unwrap();
+        }
+        id
+    }
+}
+
+#[derive(Default)]
+struct RuntimeMarksLoaded(HashSet<u64>);
+
+// RNDR's regular secondary label is still used for text fallbacks.
+#[derive(Clone, Copy)]
+struct MarkedSubtitle {
+    root: Entity,
+    mark: Entity,
+    label: Entity,
+}
+impl Component for MarkedSubtitle {}
+
+fn set_marked_subtitle(
+    w: &mut World,
+    h: controls::ControlHandle,
+    mark: Option<RuntimeMark>,
+    details: Option<&str>,
+    dark: bool,
+) {
+    let existing = w.get::<MarkedSubtitle>(h.root).copied();
+    let Some(mark) = mark else {
+        if let Some(parts) = existing {
+            show(w, parts.root, false);
+        }
+        return;
+    };
+    let image = mark.image(w, dark);
+    let parts = existing.unwrap_or_else(|| {
+        let face = w.get::<Parent>(h.label).unwrap().entity;
+        let root = container(
+            w,
+            Some(face),
+            Layout {
+                width: Size::Fill,
+                height: Size::Hug,
+                gap: 4.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            root,
+            Padding {
+                left: 6.,
+                ..Default::default()
+            },
+        );
+        w.insert(
+            root,
+            Align {
+                items: Items::Center,
+                ..Default::default()
+            },
+        );
+        w.insert(root, IgnorePointer);
+        let mark = w.spawn((
+            Layout {
+                width: Size::Px(MARK_SIZE),
+                height: Size::Px(MARK_SIZE),
+                ..Layout::column()
+            },
+            ImageView::new(image),
+            IgnorePointer,
+        ));
+        set_parent(w, mark, root);
+        let label = text(w, root, "", Typography::Secondary).unwrap();
+        w.get_mut::<Label>(label).unwrap().overflow = TextOverflow::Ellipsis;
+        w.insert(label, IgnorePointer);
+        let parts = MarkedSubtitle { root, mark, label };
+        w.insert(h.root, parts);
+        parts
+    });
+    w.get_mut::<ImageView>(parts.mark).unwrap().image = image;
+    w.get_mut::<Label>(parts.label).unwrap().text = details.unwrap_or_default().into();
+    show(w, parts.label, details.is_some());
+    show(w, parts.root, true);
+}
+
 #[derive(Clone, Copy)]
 struct RowFace {
     meta: Entity,
     age: Entity,
+    attention_icon: Entity,
     turns: Entity,
     branch: Entity,
     arm: Entity,
     toggle: Option<Entity>,
+    hint: Option<Entity>,
 }
 impl Component for RowFace {}
 
@@ -777,19 +1076,27 @@ fn style_row(
     index: usize,
     title: &str,
     metadata: Option<(String, usize)>,
-    status: Option<&medousa_app_core::session_sidebar::Status>,
+    status: Option<&Status>,
+    mark_name: Option<&str>,
+    is_chat: bool,
     nested: bool,
     compact: bool,
     expanded: Option<bool>,
 ) {
     let face = w.get::<Parent>(h.label).unwrap().entity;
+    let attention = is_chat
+        && status.is_some_and(|s| s.tone == StatusTone::Attention && s.label == "Needs attention");
     w.insert(
         face,
         Padding {
             left: if nested { 33. } else { 18. },
             right: if metadata.is_some() && !compact {
                 status.map_or(86., |status| {
-                    (status.label.len() as f32 * 7. + 18.).max(60.)
+                    if attention {
+                        26.
+                    } else {
+                        (status.label.len() as f32 * 7. + 18.).max(60.)
+                    }
                 })
             } else {
                 4.
@@ -832,6 +1139,22 @@ fn style_row(
         w.insert(meta, IgnorePointer);
         let age = text(w, meta, "", Typography::Caption).unwrap();
         w.get_mut::<Layout>(age).unwrap().width = Size::Hug;
+        // Keep icon sizing and line-height overrides off the reusable text label.
+        let attention_icon = text(
+            w,
+            meta,
+            &Icon::CircleAlert.scalar().to_string(),
+            Typography::Caption,
+        )
+        .unwrap();
+        w.insert(attention_icon, visual::IconSize(14.));
+        w.insert(
+            attention_icon,
+            UiStyle {
+                foreground: Some(Token::WarningText.into()),
+                ..Default::default()
+            },
+        );
         let count = container(
             w,
             Some(meta),
@@ -900,10 +1223,12 @@ fn style_row(
         RowFace {
             meta,
             age,
+            attention_icon,
             turns,
             branch,
             arm,
             toggle: None,
+            hint: None,
         }
     };
     let position = if compact {
@@ -925,9 +1250,10 @@ fn style_row(
     w.insert(parts.meta, position);
     show(w, parts.meta, metadata.is_some());
     if let Some((age, count)) = metadata {
+        show(w, parts.age, !attention);
+        show(w, parts.attention_icon, attention);
         w.get_mut::<Label>(parts.age).unwrap().text =
             status.map(|s| s.label.clone()).unwrap_or(age);
-        use medousa_app_core::session_sidebar::StatusTone;
         let ink = match status.map(|s| s.tone) {
             Some(StatusTone::Attention) => Token::WarningText,
             Some(StatusTone::Review) => Token::InfoText,
@@ -993,6 +1319,21 @@ fn style_row(
     if let Some(toggle) = parts.toggle {
         show(w, toggle, expanded.is_some());
     }
+    // Anchor to the existing row: hover/focus don't need a second hit target.
+    let hint = match (mark_name, status.filter(|_| attention)) {
+        (Some(name), Some(status)) => Some(format!("{name} · {}", status.label)),
+        (Some(name), None) => Some(name.to_owned()),
+        (None, status) => status.map(|s| s.label.clone()),
+    };
+    if let Some(hint) = hint {
+        parts.hint = Some(visual::action_hint(w, h.root, &format!("{title} · {hint}")));
+    } else if let Some(root) = parts.hint.take() {
+        let _ = (rndr_ui::inputs::TooltipHandle {
+            root,
+            target: h.root,
+        })
+        .detach(w);
+    }
     w.insert(h.root, parts);
 }
 
@@ -1012,9 +1353,13 @@ pub(super) fn render(
     let revision = s.revision;
     let now = Utc::now();
     let today = now.with_timezone(&Local).date_naive();
-    let bots: HashSet<_> = rows
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let excluded: HashSet<_> = rows
         .iter()
-        .filter(|(id, _)| crate::bots::is_bot_session(world, id))
+        .filter(|(id, _)| {
+            crate::bots::is_bot_session(world, id)
+                || (is_chat && external_address(&crate::routing::wire_owned(id)))
+        })
         .map(|(id, _)| id.as_str())
         .collect();
     let owners: Vec<_> = rows
@@ -1025,9 +1370,22 @@ pub(super) fn render(
                 .or_else(|| authority.clone())
         })
         .collect();
-    let unique: HashSet<_> = owners.iter().flatten().collect();
-    let mixed = unique.len() > 1;
-    let workshop = if mixed {
+    let unique: HashSet<_> = owners
+        .iter()
+        .zip(rows)
+        .filter(|(_, (id, _))| !excluded.contains(id.as_str()))
+        .filter_map(|(owner, _)| owner.as_ref())
+        .collect();
+    let filter = is_chat.then(|| source(world).map(str::to_owned)).flatten();
+    let show_filter =
+        is_chat && (crate::workshops::chat_source_count(world) > 1 || filter.is_some());
+    let mixed = filter.is_none() && (show_filter || unique.len() > 1);
+    let missing = if is_chat {
+        crate::workshops::missing_history(world, filter.as_deref())
+    } else {
+        Vec::new()
+    };
+    let workshop = if mixed || show_filter {
         None
     } else {
         unique
@@ -1039,14 +1397,18 @@ pub(super) fn render(
         .get::<Rect>(parent)
         .is_some_and(|rect| rect.w > 0. && rect.w < 245.);
     let query = world.resource::<Model>().unwrap().search_query.clone();
-    let bot_indices: Vec<_> = rows
+    let dark = world
+        .resource::<UiTheme>()
+        .is_some_and(|theme| theme.appearance == Appearance::Dark);
+    let scale = world.resource::<Viewport>().map(|v| v.scale.to_bits());
+    let excluded_indices: Vec<_> = rows
         .iter()
         .enumerate()
-        .filter(|(_, (id, _))| bots.contains(id.as_str()))
+        .filter(|(_, (id, _))| excluded.contains(id.as_str()))
         .map(|(i, _)| i)
         .collect();
     let key = format!(
-        "{rows:?}{selected:?}{}{revision}{compact}{workshop:?}{authority:?}{bot_indices:?}{query}",
+        "{rows:?}{selected:?}{}{revision}{compact}{workshop:?}{authority:?}{excluded_indices:?}{is_chat}{dark}{scale:?}{query}{show_filter}{filter:?}{missing:?}",
         now.timestamp() / 60
     );
     if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
@@ -1058,8 +1420,43 @@ pub(super) fn render(
     world.resource_mut::<Model>().unwrap().sidebar_key = key;
     let searching = !query.trim().is_empty();
     if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
-        show(world, chip, workshop.is_some());
+        show(world, chip, workshop.is_some() && !show_filter);
         world.get_mut::<Label>(label).unwrap().text = workshop.unwrap_or_default();
+        let identity = world.get::<Parent>(chip).unwrap().entity;
+        let mut props = ButtonProps::new(
+            filter.as_ref().map_or_else(
+                || "All workshops".into(),
+                |o| crate::workshops::source_label(world, o),
+            ),
+            HostIntent::Command(CHAT_SOURCE),
+        );
+        props.name = Some("Filter chat history by workshop".into());
+        props.variant = controls::ButtonVariant::Quiet;
+        let h = controls::Button::mount(world, identity, UiId(CHAT_SOURCE), props).unwrap();
+        world.insert(
+            h.root,
+            visual::FitLabel {
+                label: h.label,
+                extra: 4.,
+                min: 48.,
+                max: 145.,
+            },
+        );
+        world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        world.insert(h.root, SourceAnchor(CHAT_SOURCE));
+        show(world, h.root, show_filter);
+
+        let header = world.get::<Parent>(identity).unwrap().entity;
+        let hint = if missing.is_empty() {
+            "Retry chat history".to_owned()
+        } else {
+            format!(
+                "Chat history unavailable: {} · Retry connection",
+                missing.join(", ")
+            )
+        };
+        let retry = history_retry(world, header, &hint);
+        show(world, retry, !missing.is_empty());
     }
     let s = world.resource::<State>().unwrap();
     let pins: HashSet<usize> = rows
@@ -1073,7 +1470,7 @@ pub(super) fn render(
         })
         .map(|(i, _)| i)
         .collect();
-    let families = family_layout(rows, s, &bots, &pins);
+    let families = family_layout(rows, s, &excluded, &pins);
     let group_for = |i: usize| {
         if pins.contains(&i) {
             4
@@ -1086,7 +1483,12 @@ pub(super) fn render(
     };
     let mut groups: [Vec<usize>; 5] = Default::default();
     for (i, (id, _)) in rows.iter().enumerate() {
-        if !bots.contains(id.as_str()) && (searching || !families.roots.contains_key(&i)) {
+        if filter
+            .as_ref()
+            .is_none_or(|f| owners[i].as_ref() == Some(f))
+            && !excluded.contains(id.as_str())
+            && (searching || !families.roots.contains_key(&i))
+        {
             groups[group_for(i)].push(i);
         }
     }
@@ -1236,8 +1638,26 @@ pub(super) fn render(
                 };
                 let summary = world.resource::<State>().unwrap().summaries.get(id);
                 let facts = summary.and_then(|s| s.sidebar.as_ref());
-                let context = facts.and_then(medousa_app_core::session_sidebar::context);
-                let secondary = match (context, secondary) {
+                let marked = facts.filter(|_| is_chat).and_then(|f| {
+                    let mark = RuntimeMark::for_runtime(f.runtime.as_deref()?)?;
+                    let name = context(&SessionSidebar {
+                        runtime: f.runtime.clone(),
+                        mode: f.mode,
+                        ..Default::default()
+                    })?;
+                    Some((mark, name))
+                });
+                let details = facts.and_then(|f| {
+                    if marked.is_some() {
+                        context(&SessionSidebar {
+                            runtime: None,
+                            ..f.clone()
+                        })
+                    } else {
+                        context(f)
+                    }
+                });
+                let secondary = match (details, secondary) {
                     (Some(context), Some(source)) => Some(format!("{context} · {source}")),
                     (context, source) => context.or(source),
                 };
@@ -1261,7 +1681,14 @@ pub(super) fn render(
                 if let Some(tree) = facts.and_then(|f| f.worktree.as_ref()) {
                     props.description.push_str(&format!(" · Worktree {tree}"));
                 }
-                let has_subtitle = secondary.is_some();
+                if let Some((_, name)) = &marked {
+                    let mut accessible = format!("{title}, {name}");
+                    if let Some(details) = &secondary {
+                        accessible.push_str(&format!(", {details}"));
+                    }
+                    props.name = Some(accessible);
+                }
+                let has_subtitle = secondary.is_some() || marked.is_some();
                 let stacked_meta = compact && metadata.is_some();
                 let h = controls::NavigationRow::mount(
                     world,
@@ -1270,13 +1697,26 @@ pub(super) fn render(
                     props,
                     NavigationMeta {
                         selected: selected == Some(id),
-                        secondary,
+                        secondary: if marked.is_none() {
+                            secondary.clone()
+                        } else {
+                            None
+                        },
                         ..Default::default()
                     },
                 )
                 .unwrap();
                 world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(
-                    (if has_subtitle { 46. } else { 34. }) + if stacked_meta { 16. } else { 0. },
+                    (if has_subtitle { 46. } else { 34. })
+                        + if stacked_meta { 16. } else { 0. }
+                        + if is_chat { 5. } else { 0. },
+                );
+                set_marked_subtitle(
+                    world,
+                    h,
+                    marked.as_ref().map(|(mark, _)| *mark),
+                    secondary.as_deref(),
+                    dark,
                 );
                 world.insert(h.root, Radius(visual::CONTROL_RADIUS));
                 world.insert(h.root, controls::QuietSelection);
@@ -1287,6 +1727,8 @@ pub(super) fn render(
                     title,
                     metadata,
                     status.as_ref(),
+                    marked.as_ref().map(|(_, name)| name.as_str()),
+                    is_chat,
                     i != root,
                     compact,
                     (i == root && children.is_some() && !searching).then_some(open),
@@ -1323,7 +1765,9 @@ pub(super) fn render(
             ButtonProps {
                 enabled: false,
                 ..ButtonProps::new(
-                    if searching {
+                    if !missing.is_empty() {
+                        "Chat history unavailable"
+                    } else if searching {
                         "No matching conversations"
                     } else {
                         "No conversations yet"
@@ -1376,6 +1820,211 @@ mod tests {
             .unwrap();
         app.update();
     }
+    #[test]
+    fn chat_history_hides_external_addresses_from_history_search_and_pins_only() {
+        let mut app = fixture();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Chat);
+        let external = crate::routing::qualify("studio", "external-conversation:grok_bot:prox");
+        let native = crate::routing::qualify("studio", "native-codex");
+        let catalog = |w: &mut World| {
+            let mut summary = w.resource::<State>().unwrap().summaries["today"].clone();
+            summary.session_id = native.clone();
+            summary.sidebar = Some(SessionSidebar {
+                runtime: Some("codex".into()),
+                ..Default::default()
+            });
+            let external_summary = SessionHistorySummary {
+                session_id: external.clone(),
+                ..summary.clone()
+            };
+            receive(w, vec![external_summary, summary], false);
+            w.resource_mut::<Model>().unwrap().sessions = vec![
+                (external.clone(), "Bridge chat".into()),
+                (native.clone(), "Native Codex chat".into()),
+            ];
+        };
+        catalog(app.world_mut());
+        set_pin(app.world_mut(), &external, true);
+        for q in ["", "chat"] {
+            // Both results were returned; the suppression belongs to presentation.
+            app.world_mut()
+                .resource_mut::<Model>()
+                .unwrap()
+                .search_query = q.into();
+            app.update();
+            let w = app.world();
+            assert!(visible(w, row(w, 0, 1)));
+            assert!(
+                w.entities_with::<RowTarget>().into_iter().all(|e| {
+                    !visible(w, e) || w.get::<RowTarget>(e).unwrap().session != external
+                })
+            );
+            assert_eq!(w.resource::<Model>().unwrap().sessions[0].0, external);
+            assert!(
+                w.resource::<State>()
+                    .unwrap()
+                    .summaries
+                    .contains_key(&external)
+            );
+        }
+    }
+
+    #[test]
+    fn chat_history_marks_and_attention_keep_full_accessible_labels_and_title_space() {
+        use medousa_types::{AgentModeId, SessionSidebarActivity, work_unit::WorkUnitState};
+        let mut app = fixture();
+        app.world_mut().insert_resource(Viewport::new(1200., 850.));
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Chat);
+        let mut summary = app.world().resource::<State>().unwrap().summaries["today"].clone();
+        summary.sidebar = Some(SessionSidebar {
+            runtime: Some("medousa".into()),
+            mode: Some(AgentModeId::Assistant),
+            project: Some("Dispositor".into()),
+            work_state: Some(WorkUnitState::NeedsAttention),
+            ..Default::default()
+        });
+        receive(app.world_mut(), vec![summary.clone()], true);
+        for _ in 0..4 {
+            app.update();
+        }
+        let w = app.world();
+        let item = row(w, 0, 0);
+        let mark = w.get::<MarkedSubtitle>(item).unwrap();
+        assert!(visible(w, mark.mark));
+        assert_eq!(w.get::<Label>(mark.label).unwrap().text, "Dispositor");
+        let semantics = w.get::<Semantics>(item).unwrap();
+        assert_eq!(
+            semantics.name.as_deref(),
+            Some("today conversation, Medousa Assistant, Dispositor")
+        );
+        assert!(semantics.description.contains("Needs attention"));
+        let face = *w.get::<RowFace>(item).unwrap();
+        assert_eq!(
+            w.get::<Label>(face.attention_icon).unwrap().text,
+            Icon::CircleAlert.scalar().to_string()
+        );
+        let hint = &w.get::<Label>(face.hint.unwrap()).unwrap().text;
+        assert!(hint.contains("Medousa Assistant") && hint.contains("Needs attention"));
+        assert_eq!(w.get::<Layout>(item).unwrap().height, Size::Px(51.));
+        let row_padding = |w: &World| {
+            let parent = w
+                .get::<Parent>(w.get::<MarkedSubtitle>(item).unwrap().root)
+                .unwrap()
+                .entity;
+            w.get::<Padding>(parent).unwrap().right
+        };
+        assert_eq!(row_padding(w), 26.);
+
+        let facts = summary.sidebar.as_mut().unwrap();
+        facts.runtime = Some("hermes".into());
+        facts.activity = Some(SessionSidebarActivity::NeedsDecision);
+        receive(app.world_mut(), vec![summary], true);
+        app.update();
+        let w = app.world();
+        assert_eq!(item, row(w, 0, 0));
+        assert!(!visible(w, w.get::<MarkedSubtitle>(item).unwrap().root));
+        assert!(
+            w.get::<Semantics>(item)
+                .unwrap()
+                .name
+                .as_ref()
+                .unwrap()
+                .contains("Hermes · Dispositor")
+        );
+        assert_eq!(w.get::<Label>(face.age).unwrap().text, "Needs you");
+        assert_eq!(w.get::<Layout>(face.age).unwrap().width, Size::Hug);
+        assert!(w.get::<RowFace>(item).unwrap().hint.is_none());
+        assert!(row_padding(w) > 26.);
+    }
+
+    #[test]
+    fn running_after_attention_keeps_review_caption_typography() {
+        use medousa_types::{SessionSidebarActivity, work_unit::WorkUnitState};
+        let mut app = fixture();
+        app.world_mut().insert_resource(Viewport::new(1200., 850.));
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Chat);
+        let mut summary = app.world().resource::<State>().unwrap().summaries["today"].clone();
+        summary.sidebar = Some(SessionSidebar {
+            work_state: Some(WorkUnitState::NeedsAttention),
+            ..Default::default()
+        });
+        receive(app.world_mut(), vec![summary.clone()], true);
+        for _ in 0..4 {
+            app.update();
+        }
+        let item = row(app.world(), 0, 0);
+        let face = *app.world().get::<RowFace>(item).unwrap();
+        assert!(visible(app.world(), face.attention_icon));
+        assert!(!visible(app.world(), face.age));
+
+        summary.sidebar.as_mut().unwrap().activity = Some(SessionSidebarActivity::Running);
+        receive(app.world_mut(), vec![summary.clone()], true);
+        app.update();
+        let w = app.world();
+        assert_eq!(item, row(w, 0, 0));
+        assert!(visible(w, face.age));
+        assert!(!visible(w, face.attention_icon));
+        assert_eq!(w.get::<Label>(face.age).unwrap().text, "Running");
+        let running = w.get::<TextStyle>(face.age).unwrap().clone();
+        let caption = w
+            .resource::<rndr_ui::UiTheme>()
+            .unwrap()
+            .typography(Typography::Caption);
+        assert_eq!(running, caption);
+        assert_eq!(w.get::<Layout>(face.age).unwrap().height, Size::Hug);
+
+        summary.sidebar = Some(SessionSidebar {
+            review_children: 1,
+            ..Default::default()
+        });
+        receive(app.world_mut(), vec![summary], true);
+        app.update();
+        let w = app.world();
+        assert_eq!(w.get::<Label>(face.age).unwrap().text, "1 in review");
+        assert_eq!(w.get::<TextStyle>(face.age).unwrap(), &running);
+    }
+
+    #[test]
+    fn chat_history_filter_is_a_focusable_label_and_still_filters() {
+        let mut app = crate::ui::app();
+        let dir = tempfile::tempdir().unwrap();
+        let _channels = crate::workshops::install_fixture(
+            app.world_mut(),
+            dir.path().join("sources.json"),
+            &[("studio", "Mac mini"), ("laptop", "Laptop")],
+        );
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Chat);
+        app.update();
+        let w = app.world();
+        let anchor = w
+            .entities_with::<SourceAnchor>()
+            .into_iter()
+            .find(|e| w.get::<SourceAnchor>(*e).unwrap().0 == CHAT_SOURCE)
+            .unwrap();
+        let has_label = |w: &World, value: &str| {
+            w.query::<Label>()
+                .into_iter()
+                .any(|(e, label)| visible(w, e) && label.text == value)
+        };
+        assert!(visible(w, anchor));
+        assert!(has_label(w, "All workshops"));
+        request_focus(app.world_mut(), anchor);
+        app.world_mut().resource_mut::<Input>().unwrap().keys =
+            vec![KeyEvent::named(NamedKey::Enter, Modifiers::default())];
+        app.update();
+        assert!(
+            app.world()
+                .resource::<State>()
+                .unwrap()
+                .source_menu
+                .is_some()
+        );
+        pick_source_fixture(app.world_mut(), Some("laptop"));
+        app.update();
+        assert_eq!(source(app.world()), Some("laptop"));
+        assert!(has_label(app.world(), "Laptop"));
+    }
+
     #[test]
     fn open_conversation_menu_holds_its_actions_and_rows_select_by_fill() {
         let mut app = fixture();
@@ -1878,7 +2527,7 @@ mod tests {
         crate::workshops::install_fixture(
             app.world_mut(),
             dir.path().join("sources.json"),
-            &[("studio", "Mac mini")],
+            &[("studio", "Mac mini"), ("laptop", "Laptop")],
         );
         app.world_mut().insert_resource(Viewport::new(1200., 850.));
         app.update();
@@ -1890,7 +2539,12 @@ mod tests {
             ("grpc", "Dispositor P10 — gRPC", 16, 24),
             ("rabbit", "Dispositor P10 — RabbitMQ", 17, 18),
             ("tcp", "Dispositor P10 — TCP/MLLP", 18, 12),
-            ("native", "Native shell redesign", 60, 42),
+            (
+                "native",
+                "Native shell redesign with a much longer title",
+                60,
+                42,
+            ),
             ("graph", "Grapheme adapters", 80, 26),
         ];
         let key = |id| crate::routing::qualify("studio", id);
@@ -1901,6 +2555,7 @@ mod tests {
         for (summary, (id, ..)) in summaries.iter_mut().zip(sample) {
             let mut f = SessionSidebar::default();
             match id {
+                "eos" => f.runtime = Some("codex".into()),
                 "linux" => {
                     f.runtime = Some("medousa".into());
                     f.mode = Some(AgentModeId::Assistant);
@@ -1908,6 +2563,11 @@ mod tests {
                     f.running_children = 1;
                     f.review_children = 1;
                 }
+                "native" => {
+                    f.runtime = Some("cursor".into());
+                    f.work_state = Some(medousa_types::work_unit::WorkUnitState::NeedsAttention);
+                }
+                "graph" => f.runtime = Some("hermes".into()),
                 "grpc" | "rabbit" | "tcp" => {
                     f.parent_session_id = Some(key("linux"));
                     f.project = Some("Dispositor".into());

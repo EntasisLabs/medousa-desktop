@@ -6,7 +6,7 @@ use rndr_canvas::Operation;
 use rndr_ui::{OverlayHandle, Popover, Typography, text};
 
 pub(super) struct Rename {
-    project: String,
+    project: ProjectKey,
     popup: OverlayHandle,
     field: Entity,
 }
@@ -17,74 +17,122 @@ pub(super) fn named(title: &str) -> &str {
         title => title,
     }
 }
-pub(super) fn sort(projects: &mut [CreativeProjectSummary]) {
+pub(super) fn sort(projects: &mut [Project]) {
     projects.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.owner.cmp(&b.owner))
+            .then_with(|| a.id.cmp(&b.id))
     });
 }
 
-fn editor<'a>(w: &'a World, id: &str) -> Option<&'a CanvasEditor> {
-    w.resource::<CanvasView>()
-        .map(|v| &v.editor)
-        .filter(|e| e.document_id() == id)
+fn editor<'a>(w: &'a World, s: &State, key: &ProjectKey) -> Option<&'a CanvasEditor> {
+    if s.open.as_ref() != Some(key) || !s.editor_loaded(w) {
+        return None;
+    }
+    w.resource::<CanvasView>().map(|v| &v.editor)
 }
 
 /// `anchor` is what the name field opens beside.
-pub(super) fn menu(w: &World, s: &State, id: &str, anchor: Entity) -> Menu {
-    let Some(p) = s.projects.iter().find(|p| p.id == id).cloned() else {
+pub(super) fn menu(w: &World, s: &State, key: &ProjectKey, anchor: Entity) -> Menu {
+    let p = s
+        .projects
+        .iter()
+        .find(|p| p.key() == *key)
+        .cloned()
+        .or_else(|| {
+            let d = &editor(w, s, key)?.mutation().document;
+            Some(Project {
+                owner: key.owner.clone(),
+                summary: CreativeProjectSummary {
+                    id: d.id.clone(),
+                    title: d.title.clone(),
+                    pinned: d.pinned,
+                    revision: d.revision,
+                    updated_at: d.updated_at.clone(),
+                },
+            })
+        });
+    let Some(p) = p else {
         return Menu::default();
     };
+    let online = s.route(&key.owner).is_some();
     let mut menu = Menu::default();
-    if s.open.as_deref() != Some(id) {
-        let id = id.to_owned();
-        menu = menu.item("Open", move |w| {
-            perform(w, Action::Open(id));
-        });
+    if s.open.as_ref() != Some(key) {
+        let key = key.clone();
+        menu = menu
+            .item("Open", move |w| perform(w, Action::Open(key.clone())))
+            .enabled(online);
     }
     let project = p.clone();
-    menu = menu.item("Rename…", move |w| {
-        with_state(w, |w, s| rename(w, s, &project, anchor));
-    });
-    let pin = match p.pinned {
-        true => "Unpin",
-        false => "Pin",
-    };
-    let (project, pinned) = (p.id.clone(), !p.pinned);
-    menu = menu.item(pin, move |w| {
-        with_state(w, |w, s| {
-            change(w, s, &project, pin, Operation::Pin { pinned });
-        });
-    });
-    // Nothing may still be on its way to what is about to go.
-    let settled = editor(w, id).is_none_or(|e| !e.is_saving() && !e.is_stalled())
-        && (s.open.as_deref() != Some(id)
-            || (!s.ask.sending() && s.ask.pending.is_none() && s.importing.is_none()));
-    let question = format!("Delete {} for good?", named(&p.title));
+    menu = menu
+        .item("Rename…", move |w| {
+            with_state(w, |w, s| rename(w, s, &project, anchor));
+        })
+        .enabled(online);
+    let pin = if p.pinned { "Unpin" } else { "Pin" };
+    let (project, pinned) = (p.key(), !p.pinned);
+    menu = menu
+        .item(pin, move |w| {
+            with_state(w, |w, s| {
+                change(w, s, &project, pin, Operation::Pin { pinned })
+            });
+        })
+        .enabled(online);
+    let settled = delete_ready(w, s, key);
+    let question = format!(
+        "Delete {} from {} for good?",
+        named(&p.title),
+        destination_name(s.label(&key.owner))
+    );
     menu.separator()
         .item("Delete…", move |w| {
             menus::confirm(w, question, "Delete", move |w| {
                 with_state(w, |w, s| {
+                    s.observe_sources(w);
+                    let key = p.key();
+                    if s.route(&key.owner).is_none() || !delete_ready(w, s, &key) {
+                        return;
+                    }
                     let revision =
-                        editor(w, &p.id).map_or(p.revision, |e| e.mutation().document.revision);
-                    s.enqueue(Kind::Delete(p.id.clone(), revision));
+                        editor(w, s, &key).map_or(p.revision, |e| e.mutation().document.revision);
+                    s.enqueue_for(key.owner, None, Kind::Delete(key.id, revision));
                 });
             });
         })
         .danger()
-        .enabled(settled)
+        .enabled(online && settled)
+}
+fn delete_ready(w: &World, s: &State, key: &ProjectKey) -> bool {
+    s.open.as_ref() != Some(key)
+        || (s.opening.is_none()
+            && can_deactivate(w)
+            && s.can_switch(w)
+            && editor(w, s, key).is_some_and(|e| !e.is_saving() && !e.is_stalled()))
 }
 
 /// Through the canvas when it is open, so it keeps its place among edits.
-pub(super) fn change(w: &mut World, s: &mut State, id: &str, label: &str, operation: Operation) {
-    if editor(w, id).is_some() {
+pub(super) fn change(
+    w: &mut World,
+    s: &mut State,
+    key: &ProjectKey,
+    label: &str,
+    operation: Operation,
+) {
+    s.observe_sources(w);
+    if s.route(&key.owner).is_none() {
+        s.message = format!("{} is unavailable.", s.label(&key.owner));
+        s.redraw = true;
+        return;
+    }
+    if editor(w, s, key).is_some() {
         let v = w.resource_mut::<CanvasView>().unwrap();
         v.editor.commit(label, vec![operation]);
         s.chrome.redraw();
         return;
     }
-    let Some(p) = s.projects.iter().find(|p| p.id == id) else {
+    let Some(p) = s.projects.iter().find(|p| p.key() == *key) else {
         return;
     };
     let transaction = Transaction {
@@ -93,10 +141,14 @@ pub(super) fn change(w: &mut World, s: &mut State, id: &str, label: &str, operat
         label: label.into(),
         operations: vec![operation],
     };
-    s.enqueue(Kind::Change(id.into(), transaction));
+    s.enqueue_for(
+        key.owner.clone(),
+        None,
+        Kind::Change(key.id.clone(), transaction),
+    );
 }
 
-pub(super) fn rename(w: &mut World, s: &mut State, p: &CreativeProjectSummary, anchor: Entity) {
+pub(super) fn rename(w: &mut World, s: &mut State, p: &Project, anchor: Entity) {
     close(w, s);
     // Its row may have been redrawn; the search above the rows has not.
     let anchor = match w.is_alive(anchor) {
@@ -130,7 +182,7 @@ pub(super) fn rename(w: &mut World, s: &mut State, p: &CreativeProjectSummary, a
     w.insert(field, caret);
     if popup.open(w, Some(field)).is_ok() {
         s.rename = Some(Rename {
-            project: p.id.clone(),
+            project: p.key(),
             popup,
             field,
         });

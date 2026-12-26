@@ -195,6 +195,7 @@ pub(super) fn confirm(world: &mut World) {
 pub(super) fn reachable(world: &World, open: &Open) -> bool {
     let surface = match open {
         Open::Chat(_) => return true,
+        Open::Note(_) if crate::notes::merged(world) => return false,
         Open::Note(_) => SurfaceId::Notes,
         Open::Project { review: true, .. } => SurfaceId::Reviews,
         Open::Project { .. } => SurfaceId::Code,
@@ -209,14 +210,31 @@ pub(super) fn open(world: &mut World, target: Open) {
             crate::surfaces::select(world, SurfaceId::Chat);
             conversations::open(world, Some(session));
         }
-        Open::Note(path) => crate::notes::open_path(world, path, None),
+        Open::Note(path) => {
+            if let Some(b) = crate::workshops::binding(world, SurfaceId::Settings) {
+                crate::notes::open_link(
+                    world,
+                    &b.authority,
+                    crate::notes::LinkOrigin::Other,
+                    path,
+                    None,
+                );
+            } else if !crate::notes::merged(world) {
+                crate::notes::open_path(world, path, None);
+            }
+        }
         Open::Project { work, review: true } => {
             crate::surfaces::select(world, SurfaceId::Reviews);
             crate::reviews::workspace_open(world, &work);
         }
         Open::Project { work, .. } => {
-            crate::surfaces::select(world, SurfaceId::Code);
-            crate::code::open_work(world, &work);
+            let owner = crate::workshops::binding(world, SurfaceId::Settings).map(|b| b.authority);
+            if crate::code::bind_owner(world, owner.as_deref()) {
+                crate::surfaces::select(world, SurfaceId::Code);
+                if crate::surfaces::effective(world) == SurfaceId::Code {
+                    crate::code::open_work(world, &work);
+                }
+            }
         }
     }
 }

@@ -66,6 +66,7 @@ struct Question {
     lens: Lens,
     filter: Filter,
     step: Option<Step>,
+    screenshot_metrics: Option<[u32; 3]>,
 }
 
 struct Palette {
@@ -347,7 +348,7 @@ pub(super) fn enter(world: &mut World, step: Step) {
             crate::notes::activate(world);
         }
         Step::Servers => crate::terminal::load_servers(world),
-        Step::Prompt(_) | Step::Tidy => {}
+        Step::Prompt(_) | Step::Tidy | Step::Screenshot => {}
     }
     let p = world.resource_mut::<Palette>().unwrap();
     if p.step.is_none() {
@@ -431,7 +432,7 @@ pub(super) fn update(world: &mut World) {
         if event.palette == handle.root {
             let target = world
                 .resource::<Palette>()
-                .and_then(|p| p.rows.iter().find(|e| e.id() == event.id.0))
+                .and_then(|p| p.rows.iter().find(|e| e.id() == event.id.0 && e.enabled))
                 .map(|e| e.target.clone());
             if let Some(target) = target {
                 choose(world, handle, target);
@@ -470,6 +471,7 @@ fn active(world: &World, handle: PaletteHandle) -> Option<Entry> {
 /// Turn to the page a row leads to, or close and do what it says.
 fn choose(world: &mut World, handle: PaletteHandle, target: Target) {
     match target {
+        Target::Screenshot => return enter(world, Step::Screenshot),
         Target::Ask(prompt) => return enter(world, Step::Prompt(prompt)),
         Target::SearchNotes => return enter(world, Step::Notes),
         Target::Servers => return enter(world, Step::Servers),
@@ -645,6 +647,9 @@ fn answer(world: &mut World, handle: PaletteHandle) {
     };
     let known = scopes(world);
     let filter = activity::get(world).filter;
+    let metrics = world
+        .resource::<Viewport>()
+        .map(|v| [v.width.to_bits(), v.height.to_bits(), v.scale.to_bits()]);
     let p = world.resource_mut::<Palette>().unwrap();
     if !known.iter().any(|s| s.0 == p.scope) {
         p.scope = None;
@@ -655,6 +660,11 @@ fn answer(world: &mut World, handle: PaletteHandle) {
         lens: p.lens,
         filter,
         step: p.step.clone(),
+        screenshot_metrics: if p.step == Some(Step::Screenshot) {
+            metrics
+        } else {
+            None
+        },
     };
     let new = p.answered.as_ref() != Some(&question);
     if !new && !p.stale {
@@ -759,6 +769,7 @@ fn run(world: &mut World, target: Target) {
     use crate::{multiplexer::Ask, surfaces::SurfaceId};
     let chat = |world: &mut World| crate::surfaces::select(world, SurfaceId::Chat);
     match target {
+        Target::ScreenshotSize(preset) => super::screenshot::request(world, preset),
         Target::Go(surface) => crate::surfaces::select(world, surface),
         Target::NewChat => {
             chat(world);
@@ -793,6 +804,7 @@ fn run(world: &mut World, target: Target) {
         // `choose` handles the rows that keep the palette open.
         Target::Ask(_)
         | Target::Submit
+        | Target::Screenshot
         | Target::SearchNotes
         | Target::Servers
         | Target::LoadServers
@@ -870,6 +882,89 @@ mod tests {
         let id = handle(app.world()).active(app.world()).unwrap();
         let rows = &app.world().resource::<Palette>().unwrap().rows;
         rows.iter().find(|e| e.id() == id.0).unwrap().title.clone()
+    }
+
+    fn screenshot_picker() -> App {
+        let mut app = app();
+        app.world_mut().insert_resource(Viewport {
+            scale: 2.,
+            ..Viewport::new(1200., 850.)
+        });
+        press(&mut app);
+        search(&mut app, "take screenshot");
+        assert_eq!(active(&app), "Take screenshot");
+        key(&mut app, NamedKey::Enter);
+        app.update();
+        app
+    }
+
+    #[test]
+    fn screenshot_command_shows_sizes_and_closes_on_selection() {
+        let mut app = screenshot_picker();
+        assert_eq!(
+            titles(&app),
+            [
+                "Native resolution",
+                "1.5× native resolution",
+                "2× native resolution"
+            ]
+        );
+        let rows = &app.world().resource::<Palette>().unwrap().rows;
+        assert!(rows[0].subtitle.contains("2400 × 1700"));
+        assert!(rows[2].subtitle.contains("4800 × 3400"));
+        app.world_mut().resource_mut::<Viewport>().unwrap().width = 1800.;
+        app.update();
+        let rows = &app.world().resource::<Palette>().unwrap().rows;
+        assert!(rows[0].subtitle.contains("3600 × 1700"));
+        assert!(!rows[2].enabled);
+        key(&mut app, NamedKey::Escape);
+        app.update();
+        assert!(!app.world().has_resource::<rndr_render::NextPaint>());
+        key(&mut app, NamedKey::Enter);
+        app.update();
+        key(&mut app, NamedKey::Enter);
+        assert!(!handle(app.world()).is_open(app.world()));
+        assert!(app.world().has_resource::<rndr_render::NextPaint>());
+    }
+
+    #[test]
+    #[ignore = "Requires a graphics adapter for RNDR offscreen PNG export"]
+    fn screenshot_command_exports_closed_palette_frame() {
+        let mut app = screenshot_picker();
+        app.world_mut()
+            .insert_resource(std::sync::Arc::new(rndr_render::ParleyText::new())
+                as std::sync::Arc<dyn TextEngine>);
+        app.update();
+        key(&mut app, NamedKey::ArrowDown);
+        key(&mut app, NamedKey::ArrowDown);
+        assert_eq!(active(&app), "2× native resolution");
+        key(&mut app, NamedKey::Enter);
+        let palette = handle(app.world());
+        assert!(!palette.is_open(app.world()));
+        rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            assert!(!palette.is_open(world));
+            rndr_render::NextPaint::consume(world, frame);
+        });
+        let image = super::super::screenshot::test_result(app.world())
+            .unwrap()
+            .unwrap();
+        assert_eq!((image.width, image.height), (4800, 3400));
+        assert!(image.rgba.chunks_exact(4).any(|p| p[3] > 0 && p[0] != 0));
+        let png = rndr_render::encode_png(&image).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (4800, 3400));
+        assert_eq!(decoded.as_raw(), &image.rgba);
+        if let Ok(path) = std::env::var("MEDOUSA_SCREENSHOT_TEST_PNG") {
+            std::fs::write(path, &png).unwrap();
+        }
+        eprintln!(
+            "Screenshot PNG: {} × {}, {} bytes",
+            image.width,
+            image.height,
+            png.len()
+        );
+        rndr_paint::frame_with_snapshot_frame(&mut app, rndr_render::NextPaint::consume);
+        assert!(super::super::screenshot::test_result(app.world()).is_none());
     }
 
     #[test]

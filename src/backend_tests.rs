@@ -918,7 +918,7 @@ fn connected_client_missing_auth_is_load_only_and_sanitized() {
     let error = client("http://127.0.0.1:7419", temp.path())
         .err()
         .expect("missing auth must fail");
-    assert!(error.contains("Local credential unavailable"));
+    assert!(error.contains("Couldn't sign in to this workshop"));
     assert_eq!(
         std::fs::read_dir(temp.path()).unwrap().count(),
         0,
@@ -1346,7 +1346,7 @@ async fn unknown_admission_never_emits_admitted_or_replays_prompt_and_can_reload
                 .iter()
                 .any(|r| matches!(r.update, Update::Admitted(_, _)))
         );
-        if replies.iter().any(|r| matches!(&r.update, Update::Failure(s) if s.contains("outcome may be unknown") && !s.contains("private"))) {
+        if replies.iter().any(|r| matches!(&r.update, Update::Failure(s) if s.contains("Couldn't confirm the workshop received") && !s.contains("private"))) {
             failure = true;
             break;
         }

@@ -199,7 +199,7 @@ pub fn sync(world: &mut World, root: Entity, session: Option<&str>) {
                 label(
                     world,
                     root,
-                    "Context usage is available after the daemon reports a turn's compiled context.",
+                    "Context usage appears after the next reply.",
                 );
             }
             if let Some(digest) = &s.pointers {

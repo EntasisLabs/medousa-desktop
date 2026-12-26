@@ -671,7 +671,18 @@ fn run(w: &mut World, a: Action) {
             Action::Felt(part) => s.felt = part,
             Action::Stored(key) => s.stored_shown = key,
             Action::OpenNote(path) => {
-                crate::notes::open_path(w, path, None);
+                if let Some(b) = crate::workshops::binding(w, crate::surfaces::SurfaceId::Settings)
+                {
+                    crate::notes::open_link(
+                        w,
+                        &b.authority,
+                        crate::notes::LinkOrigin::Other,
+                        path,
+                        None,
+                    );
+                } else if !crate::notes::merged(w) {
+                    crate::notes::open_path(w, path, None);
+                }
                 return;
             }
             Action::Visit(level) => space::go(s, level),

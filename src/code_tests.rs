@@ -2423,3 +2423,373 @@ fn text_menu_visual_acceptance() {
     std::thread::sleep(std::time::Duration::from_millis(400));
     crate::ui::visual_tests::render_dark(&mut app, "text-menu-code");
 }
+
+struct CatalogFixture {
+    app: App,
+    _dir: tempfile::TempDir,
+    _commands: Vec<tokio::sync::mpsc::UnboundedReceiver<crate::backend::Request>>,
+    routes: Vec<tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>>,
+}
+impl CatalogFixture {
+    fn new() -> Self {
+        let mut app = crate::ui::app();
+        let dir = tempfile::tempdir().unwrap();
+        let w = app.world_mut();
+        let commands = workshops::install_fixture(
+            w,
+            dir.path().join("sources.json"),
+            &[("studio", "Studio"), ("laptop", "Laptop")],
+        );
+        let routes = [("studio", 101), ("laptop", 102)]
+            .into_iter()
+            .map(|(owner, route)| workshops::attach_browse_fixture(w, owner, route))
+            .collect();
+        w.insert_resource(Viewport::new(1200., 850.));
+        app.update();
+        let w = app.world_mut();
+        crate::surfaces::select(w, SurfaceId::Code);
+        activate(w);
+        sync(w);
+        Self {
+            app,
+            _dir: dir,
+            _commands: commands,
+            routes,
+        }
+    }
+    fn w(&mut self) -> &mut World {
+        self.app.world_mut()
+    }
+    fn catalog(&mut self, laptop: Result<Value, String>) {
+        for request in catalog::take_commands(self.w()) {
+            let result = if request.owner == "studio" {
+                Ok(json!([
+                    catalog_item("same-work", "Renderer changes", "/work/Native", "work"),
+                    catalog_item("second", "Sidebar review", "/alias/Native", "review"),
+                    catalog_item("one", "Docs", "/work/Guide", "prepare"),
+                ]))
+            } else {
+                laptop.clone()
+            };
+            catalog::apply(self.w(), request, result);
+        }
+        sync(self.w());
+    }
+}
+fn catalog_item(id: &str, title: &str, path: &str, phase: &str) -> Value {
+    json!({"id":id,"title":title,"target":{"kind":"git","repo_path":path,"base_ref":"refs/heads/main"},
+        "environment":{"repo":{"repo_id":if path.ends_with("Native") { "repo-same" } else { "repo-guide" }},"branch":"worktree/example"},"human_phase":phase})
+}
+fn visible_action(w: &mut World, predicate: impl Fn(&Action) -> bool) {
+    let id = *w
+        .resource::<Code>()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|(_, a)| predicate(a))
+        .expect("visible action")
+        .0;
+    assert!(action(w, &HostIntent::Command(id)));
+}
+fn repo_count(w: &World) -> usize {
+    w.resource::<Code>()
+        .unwrap()
+        .actions
+        .values()
+        .filter(|a| matches!(a, Action::WorkshopRepo(..)))
+        .count()
+}
+fn search(w: &mut World, query: &str) {
+    let field = w.resource::<Code>().unwrap().explorer_filter.unwrap();
+    w.get_mut::<Label>(field).unwrap().text = query.into();
+    sync(w);
+}
+
+#[test]
+fn workshop_repositories_group_by_owner_and_search_opens_exact_workbench() {
+    let mut f = CatalogFixture::new();
+    f.catalog(Ok(json!([catalog_item(
+        "same-work",
+        "Laptop renderer",
+        "/work/Native",
+        "work"
+    )])));
+    let w = f.w();
+    assert_eq!(repo_count(w), 3);
+    search(w, "LAPTOP");
+    assert_eq!(repo_count(w), 1);
+    visible_action(w, |a| matches!(a, Action::ClearSearch));
+    assert_eq!(repo_count(w), 3);
+    visible_action(
+        w,
+        |a| matches!(a, Action::WorkshopRepo(owner, catalog::Repo::Id(id)) if owner == "studio" && id == "repo-same"),
+    );
+    assert_eq!(
+        w.resource::<Code>()
+            .unwrap()
+            .actions
+            .values()
+            .filter(|a| matches!(a, Action::WorkshopWork(owner, _) if owner == "studio"))
+            .count(),
+        2
+    );
+    visible_action(
+        w,
+        |a| matches!(a, Action::WorkshopWork(owner, work) if owner == "studio" && work == "same-work"),
+    );
+    assert_eq!(
+        workshops::binding(w, SurfaceId::Code).unwrap().authority,
+        "studio"
+    );
+    assert!(w.resource::<Code>().unwrap().explorer_picker.is_none());
+    crate::auxiliary::dispatch(w);
+    let tree = (0..5).find_map(|_| match fixture_recv(&mut f.routes[0]) {
+        Some(crate::auxiliary::Command::RoutedCode(owner, 101, cmd)) if matches!(&cmd.operation, Operation::Tree(work) if work == "same-work") => { assert_eq!(owner, "studio"); Some(cmd) }
+        Some(_) => None,
+        None => None,
+    }).expect("tree sent to selected owner");
+    receive(
+        f.w(),
+        "studio",
+        101,
+        CodeUpdate {
+            command: tree,
+            result: Ok(json!({"work_id":"same-work","files":[{"path":"README.md"}]})),
+        },
+    );
+    visible_action(
+        f.w(),
+        |a| matches!(a, Action::File(path) if path == "README.md"),
+    );
+    assert!(take_commands(f.w()).iter().any(
+        |c| matches!(&c.operation, Operation::Load(k) if k == &key("same-work", "README.md"))
+    ));
+}
+fn fixture_recv(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+) -> Option<crate::auxiliary::Command> {
+    for _ in 0..200 {
+        if let Ok(command) = rx.try_recv() {
+            return Some(command);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    None
+}
+
+#[test]
+fn workshop_catalog_partial_failure_refresh_and_removal_are_independent() {
+    let mut f = CatalogFixture::new();
+    f.catalog(Err("Temporary failure".into()));
+    assert_eq!(repo_count(f.w()), 2);
+    assert!(
+        f.w().resource::<catalog::Catalog>().unwrap().warnings()[0].contains("Temporary failure")
+    );
+    catalog::pick_scope(f.w(), Some("laptop".into()));
+    assert_eq!(repo_count(f.w()), 0);
+    f.w()
+        .resource_mut::<catalog::Catalog>()
+        .unwrap()
+        .refresh(false);
+    let stale = catalog::take_commands(f.w()).pop().unwrap();
+    f.w()
+        .resource_mut::<catalog::Catalog>()
+        .unwrap()
+        .refresh(false);
+    let fresh = catalog::take_commands(f.w()).pop().unwrap();
+    catalog::apply(
+        f.w(),
+        fresh,
+        Ok(json!([catalog_item(
+            "one",
+            "Fresh laptop",
+            "/work/Guide",
+            "work"
+        )])),
+    );
+    catalog::apply(f.w(), stale, Ok(json!([])));
+    sync(f.w());
+    assert_eq!(repo_count(f.w()), 1);
+    f.w()
+        .resource_mut::<workshops::Workshops>()
+        .unwrap()
+        .auxiliaries
+        .remove("laptop");
+    sync(f.w());
+    assert_eq!(repo_count(f.w()), 1);
+    assert_eq!(
+        f.w()
+            .resource::<catalog::Catalog>()
+            .unwrap()
+            .scope
+            .as_deref(),
+        Some("laptop")
+    );
+    workshops::remove_browse_fixture(f.w(), "laptop");
+    sync(f.w());
+    assert_eq!(f.w().resource::<catalog::Catalog>().unwrap().scope, None);
+    assert_eq!(repo_count(f.w()), 2);
+}
+
+#[test]
+fn scope_keeps_draft_and_pending_write_owner_and_replacement_rejects_old_reply() {
+    let mut f = CatalogFixture::new();
+    f.catalog(Ok(json!([catalog_item(
+        "same-work",
+        "Laptop renderer",
+        "/work/Native",
+        "work"
+    )])));
+    assert!(bind_owner(f.w(), Some("studio")));
+    sync(f.w());
+    load(f.w(), "same-work", "README.md", "before", "d1");
+    edit(f.w(), &key("same-work", "README.md"), "draft");
+    session(f.w(), "same-work");
+    click(f.w(), Action::Save);
+    let saved = take_commands(f.w())
+        .into_iter()
+        .find(|c| matches!(c.operation, Operation::Save { .. }))
+        .unwrap();
+    dispatched(f.w(), saved.clone());
+    catalog::pick_scope(f.w(), Some("laptop".into()));
+    visible_action(
+        f.w(),
+        |a| matches!(a, Action::WorkshopRepo(owner, _) if owner == "laptop"),
+    );
+    let c = f.w().resource::<Code>().unwrap();
+    assert_eq!(c.connection.as_ref().unwrap().0, "studio");
+    assert_eq!(c.selected.as_deref(), Some("same-work"));
+    assert_eq!(c.buffers[&key("same-work", "README.md")].content, "draft");
+    assert!(c.in_flight.contains_key(&saved.serial));
+    let (aux, rx) = crate::auxiliary::fixture(f.w(), 201);
+    f.routes.push(rx);
+    f.w()
+        .resource_mut::<workshops::Workshops>()
+        .unwrap()
+        .auxiliaries
+        .insert("studio".into(), aux);
+    receive(
+        f.w(),
+        "studio",
+        101,
+        CodeUpdate {
+            command: saved,
+            result: Ok(file("same-work", "README.md", "draft", "d2")),
+        },
+    );
+    let c = f.w().resource::<Code>().unwrap();
+    assert_eq!(c.connection.as_ref().unwrap().1, 201);
+    let b = &c.buffers[&key("same-work", "README.md")];
+    assert_eq!(b.content, "draft");
+    assert_eq!(b.baseline.digest, "d1");
+    assert!(b.uncertain);
+    assert!(!take_commands(f.w()).iter().any(|c| matches!(
+        c.operation,
+        Operation::Save { .. } | Operation::Begin { .. }
+    )));
+}
+
+#[test]
+#[ignore = "offscreen multi-workshop Code fixture"]
+fn code_workshop_visual_smoke() {
+    let mut f = CatalogFixture::new();
+    f.catalog(Ok(json!([catalog_item(
+        "same-work",
+        "Laptop renderer",
+        "/work/Native",
+        "work"
+    )])));
+    let out = std::env::var_os("CODE_SMOKE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "verification/code-workshops".into());
+    std::fs::create_dir_all(&out).unwrap();
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    for view in ["all", "scoped", "undertakings", "file-tree"] {
+        match view {
+            "scoped" => {
+                f.w()
+                    .resource_mut::<workshops::Workshops>()
+                    .unwrap()
+                    .auxiliaries
+                    .remove("laptop");
+                sync(f.w());
+                catalog::pick_scope(f.w(), Some("laptop".into()));
+            }
+            "undertakings" => {
+                catalog::pick_scope(f.w(), Some("studio".into()));
+                visible_action(
+                    f.w(),
+                    |a| matches!(a, Action::WorkshopRepo(owner, catalog::Repo::Id(repo)) if owner == "studio" && repo == "repo-same"),
+                );
+            }
+            "file-tree" => {
+                visible_action(
+                    f.w(),
+                    |a| matches!(a, Action::WorkshopWork(owner, work) if owner == "studio" && work == "same-work"),
+                );
+                let c = f.w().resource_mut::<Code>().unwrap();
+                c.files.insert(
+                    "same-work".into(),
+                    vec![
+                        "README.md".into(),
+                        "src/lib.rs".into(),
+                        "src/render.rs".into(),
+                    ],
+                );
+                c.expanded.insert(("same-work".into(), "src".into()));
+                load(
+                    f.w(),
+                    "same-work",
+                    "src/lib.rs",
+                    "//! Native renderer\n\npub fn render() {}\n",
+                    "fixture",
+                );
+            }
+            _ => {}
+        }
+        for _ in 0..4 {
+            rndr_paint::frame(&mut f.app);
+        }
+        let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut f.app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, 1200, 850, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            out.join(format!("{view}.png")),
+            &image.rgba,
+            image.width,
+            image.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_file_only_workspace_opened_stays_out_of_codes_tabs() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    load(w, "one", "mine.rs", "mine", "a");
+    load(w, "one", "theirs.rs", "theirs", "b");
+    let mine = key("one", "mine.rs");
+    let theirs = key("one", "theirs.rs");
+    let root = |w: &World, k: &Key| w.resource::<Code>().unwrap().views[k].handle.root;
+    // Workspace opened theirs.rs for itself.
+    let pane = root(w, &theirs);
+    workspace_hide(w, pane);
+    assert!(workspace_tucked(w).contains(&pane));
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.tab_specs().len(), 1, "only mine.rs has a Code tab");
+    // Code never lands on a file it has no tab for.
+    leave_tucked(w);
+    assert_eq!(w.resource::<Code>().unwrap().key(), Some(mine.clone()));
+    // Opening it from Code itself makes it one of Code's tabs again.
+    w.resource_mut::<Code>().unwrap().open_tab(&theirs);
+    assert!(workspace_tucked(w).is_empty());
+    // Tucked again, then closed in Workspace: it closes in Code too.
+    workspace_hide(w, pane);
+    workspace_release(w, pane);
+    assert!(!w.resource::<Code>().unwrap().open_tabs.contains(&theirs));
+    assert!(w.resource::<Code>().unwrap().open_tabs.contains(&mine));
+}

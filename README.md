@@ -7,7 +7,7 @@ Medousa is a native Mac client for your Medousa workshop. Chat with your assista
 ## Get started
 
 1. On an Apple silicon Mac running macOS 26 or later, download the file ending in `-macos-arm64.zip` from GitHub Releases, unzip it, and move **Medousa.app** to Applications.
-2. Open Medousa and go to **Settings → Connection**. Connect to a workshop on this Mac or pair with a workshop running elsewhere.
+2. Open Medousa. On first launch, setup asks where Medousa should work (this Mac or a workshop elsewhere), what you'll use it for, the shape of your first desktop, its look and, optionally, a model provider. Skip it at any time; change any of it later in **Settings**.
 3. Open **Chat** to start a conversation or press **⌘K** to jump to a view or action.
 
 If you need a workshop, follow the [Medousa setup guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/getting-started.md).
@@ -23,6 +23,8 @@ If you need a workshop, follow the [Medousa setup guide](https://github.com/Enta
 [Native workspace guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workspace.md) · [Connecting to workshops](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workshops.md) · [Data Workbench guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/data-workbench.md)
 
 ## Screenshots
+
+To capture the current app, press **⌘K**, search for **Take screenshot**, and choose native, 1.5× native, or 2× native resolution. The picker shows the actual PNG pixel dimensions; oversized options are disabled. RNDR renders the window content at that size, without the command center or OS window decorations, and prompts you to save the PNG locally. Native browser pages and HTML previews cannot be included (switch to an RNDR view first). This does not capture the entire screen or require screen-recording permission.
 
 ![Data Workbench showing a sample SQLite schema, SQL editor, and query results](docs/screenshots/data-workbench.png)
 

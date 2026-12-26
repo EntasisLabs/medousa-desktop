@@ -13,7 +13,7 @@ enum Target {
     },
     External(String),
 }
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
@@ -138,13 +138,18 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
     let note = crate::notes::link_context(world, view);
     let session = crate::timeline::owning_session(world, view);
     let owner = if note.is_some() {
-        crate::workshops::binding(world, SurfaceId::Notes).map(|b| b.authority)
+        note.as_deref()
+            .and_then(crate::notes::link_owner)
+            .or_else(|| crate::workshops::binding(world, SurfaceId::Notes).map(|b| b.authority))
     } else if let Some(session) = session.as_deref() {
         crate::workshops::owner(world, Some(session))
     } else {
         return;
     };
-    let Some(target) = parse(href, note.as_deref()) else {
+    let Some(target) = parse(
+        href,
+        note.as_deref().map(crate::notes::local_path).as_deref(),
+    ) else {
         let message = "Cannot open this reference. Use a vault note link or a code location with an explicit work ID; device-file and unsafe links are not opened.";
         if let Some(path) = note.as_deref() {
             crate::notes::link_notice(world, path, message);
@@ -162,13 +167,28 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
     };
     match target {
         Target::Note(path, fragment) => {
-            if crate::workshops::navigate_binding(world, SurfaceId::Notes, &owner) {
-                crate::notes::open_path(world, path, fragment);
-            }
+            let origin = match (note, session) {
+                (Some(key), _) => crate::notes::LinkOrigin::Note(key),
+                (None, Some(session)) => crate::notes::LinkOrigin::Chat(session),
+                _ => crate::notes::LinkOrigin::Other,
+            };
+            crate::notes::open_link(world, &owner, origin, path, fragment);
         }
         Target::Code { work, path, line } => {
-            if crate::workshops::navigate_binding(world, SurfaceId::Code, &owner) {
-                crate::code::open_location(world, &work, &path, line);
+            // Legacy unqualified Notes links may use a bound vault for note
+            // navigation, but cannot name the owner of an undertaking.
+            let code_owner = note
+                .as_deref()
+                .map_or(Some(owner), crate::notes::link_owner);
+            if !code_owner
+                .is_some_and(|owner| crate::code::open_location(world, &owner, &work, &path, line))
+            {
+                let message = "Couldn't open Code on this workshop. Check that it's connected and that you've saved your edits.";
+                if let Some(session) = session.as_deref() {
+                    crate::ui::link_notice(world, session, message);
+                } else if let Some(note) = note.as_deref() {
+                    crate::notes::link_notice(world, note, message);
+                }
             }
         }
         Target::External(_) => unreachable!(),
@@ -234,7 +254,7 @@ mod tests {
         ));
     }
     #[test]
-    fn native_navigation_chat_uses_emitting_authority_not_destination() {
+    fn native_navigation_chat_does_not_guess_unknown_vault() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::ui::app();
         let _channels = crate::workshops::install_fixture(
@@ -266,17 +286,8 @@ mod tests {
         app.update();
         tick(app.world_mut());
         assert_eq!(crate::surfaces::active(app.world()), SurfaceId::Notes);
-        assert_eq!(
-            crate::workshops::binding(app.world(), SurfaceId::Notes)
-                .unwrap()
-                .authority,
-            "authority-b"
-        );
-        crate::notes::complete_identity_fixture(app.world_mut());
-        assert_eq!(
-            crate::notes::selected_path(app.world()).as_deref(),
-            Some("target.md")
-        );
+        assert!(crate::workshops::binding(app.world(), SurfaceId::Notes).is_none());
+        assert!(crate::notes::selected_path(app.world()).is_none());
     }
     #[test]
     fn native_navigation_retains_note_heading_fragments() {

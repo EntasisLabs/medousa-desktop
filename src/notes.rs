@@ -29,6 +29,9 @@ use std::{
 };
 #[path = "notes_management.rs"]
 mod management;
+#[path = "notes_sources.rs"]
+mod sources;
+use sources::{Sources, Target, Vault};
 
 static NEXT: AtomicU64 = AtomicU64::new(0x4e4f_0000);
 fn next() -> u64 {
@@ -39,10 +42,13 @@ fn next() -> u64 {
 pub struct NoteCommand {
     serial: u64,
     operation: Operation,
+    target: Option<Target>,
 }
 #[derive(Clone, Debug)]
 enum Operation {
     Manage(management::Command),
+    Catalog(String),
+    LinkRoots,
     List {
         cursor: Option<String>,
         generation: Option<u64>,
@@ -63,6 +69,8 @@ pub struct NoteUpdate {
 #[derive(Debug)]
 enum Response {
     Managed(serde_json::Value),
+    Catalog(sources::Catalog),
+    LinkRoots(medousa_types::VaultRootsResponse),
     List(VaultNotesListResponse),
     Found(VaultSearchResponse),
     Loaded(VaultNoteContentResponse),
@@ -72,6 +80,9 @@ enum Response {
 enum Action {
     Manage(management::Action),
     Refresh,
+    ScopeMenu(Entity),
+    Availability(Entity),
+    Folder(Option<Vault>),
     More,
     Open(String),
     Save,
@@ -95,9 +106,13 @@ enum Browse {
     Folders,
     #[default]
     Recent,
+    Tags,
+    Kind,
 }
 #[path = "notes_menus.rs"]
 mod context;
+#[path = "notes_filters.rs"]
+mod filters;
 #[path = "notes_sidebar.rs"]
 mod sidebar;
 use sidebar::{Picker, open_picker, sidebar_header};
@@ -116,6 +131,7 @@ struct View {
 }
 #[derive(Default)]
 struct Notes {
+    sources: Sources,
     management: management::Management,
     toolbar: Option<Entity>,
     formatting: Option<Entity>,
@@ -127,6 +143,8 @@ struct Notes {
     searching: bool,
     search_row: Option<Entity>,
     header: Option<Entity>,
+    /// Vault, group and view, under the workshop picker.
+    crumbs: Option<Entity>,
     recent: Vec<String>,
     status: Option<Entity>,
     live: bool,
@@ -146,6 +164,9 @@ struct Notes {
     core: VaultBufferCore,
     views: HashMap<String, View>,
     workspace_visible: std::collections::HashSet<String>,
+    /// Notes Workspace opened for itself, by key. They stay out of Notes' tabs
+    /// until opened here; Notes' "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<String>,
     tab_order: Vec<String>,
     selected: Option<String>,
     actions: HashMap<u64, Action>,
@@ -153,6 +174,7 @@ struct Notes {
     started: bool,
     initializing: bool,
     pending_navigation: Option<String>,
+    pending_link: Option<PendingLink>,
     pending_create: Option<String>,
     /// The command center's search in flight, and the last one answered.
     finding: Option<(u64, String)>,
@@ -174,11 +196,34 @@ struct Notes {
 }
 impl Notes {
     fn enqueue(&mut self, operation: Operation) -> u64 {
+        self.enqueue_target(operation, None)
+    }
+    fn enqueue_target(&mut self, operation: Operation, target: Option<Target>) -> u64 {
         let serial = next();
-        self.queue.push(NoteCommand { serial, operation });
+        debug_assert!(!self.sources.enabled || target.is_some());
+        self.queue.push(NoteCommand {
+            serial,
+            operation,
+            target,
+        });
         serial
     }
+    fn note_target(&self, key: &str) -> Option<Target> {
+        let (vault, _) = sources::reference(key)?;
+        Some(self.sources.target(&vault.owner, Some(vault.root)))
+    }
+    fn readable(&self, key: &str) -> bool {
+        !self.sources.enabled
+            || sources::reference(key).is_some_and(|(v, _)| self.sources.supports_active_api(&v))
+    }
+    fn context(&self, key: &str) -> String {
+        sources::reference(key).map_or_else(String::new, |(v, _)| self.sources.label(&v))
+    }
     fn list_page(&mut self, more: bool) {
+        if self.sources.enabled {
+            sources::refresh(self, false);
+            return;
+        }
         if self.list_pending.is_some() {
             return;
         }
@@ -197,7 +242,11 @@ impl Notes {
         if self.loads.contains_key(&path) || self.saves.contains_key(&path) {
             return;
         }
-        let id = self.enqueue(Operation::Load(path.clone()));
+        let target = self.note_target(&path);
+        if self.sources.enabled && target.is_none() {
+            return;
+        }
+        let id = self.enqueue_target(Operation::Load(path.clone()), target);
         self.loads.insert(path.clone(), id);
         self.errors.remove(&path);
         self.redraw = true;
@@ -206,7 +255,8 @@ impl Notes {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        if self.management.pending.is_some()
+        if !self.readable(&path)
+            || self.management.pending.is_some()
             || self.saves.contains_key(&path)
             || self.loads.contains_key(&path)
             || self.uncertain.contains(&path)
@@ -223,7 +273,7 @@ impl Notes {
         let Some(token) = b.content_hash.clone().filter(|t| !t.is_empty()) else {
             self.errors.insert(
                 path,
-                "No daemon version available. Check latest before saving.".into(),
+                "Couldn't read the workshop's copy. Check the latest version before saving.".into(),
             );
             self.redraw = true;
             return;
@@ -233,7 +283,11 @@ impl Notes {
             content: b.content.clone(),
             token,
         };
-        let id = self.enqueue(op);
+        let target = self.note_target(&path);
+        if self.sources.enabled && target.is_none() {
+            return;
+        }
+        let id = self.enqueue_target(op, target);
         self.saves.insert(path.clone(), id);
         self.errors.remove(&path);
         self.redraw = true;
@@ -330,7 +384,7 @@ pub fn mount(world: &mut World, parent: Entity) {
             submit_on_enter: false,
             ..Prompt::new()
         },
-        Placeholder::new("Search loaded notes…"),
+        Placeholder::new("Search notes…"),
         Semantics {
             name: Some("Filter loaded notes".into()),
             ..Default::default()
@@ -349,6 +403,19 @@ pub fn mount(world: &mut World, parent: Entity) {
         },
     );
 
+    let crumbs = world.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            justify: Justify::Start,
+        },
+        Hidden,
+    ));
+    set_parent(world, crumbs, sidebar);
     let manager = column(world, sidebar, Size::Fill, Size::Hug);
     world.insert(manager, Hidden);
     let library = column(world, sidebar, Size::Fill, Size::Fill);
@@ -399,6 +466,7 @@ pub fn mount(world: &mut World, parent: Entity) {
     let status = column(world, content, Size::Fill, Size::Px(28.));
     world.get_mut::<Layout>(status).unwrap().padding = 6.;
     world.insert_resource(Notes {
+        sources: Sources::new(world.resource::<crate::workshops::Workshops>().is_some()),
         management: management::Management::new(manager),
         toolbar: Some(toolbar),
         formatting: Some(formatting),
@@ -411,6 +479,7 @@ pub fn mount(world: &mut World, parent: Entity) {
         search: Some(search),
         rows: Some(rows),
         header: Some(header),
+        crumbs: Some(crumbs),
         search_row: Some(search_row),
         library: Some(library),
         core: VaultBufferCore::new("connected-workshop"),
@@ -488,14 +557,21 @@ pub fn can_deactivate(world: &World) -> bool {
         .resource::<Notes>()
         .is_none_or(|n| can_deactivate_views(world, n))
 }
+pub(crate) fn merged(world: &World) -> bool {
+    world.resource::<Notes>().is_some_and(|n| n.sources.enabled)
+}
 pub fn activate(world: &mut World) {
     let Some(n) = world.resource_mut::<Notes>() else {
         return;
     };
     if !n.started {
         n.started = true;
-        n.initializing = true;
-        management::initialize(n);
+        if !n.sources.enabled {
+            n.initializing = true;
+            management::initialize(n);
+        } else {
+            n.redraw = true;
+        }
     }
 }
 fn capture(world: &mut World, n: &mut Notes) {
@@ -605,58 +681,60 @@ fn sync_document(world: &mut World, n: &Notes, path: &str) {
 }
 // RNDR VirtualTree owns realization, scrolling, keyboard/typeahead and a11y.
 fn library_model(n: &mut Notes) -> (Vec<TreeNode>, Vec<NodeId>) {
-    let mut folders = std::collections::BTreeSet::new();
-    let mut matches = Vec::new();
     let query = n.filter.to_lowercase();
     // Daemon paths are identity. Defensively deduplicate before mounting the
     // shared tree, including malformed/repeated pages or fixture input.
     let mut seen = std::collections::HashSet::new();
-    for item in &n.list {
-        if n.group.is_some_and(|group| !item.path.starts_with(group))
-            || !seen.insert(item.path.clone())
-        {
-            continue;
-        }
-        if !format!("{} {}", item.title, item.path)
-            .to_lowercase()
-            .contains(&query)
-        {
-            continue;
-        }
-        let mut parent = String::new();
-        let segments: Vec<_> = item.path.split('/').collect();
-        for segment in segments.iter().take(if n.browse == Browse::Folders {
-            segments.len().saturating_sub(1)
-        } else {
-            0
-        }) {
-            if !parent.is_empty() {
-                parent.push('/');
-            }
-            parent.push_str(segment);
-            folders.insert(parent.clone());
-        }
-        matches.push(item.clone());
-    }
+    let items = if n.sources.enabled {
+        n.sources
+            .library(n.browse == Browse::Folders, n.filter.trim())
+    } else {
+        n.list.clone()
+    };
+    let mut matches: Vec<_> = items
+        .into_iter()
+        .filter(|item| {
+            let path = sources::path(&item.path);
+            filters::in_group(n.group, &path)
+                && seen.insert(item.path.clone())
+                && (n.sources.enabled && n.browse != Browse::Folders
+                    || format!("{} {}", item.title, path)
+                        .to_lowercase()
+                        .contains(&query))
+        })
+        .collect();
     let mut nodes = Vec::new();
     let mut expanded = Vec::new();
-    for folder in folders {
-        let id = *n
-            .tree_ids
-            .entry(format!("folder:{folder}"))
-            .or_insert_with(|| NodeId(next()));
-        let mut node =
-            TreeNode::new(id.0, folder.rsplit('/').next().unwrap_or(&folder)).expandable(true);
-        if let Some((parent, _)) = folder.rsplit_once('/') {
-            node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
-        }
-        if !query.is_empty() || n.expanded.contains(&folder) {
-            expanded.push(id);
-        }
-        nodes.push(node);
-    }
     n.tree_paths.clear();
-    if n.browse == Browse::Recent {
+    if matches!(n.browse, Browse::Tags | Browse::Kind) {
+        for section in filters::sections(n.browse, &matches) {
+            let key = format!("group:{}", section.key);
+            let id = tree_id(n, key.clone());
+            if !query.is_empty() || filters::is_open(n, &key) {
+                expanded.push(id);
+            }
+            nodes.push(
+                TreeNode::new(id.0, section.label)
+                    .expandable(true)
+                    .badge(section.notes.len().to_string()),
+            );
+            for item in section.notes {
+                // A note sits under each of its tags, so its row is per tag.
+                let row = tree_id(n, format!("{key}:{}", item.path));
+                let mut node = note_node(n, &item, row);
+                node.parent = Some(id);
+                n.tree_paths.insert(row, item.path);
+                nodes.push(node);
+            }
+        }
+        return (nodes, expanded);
+    }
+    if n.browse == Browse::Folders {
+        folder_nodes(n, &matches, &mut nodes, &mut expanded);
+        matches.sort_by(|a, b| sources::path(&a.path).cmp(&sources::path(&b.path)));
+    } else if n.browse == Browse::Recent && n.sources.enabled {
+        matches.truncate(40);
+    } else if n.browse == Browse::Recent {
         // Svelte vaultBrowseController::recentNotesList: visited first, then
         // descending modification time. Only the loaded root catalog is eligible.
         matches.sort_by(|a, b| {
@@ -667,63 +745,120 @@ fn library_model(n: &mut Notes) -> (Vec<TreeNode>, Vec<NodeId>) {
                 .then_with(|| a.path.cmp(&b.path))
         });
         matches.truncate(40);
-    } else if n.browse == Browse::All {
+    } else {
         matches.sort_by(|a, b| {
             b.modified_at_utc
                 .cmp(&a.modified_at_utc)
                 .then_with(|| a.path.cmp(&b.path))
         });
-    } else {
-        matches.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let now = chrono::Utc::now();
+    let mounted: std::collections::HashSet<_> = nodes.iter().map(|node| node.id).collect();
     for item in matches {
-        let id = *n
-            .tree_ids
-            .entry(format!("note:{}", item.path))
-            .or_insert_with(|| NodeId(next()));
-        let mut node = TreeNode::new(
-            id.0,
-            if item.title.is_empty() {
-                item.path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&item.path)
-                    .to_owned()
-            } else {
-                item.title.clone()
-            },
-        );
+        let id = tree_id(n, format!("note:{}", item.path));
+        let mut node = note_node(n, &item, id);
         if n.browse == Browse::Folders {
-            if let Some((parent, _)) = item.path.rsplit_once('/') {
-                node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
-            }
-        }
-        if n.core.get(&item.path).is_some_and(|b| b.dirty) {
-            node.badge = "●".into();
-        }
-        if n.browse == Browse::Folders {
-            node.secondary = item.path.clone();
-        } else {
-            let age = now - item.modified_at_utc;
-            node.secondary = match age.num_minutes() {
-                0 => "now".into(),
-                m @ 1..=59 => format!("{m}m ago"),
-                60..=1439 => format!("{}h ago", age.num_hours()),
-                1440..=10079 => format!("{}d ago", age.num_days()),
-                _ => item.modified_at_utc.format("%b %-d").to_string(),
-            };
-            node.secondary.push_str(" · ");
-            node.secondary.push_str(if item.kind.trim().is_empty() {
-                "Note"
-            } else {
-                item.kind.trim()
-            });
+            let parent = sources::parent_folder(&item.path);
+            // Only a folder mounted this time can be a parent: the vault's own
+            // row is left out when there is just one vault to show.
+            node.parent = n
+                .tree_ids
+                .get(&format!("folder:{parent}"))
+                .copied()
+                .filter(|id| mounted.contains(id));
         }
         n.tree_paths.insert(id, item.path);
         nodes.push(node);
     }
     (nodes, expanded)
+}
+fn tree_id(n: &mut Notes, key: String) -> NodeId {
+    *n.tree_ids.entry(key).or_insert_with(|| NodeId(next()))
+}
+/// The folders holding `notes`, under a row per vault when there are several.
+fn folder_nodes(
+    n: &mut Notes,
+    notes: &[VaultNoteSummary],
+    nodes: &mut Vec<TreeNode>,
+    expanded: &mut Vec<NodeId>,
+) {
+    let searching = !n.filter.is_empty();
+    let vaults: Vec<_> = n.sources.shown_vaults().collect();
+    // Vaults keep the order their workshops are listed in; folders sort by path.
+    let mut folders = std::collections::BTreeSet::new();
+    for note in notes {
+        let vault = sources::reference(&note.path).map(|(v, _)| v);
+        let order = vaults.iter().position(|v| Some(v) == vault.as_ref());
+        let path = sources::path(&note.path);
+        if vaults.len() > 1 {
+            folders.insert((order, String::new()));
+        }
+        for (end, _) in path.match_indices('/') {
+            folders.insert((order, path[..end].to_owned()));
+        }
+    }
+    for (order, path) in folders {
+        let vault = order.map(|i| &vaults[i]);
+        let key = sources::folder_key(vault, &path);
+        let id = tree_id(n, format!("folder:{key}"));
+        let label = match vault {
+            Some(vault) if path.is_empty() => n.sources.label(vault),
+            _ => path.rsplit('/').next().unwrap_or(&path).to_owned(),
+        };
+        let mut node = TreeNode::new(id.0, label).expandable(true);
+        let parent = match path.rsplit_once('/') {
+            Some((parent, _)) => Some(parent),
+            None => (vaults.len() > 1 && !path.is_empty()).then_some(""),
+        };
+        if let Some(parent) = parent {
+            let parent = sources::folder_key(vault, parent);
+            node.parent = n.tree_ids.get(&format!("folder:{parent}")).copied();
+        }
+        if searching || filters::is_open(n, &key) {
+            expanded.push(id);
+        }
+        nodes.push(node);
+    }
+}
+fn note_node(n: &Notes, item: &VaultNoteSummary, id: NodeId) -> TreeNode {
+    let path = sources::path(&item.path);
+    let mut node = TreeNode::new(
+        id.0,
+        if item.title.is_empty() {
+            path.rsplit('/').next().unwrap_or(&path).to_owned()
+        } else {
+            item.title.clone()
+        },
+    );
+    if n.core.get(&item.path).is_some_and(|b| b.dirty) {
+        node.badge = "●".into();
+    }
+    if n.browse == Browse::Folders {
+        node.secondary = path.into_owned();
+        return node;
+    }
+    let age = chrono::Utc::now() - item.modified_at_utc;
+    node.secondary = match age.num_minutes() {
+        0 => "now".into(),
+        m @ 1..=59 => format!("{m}m ago"),
+        60..=1439 => format!("{}h ago", age.num_hours()),
+        1440..=10079 => format!("{}d ago", age.num_days()),
+        _ => item.modified_at_utc.format("%b %-d").to_string(),
+    };
+    // Where it lives, until one vault is picked; then what it is.
+    let context = match n.sources.folder {
+        Some(_) => String::new(),
+        None => n.context(&item.path),
+    };
+    let detail = if !context.is_empty() {
+        context
+    } else if n.browse == Browse::Kind {
+        return node;
+    } else {
+        filters::kind(&path, &item.kind).into()
+    };
+    node.secondary.push_str(" · ");
+    node.secondary.push_str(&detail);
+    node
 }
 /// No note open: write something new, or pick up where you left off.
 fn landing(world: &mut World, n: &mut Notes) {
@@ -762,31 +897,55 @@ fn landing(world: &mut World, n: &mut Notes) {
         (Icon::RefreshCw, "Refresh", Action::Refresh),
     ] {
         let id = next();
-        let enabled = !matches!(action, Action::Refresh) || n.list_pending.is_none();
+        let enabled = match &action {
+            Action::Refresh => n.list_pending.is_none(),
+            Action::Manage(_) if n.sources.enabled => !n.sources.writable().is_empty(),
+            _ => true,
+        };
         visual::landing_tile(world, l.actions, id, icon, label, enabled);
         n.actions.insert(id, action);
     }
     // Recently opened first, then most recently changed.
-    let mut notes: Vec<_> = n.list.iter().collect();
+    let list = if n.sources.enabled {
+        n.sources.rows(false, "")
+    } else {
+        n.list.clone()
+    };
+    let mut notes: Vec<_> = list.iter().collect();
     let rank = |p: &str| n.recent.iter().position(|r| r == p).unwrap_or(usize::MAX);
     notes.sort_by(|a, b| {
-        rank(&a.path)
-            .cmp(&rank(&b.path))
-            .then(b.modified_at_utc.cmp(&a.modified_at_utc))
+        if n.sources.enabled {
+            b.modified_at_utc
+                .cmp(&a.modified_at_utc)
+                .then(a.path.cmp(&b.path))
+        } else {
+            rank(&a.path)
+                .cmp(&rank(&b.path))
+                .then(b.modified_at_utc.cmp(&a.modified_at_utc))
+        }
     });
     let rows: Vec<_> = notes
         .into_iter()
         .take(6)
         .map(|v| {
             let title = if v.title.trim().is_empty() {
-                v.path.rsplit('/').next().unwrap_or(&v.path).to_owned()
+                let path = sources::path(&v.path);
+                path.rsplit('/').next().unwrap_or(&path).to_owned()
             } else {
                 v.title.clone()
             };
             (
                 v.path.clone(),
                 title,
-                visual::relative_day(v.modified_at_utc),
+                if n.sources.enabled {
+                    format!(
+                        "{} · {}",
+                        n.context(&v.path),
+                        visual::relative_day(v.modified_at_utc)
+                    )
+                } else {
+                    visual::relative_day(v.modified_at_utc)
+                },
             )
         })
         .collect();
@@ -800,6 +959,25 @@ fn landing(world: &mut World, n: &mut Notes) {
         n.actions.insert(id, Action::Open(path));
     }
 }
+/// What the notes library says when it has no rows to show.
+fn library_empty_text(n: &Notes, loading: bool) -> &'static str {
+    let filtered = !n.filter.trim().is_empty() || n.group.is_some() || n.sources.folder.is_some();
+    if loading {
+        "Loading notes…"
+    } else if n.browse == Browse::Tags && (n.sources.enabled || !n.list.is_empty()) {
+        "No tagged notes here"
+    } else if n.sources.enabled {
+        if filtered { "No matching notes" } else { "No notes yet" }
+    } else if n.list.is_empty() && !n.list_error.is_empty() {
+        "No notes loaded. Refresh to retry."
+    } else if n.list.is_empty() && !n.truncated && n.cursor.is_none() && n.started {
+        "No notes in this vault yet."
+    } else if n.list.is_empty() {
+        "No notes loaded."
+    } else {
+        "No matching notes"
+    }
+}
 fn render(world: &mut World, n: &mut Notes) {
     crate::ui::chrome::clear_document_tabs(world, true);
     let (Some(rows), Some(toolbar)) = (n.rows, n.toolbar) else {
@@ -810,7 +988,8 @@ fn render(world: &mut World, n: &mut Notes) {
     let formatting = n.formatting.unwrap();
     let status = n.status.unwrap();
     let header = n.header.unwrap();
-    for parent in [header, rows, toolbar, notice, formatting, status] {
+    let crumbs = n.crumbs.unwrap();
+    for parent in [header, crumbs, rows, toolbar, notice, formatting, status] {
         for c in children_of(world, parent) {
             despawn(world, c);
         }
@@ -818,14 +997,18 @@ fn render(world: &mut World, n: &mut Notes) {
     n.actions.clear();
     landing(world, n);
     sidebar_header(world, n, header);
-    if n.list_pending.is_some() {
-        caption(world, rows, "Loading vault notes…");
-    }
     if !n.list_error.is_empty() {
         caption(world, rows, &n.list_error);
     }
     let (nodes, expanded) = library_model(n);
     let matches = n.tree_paths.len();
+    // One message for an empty library, shown in the tree itself: while any
+    // source is still loading, nothing may claim there are no notes.
+    let loading = n.list_pending.is_some() || n.sources.enabled && n.sources.pending();
+    let empty = library_empty_text(n, loading);
+    if loading && matches > 0 {
+        caption(world, rows, "Loading more notes…");
+    }
     if let Some(parent) = n.library {
         let handle = VirtualTree::mount(
             world,
@@ -833,12 +1016,7 @@ fn render(world: &mut World, n: &mut Notes) {
             UiId(0x4e4f_5452),
             TreeProps {
                 name: "Notes library".into(),
-                empty: if n.list_pending.is_some() {
-                    "Loading notes…"
-                } else {
-                    "No matching notes"
-                }
-                .into(),
+                empty: empty.into(),
                 row_height: 34.,
                 // The library sits on the sidebar's navigation plane: clear
                 // rows with a wash for hover and selection, not a content
@@ -853,30 +1031,32 @@ fn render(world: &mut World, n: &mut Notes) {
             layout.width = Size::Fill;
             layout.height = Size::Fill;
         }
+        // Selecting a row opens the headings above it, so a note under a closed
+        // tag or kind stays unmarked rather than forcing that heading open.
+        let closed: std::collections::HashSet<_> = nodes
+            .iter()
+            .filter(|node| {
+                matches!(n.browse, Browse::Tags | Browse::Kind)
+                    && node.parent.is_some_and(|p| !expanded.contains(&p))
+            })
+            .map(|node| node.id)
+            .collect();
+        // A note listed under several tags has several rows; keep the one picked.
+        let shown = handle.selected(world);
         let selected = n.selected.as_ref().and_then(|path| {
-            n.tree_paths
-                .iter()
-                .find_map(|(id, p)| (p == path).then_some(*id))
+            let marks = |id: &NodeId| n.tree_paths.get(id) == Some(path) && !closed.contains(id);
+            shown.filter(marks).or_else(|| {
+                n.tree_paths
+                    .keys()
+                    .copied()
+                    .filter(marks)
+                    .min_by_key(|id| id.0)
+            })
         });
-        if handle.selected(world) != selected {
+        if shown != selected {
             let _ = handle.select(world, selected);
         }
         n.tree = Some(handle);
-    }
-    if matches == 0 && n.list_pending.is_none() {
-        caption(
-            world,
-            rows,
-            if n.list.is_empty() && !n.list_error.is_empty() {
-                "No notes loaded. Refresh to retry."
-            } else if n.list.is_empty() && !n.truncated && n.cursor.is_none() && n.started {
-                "No notes in the connected vault yet."
-            } else if n.list.is_empty() {
-                "No notes loaded."
-            } else {
-                "No matching loaded notes."
-            },
-        );
     }
     if n.cursor.is_some() {
         button(
@@ -890,6 +1070,20 @@ fn render(world: &mut World, n: &mut Notes) {
     }
     if n.truncated {
         caption(world, rows, "Showing loaded notes only.");
+    }
+    if let Some(vault) = &n.sources.folder
+        && n.sources.route(&vault.owner).is_some()
+        && !n.sources.supports_active_api(vault)
+    {
+        caption(
+            world,
+            rows,
+            "Read-only: this isn't its workshop's active vault.",
+        );
+    }
+    if n.sources.enabled && (n.browse != Browse::Recent || n.group.is_some()) && n.sources.bounded()
+    {
+        caption(world, rows, "Covers the 100 newest notes in each vault.");
     }
     if n.live && n.selected.is_some() {
         world.remove::<Hidden>(formatting);
@@ -928,17 +1122,23 @@ fn render(world: &mut World, n: &mut Notes) {
         }
     }
     // Retained open documents are navigation, not a pile of form controls.
-    let open = n.tab_order.clone();
-    if let Some(selected) = n.views.get(&path) {
+    let open: Vec<String> = n
+        .tab_order
+        .iter()
+        .filter(|p| !n.in_workspace.contains(*p))
+        .cloned()
+        .collect();
+    if let Some(selected) = n.views.get(&path).filter(|_| !n.in_workspace.contains(&path)) {
         let specs: Vec<_> = open
             .iter()
             .map(|p| {
+                let visible_path = sources::path(p);
                 let title = n
                     .core
                     .get(p)
                     .map(|b| b.title.as_str())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| p.rsplit('/').next().unwrap_or(p));
+                    .unwrap_or_else(|| visible_path.rsplit('/').next().unwrap_or(&visible_path));
                 TabSpec::new(n.views[p].tab, title)
                     .closable(false)
                     .icon(Icon::Book)
@@ -964,17 +1164,26 @@ fn render(world: &mut World, n: &mut Notes) {
         }
         n.tabstrip = Some(strip.root);
     }
-    let crumb = text(
-        world,
-        toolbar,
-        &path.replace('/', "  ›  "),
-        Typography::Secondary,
-    )
-    .unwrap();
+    let location = sources::path(&path).replace('/', "  ›  ");
+    let context = n.context(&path);
+    let location = if context.is_empty() {
+        location
+    } else {
+        format!("{context} · {location}")
+    };
+    let crumb = text(world, toolbar, &location, Typography::Secondary).unwrap();
     world.get_mut::<Layout>(crumb).unwrap().width = Size::Fill;
     world.get_mut::<Label>(crumb).unwrap().overflow = TextOverflow::Ellipsis;
     // One header row, as in medousa-home: the path, Save only while there is
     // something to save, find, and everything else behind "…".
+    if n.sources.enabled && !n.readable(&path) {
+        let reason = if n.note_target(&path).and_then(|t| t.route).is_none() {
+            "Owning workshop disconnected"
+        } else {
+            "This vault can't be edited on this workshop yet"
+        };
+        caption(world, notice, reason);
+    }
     if n.loads.contains_key(&path) {
         caption(world, notice, "Checking latest version…");
     }
@@ -1007,6 +1216,7 @@ fn render(world: &mut World, n: &mut Notes) {
                     && !n.loads.contains_key(&path)
                     && !n.uncertain.contains(&path)
                     && !n.remote.contains_key(&path)
+                    && n.readable(&path)
                     && b.content_hash.as_ref().is_some_and(|s| !s.is_empty()),
             );
         }
@@ -1033,7 +1243,7 @@ fn render(world: &mut World, n: &mut Notes) {
             caption(
                 world,
                 notice,
-                "Compare with daemon content below. Merge in your editor, then acknowledge the latest baseline before saving. Nothing is overwritten until Save.",
+                "This note changed on the workshop. Compare it with the version below, merge your changes, then save. Nothing is overwritten until you save.",
             );
             // Bounded preview; the local editor is never replaced by conflict bytes.
             let preview: String = remote.content.chars().take(1200).collect();
@@ -1041,7 +1251,7 @@ fn render(world: &mut World, n: &mut Notes) {
                 world,
                 notice,
                 &format!(
-                    "Latest daemon version:\n{}{}",
+                    "Latest version on the workshop:\n{}{}",
                     preview,
                     if remote.content.chars().count() > 1200 {
                         "\n[preview truncated]"
@@ -1127,6 +1337,9 @@ pub(crate) fn recent_notes(world: &World) -> Vec<VaultNoteSummary> {
         return Vec::new();
     };
     let rank = |p: &str| n.recent.iter().position(|r| r == p).unwrap_or(usize::MAX);
+    if n.sources.enabled {
+        return n.sources.rows(false, "");
+    }
     let mut notes = n.list.clone();
     notes.sort_by(|a, b| {
         rank(&a.path)
@@ -1192,6 +1405,30 @@ pub fn workspace_focus(world: &mut World, path: &str) -> bool {
     true
 }
 
+/// The note Notes shows, if any, so Workspace can give it back.
+pub(crate) fn place(world: &World) -> Option<Option<String>> {
+    world.resource::<Notes>().map(|n| n.selected.clone())
+}
+/// Put Notes back on the note it showed. A note that has since closed, or an
+/// edit still composing, leaves Notes where it is.
+pub(crate) fn return_to(world: &mut World, selected: Option<String>) -> bool {
+    if world
+        .resource::<Notes>()
+        .is_none_or(|n| !can_deactivate_views(world, n))
+    {
+        return false;
+    }
+    let n = world.resource_mut::<Notes>().unwrap();
+    if selected.as_ref().is_some_and(|p| !n.views.contains_key(p)) {
+        return false;
+    }
+    if n.selected != selected {
+        n.selected = selected;
+        n.redraw = true;
+    }
+    true
+}
+
 pub(crate) fn link_notice(world: &mut World, path: &str, message: &str) {
     if let Some(n) = world.resource_mut::<Notes>() {
         n.errors.insert(path.into(), message.into());
@@ -1218,6 +1455,7 @@ pub(crate) fn complete_identity_fixture(world: &mut World) {
         NoteUpdate {
             command: NoteCommand {
                 serial,
+                target: None,
                 operation: Operation::Manage(management::Command::Identity),
             },
             result: Ok(Response::Managed(
@@ -1233,6 +1471,261 @@ pub(crate) fn set_list(world: &mut World, list: Vec<VaultNoteSummary>) {
 pub(crate) fn selected_path(world: &World) -> Option<String> {
     world.resource::<Notes>()?.selected.clone()
 }
+pub(crate) fn local_path(key: &str) -> std::borrow::Cow<'_, str> {
+    sources::path(key)
+}
+pub(crate) fn location(world: &World, key: &str) -> String {
+    world
+        .resource::<Notes>()
+        .map_or_else(String::new, |n| n.context(key))
+}
+pub(crate) fn workspace_resource(
+    key: &str,
+    legacy_owner: Option<&str>,
+) -> Option<crate::multiplexer_model::Resource> {
+    let (path, workshop_id, root_id) = if let Some((vault, path)) = sources::reference(key) {
+        (path, vault.owner, Some(vault.root))
+    } else {
+        (key.into(), legacy_owner?.into(), None)
+    };
+    Some(crate::multiplexer_model::Resource::Note {
+        path,
+        workshop_id,
+        root_id,
+    })
+}
+/// The key Notes knows a Workspace note by, as `workspace_open_owned` opens it.
+fn owned_key(world: &World, owner: &str, root: Option<&str>, path: &str) -> Option<String> {
+    if world.resource::<Notes>().is_some_and(|n| n.sources.enabled) {
+        Some(
+            Vault {
+                owner: owner.into(),
+                root: root?.into(),
+            }
+            .key(path),
+        )
+    } else {
+        Some(path.into())
+    }
+}
+/// Workspace opened this note for itself: keep it out of Notes' tabs, even
+/// while it is still loading.
+pub(crate) fn workspace_hide(world: &mut World, owner: &str, root: Option<&str>, path: &str) {
+    let Some(key) = owned_key(world, owner, root, path) else {
+        return;
+    };
+    if let Some(n) = world.resource_mut::<Notes>() {
+        n.in_workspace.insert(key);
+        n.redraw = true;
+    }
+}
+fn path_of(n: &Notes, entity: Entity) -> Option<String> {
+    n.views
+        .iter()
+        .find(|(_, v)| v.root == entity)
+        .map(|(p, _)| p.clone())
+}
+/// The panes of notes Workspace keeps out of Notes' tabs.
+pub(crate) fn workspace_tucked(world: &World) -> std::collections::HashSet<Entity> {
+    let Some(n) = world.resource::<Notes>() else {
+        return Default::default();
+    };
+    n.in_workspace
+        .iter()
+        .filter_map(|p| n.views.get(p))
+        .map(|v| v.root)
+        .collect()
+}
+/// "Open here": the note becomes one of Notes' tabs, shown.
+pub(crate) fn workspace_adopt(world: &mut World, entity: Entity) {
+    let Some(path) = world.resource::<Notes>().and_then(|n| path_of(n, entity)) else {
+        return;
+    };
+    world.resource_mut::<Notes>().unwrap().in_workspace.remove(&path);
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
+    if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Notes {
+        return_to(world, Some(path));
+    }
+}
+/// Workspace closed its last tab for this note: Notes closes it too, unless
+/// it holds unsaved text, which then shows as one of Notes' own tabs.
+pub(crate) fn workspace_release(world: &mut World, entity: Entity) {
+    let Some(mut n) = world.resource_mut::<Notes>().map(std::mem::take) else {
+        return;
+    };
+    if let Some(path) = path_of(&n, entity)
+        && n.in_workspace.remove(&path)
+        && management::clean(&n, &path)
+    {
+        management::forget(world, &mut n, &path);
+        n.redraw = true;
+    }
+    *world.resource_mut::<Notes>().unwrap() = n;
+}
+/// Notes never shows a note that only Workspace has open.
+pub(crate) fn leave_tucked(world: &mut World) {
+    if world
+        .resource::<Notes>()
+        .is_none_or(|n| !can_deactivate_views(world, n))
+    {
+        return;
+    }
+    let n = world.resource_mut::<Notes>().unwrap();
+    if !n.selected.as_ref().is_some_and(|p| n.in_workspace.contains(p)) {
+        return;
+    }
+    n.selected = n
+        .tab_order
+        .iter()
+        .find(|p| !n.in_workspace.contains(*p))
+        .cloned();
+    n.redraw = true;
+}
+pub(crate) fn workspace_open_owned(
+    world: &mut World,
+    owner: &str,
+    root: Option<&str>,
+    path: &str,
+) -> bool {
+    if world.resource::<Notes>().is_some_and(|n| n.sources.enabled) {
+        // Persisted legacy pins have no vault identity, even if one vault is
+        // configured today. Keep their references, but never reinterpret them.
+        let Some(root) = root else { return false };
+        workspace_open(
+            world,
+            &Vault {
+                owner: owner.into(),
+                root: root.into(),
+            }
+            .key(path),
+        )
+    } else if root.is_none()
+        && crate::workshops::binding(world, crate::surfaces::SurfaceId::Notes)
+            .is_some_and(|b| b.authority == owner)
+    {
+        workspace_open(world, path)
+    } else {
+        false
+    }
+}
+pub(crate) fn link_owner(key: &str) -> Option<String> {
+    Some(sources::reference(key)?.0.owner)
+}
+struct PendingLink {
+    serial: u64,
+    path: String,
+    heading: Option<String>,
+    origin: LinkOrigin,
+}
+
+pub(crate) enum LinkOrigin {
+    Note(String),
+    Chat(String),
+    Other,
+}
+
+impl LinkOrigin {
+    fn notice(&self, world: &mut World, message: &str) {
+        match self {
+            Self::Note(key) => link_notice(world, key, message),
+            Self::Chat(session) => crate::ui::link_notice(world, session, message),
+            Self::Other => {}
+        }
+    }
+}
+
+impl Notes {
+    fn cancel_link(&mut self) {
+        if let Some(link) = self.pending_link.take() {
+            self.queue.retain(|c| c.serial != link.serial);
+            self.sources.inflight.remove(&link.serial);
+        }
+    }
+}
+
+pub(crate) fn cancel_link(world: &mut World) {
+    if let Some(n) = world.resource_mut::<Notes>() {
+        n.cancel_link();
+    }
+}
+
+const LINK_UNAVAILABLE: &str =
+    "This link's workshop isn't connected.";
+const LINK_BLOCKED: &str = "Cannot open the note while Notes navigation is blocked.";
+
+pub(crate) fn open_link(
+    world: &mut World,
+    owner: &str,
+    origin: LinkOrigin,
+    path: String,
+    heading: Option<String>,
+) {
+    use crate::surfaces::{self, SurfaceId};
+    cancel_link(world);
+    if !merged(world) {
+        if crate::workshops::navigate_binding(world, SurfaceId::Notes, owner) {
+            open_path(world, path, heading);
+        } else {
+            origin.notice(world, LINK_UNAVAILABLE);
+        }
+        return;
+    }
+    surfaces::select(world, SurfaceId::Notes);
+    if surfaces::effective(world) != SurfaceId::Notes {
+        origin.notice(world, LINK_BLOCKED);
+        return;
+    }
+    sources::sync(world);
+    let n = world.resource_mut::<Notes>().unwrap();
+    let target = n.sources.target(owner, None);
+    if target.route.is_none() {
+        origin.notice(world, LINK_UNAVAILABLE);
+        return;
+    }
+    if !management::valid_path(&path) {
+        origin.notice(world, "This note link does not contain a valid note path.");
+        return;
+    }
+    // Use a fresh roots-only read from the emitting workshop. Sidebar recents
+    // and search may be missing, stale, or scoped to another workshop.
+    let serial = n.enqueue_target(Operation::LinkRoots, Some(target));
+    n.pending_link = Some(PendingLink {
+        serial,
+        path,
+        heading,
+        origin,
+    });
+}
+
+fn resolve_link(
+    link: &PendingLink,
+    owner: &str,
+    roots: medousa_types::VaultRootsResponse,
+) -> Result<String, &'static str> {
+    let root = if let LinkOrigin::Note(key) = &link.origin {
+        let (vault, _) = sources::reference(key)
+            .filter(|(v, _)| v.owner == owner)
+            .ok_or("This note link does not have a known vault identity.")?;
+        roots.roots.iter().find(|root| root.id == vault.root)
+    } else if let [root] = roots.roots.as_slice() {
+        Some(root)
+    } else if roots.roots.is_empty() {
+        return Err("This link's workshop has no vault set up.");
+    } else {
+        return Err(
+            "This note link is ambiguous. Open the note from the emitting workshop’s vault catalog.",
+        );
+    };
+    let root = root
+        .filter(|r| !r.id.is_empty())
+        .ok_or("This link's vault isn't set up on its workshop.")?;
+    Ok(Vault {
+        owner: owner.into(),
+        root: root.id.clone(),
+    }
+    .key(&link.path))
+}
+
 pub(crate) fn open_path(world: &mut World, path: String, heading: Option<String>) {
     crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
     if crate::surfaces::effective(world) != crate::surfaces::SurfaceId::Notes {
@@ -1250,13 +1743,37 @@ pub(crate) fn create_titled(world: &mut World, title: &str) {
     if crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes
         && let Some(n) = world.resource_mut::<Notes>()
     {
-        n.pending_create = management::path_for(title);
+        n.pending_create = if n.sources.enabled {
+            Some(title.trim().to_owned()).filter(|t| !t.is_empty())
+        } else {
+            management::path_for(title)
+        };
     }
 }
 /// What the vault's own search finds for `query`, or `None` while it looks.
 /// One search runs at a time, so typing asks no faster than it answers.
 pub(crate) fn find(world: &mut World, query: &str) -> Option<Vec<VaultSearchHit>> {
     let n = world.resource_mut::<Notes>()?;
+    if n.sources.enabled {
+        let needle = query.to_lowercase();
+        return Some(
+            n.sources
+                .rows(false, "")
+                .into_iter()
+                .filter(|note| {
+                    format!("{} {}", note.title, sources::path(&note.path))
+                        .to_lowercase()
+                        .contains(&needle)
+                })
+                .map(|note| VaultSearchHit {
+                    note,
+                    score: 1.,
+                    matched_terms: vec![],
+                    snippet: None,
+                })
+                .collect(),
+        );
+    }
     if let Some((_, hits)) = n.found.as_ref().filter(|f| f.0 == query) {
         return Some(hits.clone());
     }
@@ -1289,7 +1806,7 @@ pub(crate) fn answer_find(world: &mut World, command: NoteCommand, hits: &[(&str
 pub(crate) fn listing(world: &World) -> bool {
     world
         .resource::<Notes>()
-        .is_some_and(|n| n.initializing || n.list_pending.is_some())
+        .is_some_and(|n| n.initializing || n.list_pending.is_some() || n.sources.pending())
 }
 /// Let searches be asked again, so edits made since are found and one that
 /// was never answered isn't waited for.
@@ -1305,14 +1822,26 @@ pub(crate) fn workspace_open(world: &mut World, path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    open_path_retained(world, path.to_owned(), None)
+    let tucked = world
+        .resource::<Notes>()
+        .is_some_and(|n| n.in_workspace.contains(path));
+    let opened = open_path_retained(world, path.to_owned(), None);
+    if tucked && let Some(n) = world.resource_mut::<Notes>() {
+        n.in_workspace.insert(path.to_owned());
+    }
+    opened
 }
 fn open_path_retained(world: &mut World, path: String, heading: Option<String>) -> bool {
     let Some(mut n) = world.resource_mut::<Notes>().map(std::mem::take) else {
         return false;
     };
+    n.cancel_link();
     capture(world, &mut n);
     capture_rich(world, &mut n);
+    if n.sources.enabled && sources::reference(&path).is_none() {
+        *world.resource_mut::<Notes>().unwrap() = n;
+        return false;
+    }
     if !can_deactivate_views(world, &n) || n.management.pending.is_some() && !n.initializing {
         *world.resource_mut::<Notes>().unwrap() = n;
         return false;
@@ -1333,7 +1862,10 @@ fn open_path_retained(world: &mut World, path: String, heading: Option<String>) 
     true
 }
 fn open_note(world: &mut World, n: &mut Notes, path: String) {
-    if n.management.pending.is_some() {
+    // Opening a note from Notes makes it one of Notes' own tabs.
+    n.in_workspace.remove(&path);
+    n.cancel_link();
+    if n.management.pending.is_some() || n.sources.enabled && sources::reference(&path).is_none() {
         return;
     }
     let composing = !can_deactivate_views(world, n);
@@ -1347,10 +1879,13 @@ fn open_note(world: &mut World, n: &mut Notes, path: String) {
         if n.selected.as_ref() != Some(&path) {
             // Match VaultTreeNode's one-shot reveal: explicit note navigation
             // opens ancestors, but later user collapse stays authoritative.
-            let mut ancestor = path.as_str();
-            while let Some((parent, _)) = ancestor.rsplit_once('/') {
-                n.expanded.insert(parent.to_owned());
-                ancestor = parent;
+            let vault = sources::reference(&path).map(|(v, _)| v);
+            let local = sources::path(&path);
+            for (end, _) in local.match_indices('/') {
+                filters::set_open(n, sources::folder_key(vault.as_ref(), &local[..end]), true);
+            }
+            if vault.is_some() {
+                filters::set_open(n, sources::folder_key(vault.as_ref(), ""), true);
             }
             let old_editors: Vec<_> = n
                 .views
@@ -1496,6 +2031,7 @@ pub fn tick(world: &mut World) {
     if world.resource::<Notes>().is_none() {
         return;
     }
+    sources::sync(world);
     for ev in events::<rndr_ui::menu::MenuPicked>(world).to_vec() {
         let n = world.resource_mut::<Notes>().unwrap();
         if n.menu.as_ref().is_some_and(|(m, _)| m.root == ev.menu) {
@@ -1530,6 +2066,7 @@ pub fn tick(world: &mut World) {
             }
             TreeEventKind::Selected(Some(id)) | TreeEventKind::Activated(id) => {
                 if let Some(path) = n.tree_paths.get(&id).cloned() {
+                    n.cancel_link();
                     if n.selected.as_ref() != Some(&path) {
                         open_note(world, &mut n, path);
                         // Restore authoritative selection after a composition or
@@ -1539,16 +2076,10 @@ pub fn tick(world: &mut World) {
                 }
             }
             TreeEventKind::Expanded(id, open) if n.filter.is_empty() => {
-                if let Some(folder) = n.tree_ids.iter().find_map(|(key, v)| {
-                    (*v == id)
-                        .then(|| key.strip_prefix("folder:").map(str::to_owned))
-                        .flatten()
+                if let Some(key) = n.tree_ids.iter().find_map(|(key, v)| {
+                    (*v == id).then(|| key.strip_prefix("folder:").unwrap_or(key).to_owned())
                 }) {
-                    let changed = if open {
-                        n.expanded.insert(folder)
-                    } else {
-                        n.expanded.remove(&folder)
-                    };
+                    let changed = filters::set_open(&mut n, key, open);
                     n.redraw |= changed;
                 }
             }
@@ -1598,7 +2129,14 @@ pub fn tick(world: &mut World) {
     capture(world, &mut n);
     capture_rich(world, &mut n);
     if n.pending_create.is_some() && can_deactivate_views(world, &n) {
-        management::create_pending(&mut n);
+        if n.sources.enabled
+            && crate::surfaces::effective(world) != crate::surfaces::SurfaceId::Notes
+        {
+            // Left before its vault was known; don't create it behind their back.
+            n.pending_create = None;
+        } else {
+            management::create_pending(world, &mut n);
+        }
     }
     if let Some(s) = n
         .search
@@ -1607,6 +2145,9 @@ pub fn tick(world: &mut World) {
     {
         if s != n.filter {
             n.filter = s;
+            if n.sources.enabled {
+                sources::query_changed(&mut n);
+            }
             n.redraw = true;
         }
     }
@@ -1729,6 +2270,9 @@ pub fn action(world: &mut World, host: &HostIntent) -> bool {
             n.redraw = true;
         }
         Action::Picker(which, anchor) => open_picker(world, &mut n, which, anchor),
+        Action::ScopeMenu(anchor) => sidebar::scope_menu(world, &n, anchor),
+        Action::Availability(anchor) => sidebar::availability(world, &n, anchor),
+        Action::Folder(vault) => sidebar::select_folder(&mut n, vault),
         Action::Overflow(anchor) => open_overflow(world, &mut n, anchor),
         Action::Group(group) => {
             n.group = group;
@@ -1859,6 +2403,21 @@ pub fn action(world: &mut World, host: &HostIntent) -> bool {
     tick(world);
     true
 }
+pub(crate) fn dispatch(world: &mut World) -> Vec<NoteCommand> {
+    sources::sync(world);
+    drain_commands(world)
+}
+impl NoteCommand {
+    pub(crate) fn target(&self) -> Option<(&str, Option<u64>)> {
+        self.target.as_ref().map(|t| (t.owner.as_str(), t.route))
+    }
+}
+pub(crate) fn dispatched(w: &mut World, c: NoteCommand) {
+    if let Some(n) = w.resource_mut::<Notes>() {
+        n.sources.inflight.insert(c.serial, c);
+    }
+}
+pub(crate) use sources::disconnected;
 pub fn drain_commands(world: &mut World) -> Vec<NoteCommand> {
     world
         .resource_mut::<Notes>()
@@ -1871,14 +2430,38 @@ fn version(opaque: Option<String>, hash: String) -> Option<String> {
         .or_else(|| (!hash.is_empty()).then_some(hash))
 }
 pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
+    let result = execute_operation(client, &c).await;
+    NoteUpdate { command: c, result }
+}
+async fn execute_operation(client: &MedousaClient, c: &NoteCommand) -> Result<Response, String> {
+    if matches!(c.operation, Operation::LinkRoots) {
+        return client
+            .vault()
+            .list_roots()
+            .await
+            .map(Response::LinkRoots)
+            .map_err(|e| e.to_string());
+    }
+    if let Operation::Catalog(query) = &c.operation {
+        return sources::catalog(client, query).await.map(Response::Catalog);
+    }
+    let root = c.target.as_ref().and_then(|t| t.root.as_deref());
     if let Operation::Manage(command) = &c.operation {
-        let result = management::execute(client, command)
+        return management::execute_target(client, command, root)
             .await
             .map(Response::Managed);
-        return NoteUpdate { command: c, result };
+    }
+    let root_path = match root {
+        Some(root) => Some(sources::active_path(client, root).await?),
+        None => None,
+    };
+    if let (Some(expected), Operation::Save { token, .. }) = (&root_path, &c.operation) {
+        if !sources::version_matches(Some(token), expected) {
+            return Err("Missing owner-qualified note version; reload before saving".into());
+        }
     }
     let result = match &c.operation {
-        Operation::Manage(_) => unreachable!(),
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => unreachable!(),
         Operation::List { cursor, generation } => client
             .vault()
             .list_notes(&VaultNotesQuery {
@@ -1892,13 +2475,18 @@ pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
         Operation::Find(query) => client
             .vault()
             .search(&VaultSearchQuery {
+                root_id: root.map(str::to_owned),
                 q: Some(query.clone()),
                 limit: Some(24),
                 ..Default::default()
             })
             .await
             .map(Response::Found),
-        Operation::Load(path) => client.vault().get_note(path).await.map(Response::Loaded),
+        Operation::Load(path) => client
+            .vault()
+            .get_note(&sources::path(path))
+            .await
+            .map(Response::Loaded),
         Operation::Save {
             path,
             content,
@@ -1906,7 +2494,7 @@ pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
         } => client
             .vault()
             .update_note(
-                path,
+                &sources::path(path),
                 content,
                 &VaultPutQuery {
                     auto_workshop_tags: Some(false),
@@ -1917,8 +2505,27 @@ pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
             .await
             .map(Response::Saved),
     }
-    .map_err(|e| e.to_string());
-    NoteUpdate { command: c, result }
+    .map_err(|e| e.to_string())?;
+    if let Some(expected) = &root_path {
+        // Reads must not attach a result after an active-root change. Rooted
+        // search responses are verified as well; no active-root fallback.
+        if let (Operation::Load(key), Response::Loaded(r)) = (&c.operation, &result) {
+            if !sources::version_matches(r.note_version.as_deref(), expected)
+                || r.note.path != sources::path(key)
+            {
+                return Err("Daemon did not confirm the requested vault and note".into());
+            }
+        }
+        if let (Operation::Save { path, .. }, Response::Saved(r)) = (&c.operation, &result) {
+            if r.note.path != sources::path(path)
+                || r.created
+                || !sources::version_matches(r.note_version.as_deref(), expected)
+            {
+                return Err("Daemon did not confirm the requested note update".into());
+            }
+        }
+    }
+    Ok(result)
 }
 fn saved(n: &mut Notes, path: &str, sent: &str, r: VaultWriteResponse) {
     // MarkSaved overwrites content. Capture the live buffer first, then restore
@@ -1940,6 +2547,10 @@ fn saved(n: &mut Notes, path: &str, sent: &str, r: VaultWriteResponse) {
     }
 }
 pub fn apply(world: &mut World, u: NoteUpdate) {
+    sources::sync(world);
+    apply_inner(world, u, false);
+}
+fn apply_inner(world: &mut World, u: NoteUpdate, disconnected: bool) {
     let Some(resource) = world.resource_mut::<Notes>() else {
         return;
     };
@@ -1947,6 +2558,49 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
     capture(world, &mut n);
     capture_rich(world, &mut n);
     let NoteUpdate { command: c, result } = u;
+    let issued = n.sources.inflight.remove(&c.serial).is_some();
+    if !disconnected && c.target.is_some() && !issued {
+        *world.resource_mut::<Notes>().unwrap() = n;
+        return;
+    }
+    if !disconnected
+        && c.target
+            .as_ref()
+            .is_some_and(|t| t.route.is_none() || n.sources.route(&t.owner) != t.route)
+    {
+        *world.resource_mut::<Notes>().unwrap() = n;
+        return;
+    }
+    if matches!(c.operation, Operation::LinkRoots) {
+        let link = n.pending_link.take_if(|link| link.serial == c.serial);
+        *world.resource_mut::<Notes>().unwrap() = n;
+        if let Some(link) = link
+            && crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes
+        {
+            let target = c.target.as_ref().unwrap();
+            let resolved = match result {
+                _ if disconnected => Err(LINK_UNAVAILABLE),
+                Ok(Response::LinkRoots(roots)) => resolve_link(&link, &target.owner, roots),
+                _ => Err("Couldn't load vaults from this link's workshop."),
+            };
+            match resolved {
+                Ok(key) => {
+                    if !open_path_retained(world, key, link.heading) {
+                        link.origin.notice(world, LINK_BLOCKED);
+                    }
+                    tick(world);
+                }
+                Err(message) => link.origin.notice(world, message),
+            }
+        }
+        return;
+    }
+    if let Operation::Catalog(query) = &c.operation {
+        sources::apply_catalog(&mut n, &c, query, result);
+        *world.resource_mut::<Notes>().unwrap() = n;
+        tick(world);
+        return;
+    }
     if let Operation::Manage(command) = &c.operation {
         let identity = matches!(command, management::Command::Identity)
             && n.management.pending == Some(c.serial);
@@ -1968,7 +2622,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
         return;
     }
     let valid = match &c.operation {
-        Operation::Manage(_) => false,
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => false,
         Operation::List { .. } => n.list_pending == Some(c.serial),
         Operation::Find(_) => n.finding.as_ref().is_some_and(|f| f.0 == c.serial),
         Operation::Load(path) => n.loads.get(path) == Some(&c.serial),
@@ -1979,7 +2633,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
         return;
     }
     match c.operation {
-        Operation::Manage(_) => unreachable!(),
+        Operation::Manage(_) | Operation::Catalog(_) | Operation::LinkRoots => unreachable!(),
         Operation::List { cursor, .. } => {
             n.list_pending = None;
             match result {
@@ -2016,6 +2670,23 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
             let hits = match result {
                 Ok(Response::Found(r)) => r.hits,
                 _ => vec![],
+            };
+            let hits = if let Some(t) = c.target.as_ref() {
+                let v = Vault {
+                    owner: t.owner.clone(),
+                    root: t.root.clone().unwrap_or_default(),
+                };
+                hits.into_iter()
+                    .filter_map(|mut h| {
+                        if !management::valid_path(&h.note.path) {
+                            return None;
+                        }
+                        h.note.path = v.key(&h.note.path);
+                        Some(h)
+                    })
+                    .collect()
+            } else {
+                hits
             };
             n.found = Some((query, hits));
         }
@@ -2082,7 +2753,10 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                             world,
                             root,
                             UiId(next()),
-                            EditorSurfaceProps::new(document, format!("Edit note {path}")),
+                            EditorSurfaceProps::new(
+                                document,
+                                format!("Edit note {}", sources::path(&path)),
+                            ),
                         )
                         .expect("notes source document");
                         world.insert(
@@ -2134,7 +2808,10 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                             world,
                             root,
                             UiId(next()),
-                            MarkdownSurfaceProps::new(rich_document, format!("Write note {path}")),
+                            MarkdownSurfaceProps::new(
+                                rich_document,
+                                format!("Write note {}", sources::path(&path)),
+                            ),
                         )
                         .expect("notes shared rich document");
                         n.tab_order.push(path.clone());

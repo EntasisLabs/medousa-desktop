@@ -16,14 +16,11 @@ fn manage(menu: Menu, label: &str, a: Manage) -> Menu {
     menu.item(label, move |w| act(w, Action::Manage(a)))
 }
 fn copy_path(menu: Menu, path: &str) -> Menu {
-    let path = path.to_owned();
+    let path = sources::path(path).into_owned();
     menu.item("Copy path", move |w| menus::copy(w, path))
 }
-fn new_beside(n: &Notes, menu: Menu, folder: &str) -> Menu {
-    let folder = match folder {
-        "" => String::new(),
-        folder => format!("{folder}/"),
-    };
+/// `folder` is a path, or a folder row's key when several workshops are open.
+fn new_beside(n: &Notes, menu: Menu, folder: String) -> Menu {
     manage(menu, "New note here…", Manage::New(folder)).enabled(idle(n))
 }
 
@@ -35,15 +32,37 @@ pub(super) fn note(n: &Notes, path: &str) -> Menu {
     }
     // A draft stays where it is until it is saved.
     let free = idle(n) && clean(n, path);
-    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let folder = sources::parent_folder(path);
     menu = copy_path(menu, path).separator();
+    if n.sources.enabled {
+        let online =
+            sources::reference(path).is_some_and(|(v, _)| n.sources.route(&v.owner).is_some());
+        // Only a workshop's active vault takes new notes and trash.
+        let writable = n.readable(path);
+        if writable {
+            menu = new_beside(n, menu, folder);
+        }
+        menu = manage(menu, "Rename or move…", Manage::Move(path.into())).enabled(free && online);
+        if n.views.contains_key(path) {
+            menu = manage(menu, "Close note", Manage::CloseNote(path.into())).enabled(free);
+        }
+        return if writable {
+            trash(menu, path, free)
+        } else {
+            menu
+        };
+    }
     menu = new_beside(n, menu, folder);
     menu = manage(menu, "Rename or move…", Manage::Move(path.into())).enabled(free);
     if n.views.contains_key(path) {
         menu = manage(menu, "Close note", Manage::CloseNote(path.into())).enabled(free);
     }
+    trash(menu, path, free)
+}
+fn trash(menu: Menu, path: &str, free: bool) -> Menu {
     let path = path.to_owned();
-    let name = path.rsplit('/').next().unwrap_or(&path);
+    let local = sources::path(&path);
+    let name = local.rsplit('/').next().unwrap_or(&local);
     let question = format!("Move {name} to trash?");
     menu.separator()
         .item("Move to trash…", move |w| {
@@ -75,7 +94,24 @@ pub(super) fn row(w: &mut World, n: &Notes, tree: Entity, id: NodeId, at: [f32; 
                     .flatten()
             });
             let Some(folder) = folder else { return };
-            copy_path(new_beside(n, Menu::default(), &folder), &folder)
+            if n.sources.enabled {
+                let mut menu = Menu::default();
+                let writable = sources::folder_vault(&folder)
+                    .is_some_and(|v| n.sources.supports_active_api(&v));
+                let path = sources::folder_path(&folder);
+                if !writable && path.is_empty() {
+                    return;
+                }
+                if writable {
+                    menu = new_beside(n, menu, folder);
+                }
+                if !path.is_empty() {
+                    menu = copy_path(menu, &path);
+                }
+                menu
+            } else {
+                copy_path(new_beside(n, Menu::default(), folder.clone()), &folder)
+            }
         }
     };
     menus::open_at(w, tree, at, menu);

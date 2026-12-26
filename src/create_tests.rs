@@ -43,6 +43,9 @@ fn document(id: &str, title: &str) -> Mutation {
 }
 
 fn reply(w: &mut World, command: &Command, result: Result<Response, CanvasError>) {
+    if w.resource::<workshops::Workshops>().is_none() {
+        dispatched(w, command.clone());
+    }
     apply(
         w,
         Update {
@@ -163,7 +166,7 @@ fn opening_lists_projects_and_a_pick_loads_it_into_the_canvas() {
     let editor = state(w).unwrap().editor;
     assert!(w.has::<Hidden>(editor), "nothing open yet");
 
-    act(w, Action::Open("c".into()));
+    act(w, Action::Open(ProjectKey::new("", "c")));
     let commands = take_commands(w);
     let get = commands
         .iter()
@@ -185,7 +188,7 @@ fn canvas_edits_show_at_once_and_save_through_the_worker() {
     let mut app = app();
     let w = app.world_mut();
     take_commands(w);
-    act(w, Action::Open("doc".into()));
+    act(w, Action::Open(ProjectKey::new("", "doc")));
     let get = take_commands(w)
         .into_iter()
         .find(|c| matches!(c.kind, Kind::Get(_)))
@@ -232,7 +235,7 @@ fn an_unreachable_workshop_keeps_edits_and_retries_the_same_request() {
     let mut app = app();
     let w = app.world_mut();
     take_commands(w);
-    act(w, Action::Open("doc".into()));
+    act(w, Action::Open(ProjectKey::new("", "doc")));
     let get = take_commands(w)
         .into_iter()
         .find(|c| matches!(c.kind, Kind::Get(_)))
@@ -260,7 +263,7 @@ fn an_unreachable_workshop_keeps_edits_and_retries_the_same_request() {
     assert_eq!(w.resource::<CanvasView>().unwrap().editor.nodes().len(), 2);
     assert!(take_commands(w).is_empty(), "no resend until asked");
 
-    act(w, Action::Retry);
+    run(w, canvas::Do::Retry);
     let again = take_commands(w)
         .into_iter()
         .find(|c| matches!(c.kind, Kind::Transact(..)))
@@ -304,7 +307,7 @@ fn a_new_project_is_created_once_then_opened() {
 fn tool_letters_reach_the_canvas_only_while_nothing_else_has_focus() {
     let mut app = app();
     take_commands(app.world_mut());
-    act(app.world_mut(), Action::Open("doc".into()));
+    act(app.world_mut(), Action::Open(ProjectKey::new("", "doc")));
     let get = take_commands(app.world_mut())
         .into_iter()
         .find(|c| matches!(c.kind, Kind::Get(_)))
@@ -398,11 +401,10 @@ fn create_visual_acceptance() {
         rndr_paint::frame(&mut app);
         crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Create);
         let w = app.world_mut();
-        take_commands(w);
-        let list = Command {
-            serial: state(w).unwrap().list.unwrap(),
-            kind: Kind::List,
-        };
+        let list = take_commands(w)
+            .into_iter()
+            .find(|c| matches!(c.kind, Kind::List))
+            .unwrap();
         reply(
             w,
             &list,
@@ -415,7 +417,7 @@ fn create_visual_acceptance() {
                 next_cursor: None,
             })),
         );
-        act(w, Action::Open("board".into()));
+        act(w, Action::Open(ProjectKey::new("", "board")));
         let get = take_commands(w)
             .into_iter()
             .find(|c| matches!(c.kind, Kind::Get(_)))
@@ -515,7 +517,7 @@ fn create_visual_acceptance() {
 fn opened() -> App {
     let mut app = app();
     take_commands(app.world_mut());
-    act(app.world_mut(), Action::Open("doc".into()));
+    act(app.world_mut(), Action::Open(ProjectKey::new("", "doc")));
     let get = take_commands(app.world_mut())
         .into_iter()
         .find(|c| matches!(c.kind, Kind::Get(_)))
@@ -797,7 +799,7 @@ fn an_imported_image_joins_the_canvas_as_one_undoable_edit() {
             .images
             .get(ASSET)
             .copied(),
-        Some(texture_id("doc", ASSET))
+        Some(scoped_texture_id("", "doc", ASSET))
     );
 }
 
@@ -939,6 +941,9 @@ fn latest_read(w: &mut World) -> Command {
     take_commands(w);
     Command {
         serial: state(w).unwrap().ask.list.expect("read on open"),
+        owner: String::new(),
+        route: Some(0),
+        editor_epoch: Some(state(w).unwrap().editor_epoch),
         kind: Kind::Ask("doc".into(), ask::AskKind::Latest),
     }
 }
@@ -1231,7 +1236,13 @@ fn glass(select: &[&str]) -> (App, tempfile::TempDir) {
         summary("doc", "Launch board", true, "2026-11-20T00:00:00Z"),
         summary("ui", "UI concept", false, "2026-11-18T00:00:00Z"),
     ];
-    state_mut(w).unwrap().projects = projects;
+    state_mut(w).unwrap().projects = projects
+        .into_iter()
+        .map(|summary| Project {
+            owner: String::new(),
+            summary,
+        })
+        .collect();
     state_mut(w).unwrap().redraw = true;
     let v = w.resource_mut::<CanvasView>().unwrap();
     v.editor.commit(
@@ -1396,10 +1407,16 @@ fn a_project_is_renamed_pinned_and_deleted_from_its_menu() {
     use crate::menus::tests::{labels, middle, pick, right_click};
     let mut app = opened();
     let w = app.world_mut();
-    state_mut(w).unwrap().projects = vec![
+    state_mut(w).unwrap().projects = [
         summary("doc", "Board", false, "2026-06-02T00:00:00Z"),
         summary("other", "Other", false, "2026-06-01T00:00:00Z"),
-    ];
+    ]
+    .into_iter()
+    .map(|summary| Project {
+        owner: String::new(),
+        summary,
+    })
+    .collect();
     state_mut(w).unwrap().redraw = true;
     for _ in 0..3 {
         app.update();
@@ -1447,7 +1464,9 @@ fn a_project_is_renamed_pinned_and_deleted_from_its_menu() {
     // Any other goes out on its own, against the revision the list read.
     let w = app.world_mut();
     let pin = Operation::Pin { pinned: true };
-    with_state(w, |w, s| projects::change(w, s, "other", "Pin", pin));
+    with_state(w, |w, s| {
+        projects::change(w, s, &ProjectKey::new("", "other"), "Pin", pin)
+    });
     let sent = take_commands(w);
     let Some(Kind::Change(id, t)) = sent.last().map(|c| &c.kind) else {
         panic!("{sent:?}")
@@ -1456,6 +1475,9 @@ fn a_project_is_renamed_pinned_and_deleted_from_its_menu() {
     for id in ["other", "doc"] {
         let gone = Command {
             serial: next(),
+            owner: String::new(),
+            route: Some(0),
+            editor_epoch: None,
             kind: Kind::Delete(id.into(), 0),
         };
         reply(w, &gone, Ok(Response::Deleted));
@@ -1463,4 +1485,413 @@ fn a_project_is_renamed_pinned_and_deleted_from_its_menu() {
     let s = state(w).unwrap();
     assert!(s.projects.is_empty() && s.open.is_none());
     assert!(w.has::<Hidden>(s.editor));
+}
+
+struct CreateWorkshops {
+    app: App,
+    dir: tempfile::TempDir,
+    chat: Vec<tokio::sync::mpsc::UnboundedReceiver<crate::backend::Request>>,
+    studio: tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+    laptop: tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+}
+impl CreateWorkshops {
+    fn new() -> Self {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        let w = app.world_mut();
+        let chat = workshops::install_fixture(
+            w,
+            dir.path().join("sources.json"),
+            &[("a", "Studio"), ("b", "Laptop")],
+        );
+        let studio = workshops::attach_browse_fixture(w, "a", 100);
+        let laptop = workshops::attach_browse_fixture(w, "b", 200);
+        sync(w);
+        Self {
+            app,
+            dir,
+            chat,
+            studio,
+            laptop,
+        }
+    }
+    fn seed(&mut self) {
+        let w = self.app.world_mut();
+        crate::auxiliary::dispatch(w);
+        let a = receive_create(&mut self.studio, |kind| matches!(kind, Kind::List));
+        let b = receive_create(&mut self.laptop, |kind| matches!(kind, Kind::List));
+        let mut pinned = summary("same", "Studio board", true, "2026-10-01T12:00:00Z");
+        pinned.revision = 1;
+        listed(
+            w,
+            &a,
+            vec![
+                pinned.clone(),
+                summary("same", "Old revision", false, "2026-10-01T12:00:00Z"),
+            ],
+        );
+        listed(
+            w,
+            &b,
+            vec![summary(
+                "same",
+                "Laptop board",
+                false,
+                "2026-11-01T12:00:00Z",
+            )],
+        );
+    }
+}
+fn receive_create(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::auxiliary::Command>,
+    pick: impl Fn(&Kind) -> bool,
+) -> Command {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match rx.try_recv() {
+            Ok(crate::auxiliary::Command::Create(c)) if pick(&c.kind) => return c,
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            other => panic!(
+                "no matching Create command before deadline: {}",
+                if other.is_err() {
+                    "channel empty or disconnected"
+                } else {
+                    "wrong kind"
+                }
+            ),
+        }
+    }
+}
+fn listed(w: &mut World, command: &Command, projects: Vec<CreativeProjectSummary>) {
+    reply(
+        w,
+        command,
+        Ok(Response::Listed(CreativeListResponse {
+            projects,
+            next_cursor: None,
+        })),
+    );
+}
+fn sidebar_lines(w: &World) -> Vec<String> {
+    let body = state(w).unwrap().list_body;
+    w.query::<Label>()
+        .iter()
+        .filter(|(e, _)| crate::surfaces::descendant(w, *e, body))
+        .map(|(_, l)| l.text.clone())
+        .collect()
+}
+
+#[test]
+fn qualified_list_open_and_save_ignore_the_browse_scope() {
+    let mut f = CreateWorkshops::new();
+    f.seed();
+    let w = f.app.world_mut();
+    assert!(state(w).unwrap().scope.is_none());
+    assert_eq!(
+        state(w)
+            .unwrap()
+            .projects
+            .iter()
+            .map(|p| p.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Studio board", "Laptop board"]
+    );
+    let lines = sidebar_lines(w);
+    for text in ["Pinned", "Recent", "Studio board", "Laptop board"] {
+        assert!(lines.iter().any(|l| l == text), "{lines:?}");
+    }
+    act(w, Action::Open(ProjectKey::new("b", "same")));
+    crate::auxiliary::dispatch(w);
+    let b = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Get(_)));
+    // A scope change while the read is outstanding neither cancels it nor redirects it.
+    pick_scope(w, Some("a".into()));
+    reply(
+        w,
+        &b,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Laptop board",
+        )))),
+    );
+    assert_eq!(workspace_item(w).unwrap().0, "b");
+    assert!(!sidebar_lines(w).iter().any(|l| l == "Laptop board"));
+    let search = state(w).unwrap().search;
+    w.get_mut::<Label>(search).unwrap().text = "absent".into();
+    sync(w);
+    assert!(!sidebar_lines(w).iter().any(|l| l == "Studio board"));
+    assert_eq!(state(w).unwrap().query, "absent");
+    w.get_mut::<Label>(search).unwrap().text.clear();
+    w.resource_mut::<CanvasView>().unwrap().editor.commit(
+        "Rename",
+        vec![Operation::Rename {
+            title: "Laptop edit".into(),
+        }],
+    );
+    sync(w);
+    crate::auxiliary::dispatch(w);
+    let save = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Transact(..)));
+    assert_eq!(save.target(), ("b", Some(200)));
+    assert!(!workspace_open(w, "a", "same"));
+    let mut wrong = save.clone();
+    wrong.owner = "a".into();
+    reply(
+        w,
+        &wrong,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Wrong owner",
+        )))),
+    );
+    assert!(editor(w).is_saving());
+    let mut updated = document("same", "Laptop edit");
+    updated.document.revision = 1;
+    reply(w, &save, Ok(Response::Document(Box::new(updated))));
+    assert!(!editor(w).is_saving());
+    let previous = state(w).unwrap().editor_epoch;
+    with_state(w, |_, s| {
+        s.enqueue(Kind::Get("same".into()));
+    });
+    crate::auxiliary::dispatch(w);
+    let late = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Get(_)));
+    assert!(workspace_open(w, "a", "same"));
+    crate::auxiliary::dispatch(w);
+    let a = receive_create(&mut f.studio, |kind| matches!(kind, Kind::Get(_)));
+    assert_ne!(a.editor_epoch, Some(previous));
+    reply(
+        w,
+        &a,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Studio board",
+        )))),
+    );
+    reply(
+        w,
+        &late,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Late Laptop read",
+        )))),
+    );
+    assert_eq!(editor(w).mutation().document.title, "Studio board");
+    assert_ne!(
+        scoped_texture_id("a", "same", "asset"),
+        scoped_texture_id("b", "same", "asset")
+    );
+}
+
+#[test]
+fn disconnected_and_removed_owners_never_fall_back_and_save_can_retry_on_reconnect() {
+    let mut f = CreateWorkshops::new();
+    f.seed();
+    let w = f.app.world_mut();
+    act(w, Action::Open(ProjectKey::new("b", "same")));
+    crate::auxiliary::dispatch(w);
+    let get = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Get(_)));
+    reply(
+        w,
+        &get,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Laptop board",
+        )))),
+    );
+    pick_scope(w, Some("b".into()));
+    workshops::rename_browse_fixture(w, "b", "Road kit");
+    w.resource_mut::<CanvasView>().unwrap().editor.commit(
+        "Rename",
+        vec![Operation::Rename {
+            title: "Still mine".into(),
+        }],
+    );
+    sync(w);
+    crate::auxiliary::dispatch(w);
+    let save = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Transact(..)));
+    drop(f.chat.pop().unwrap());
+    sync(w);
+    assert!(editor(w).is_stalled());
+    assert_eq!(state(w).unwrap().scope.as_deref(), Some("b"));
+    assert_eq!(
+        state(w).unwrap().warning_details(),
+        ["Road kit: Disconnected"]
+    );
+    run(w, canvas::Do::Retry);
+    assert!(
+        !take_commands(w)
+            .iter()
+            .any(|c| matches!(c.kind, Kind::Transact(..)))
+    );
+    f.chat.push(workshops::recover_fixture(w, "b"));
+    f.laptop = workshops::attach_browse_fixture(w, "b", 201);
+    sync(w);
+    run(w, canvas::Do::Retry);
+    sync(w);
+    crate::auxiliary::dispatch(w);
+    let new_save = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Transact(..)));
+    let (Kind::Transact(_, first), Kind::Transact(_, retried)) = (&save.kind, &new_save.kind)
+    else {
+        unreachable!()
+    };
+    assert_eq!(first.id, retried.id);
+    assert_eq!(new_save.target(), ("b", Some(201)));
+    let mut updated = document("same", "Still mine");
+    updated.document.revision = 1;
+    reply(w, &save, Ok(Response::Document(Box::new(updated.clone()))));
+    assert!(editor(w).is_saving());
+    reply(w, &new_save, Ok(Response::Document(Box::new(updated))));
+    assert!(!editor(w).is_saving());
+    workshops::remove_browse_fixture(w, "b");
+    sync(w);
+    assert!(state(w).unwrap().scope.is_none());
+    assert_eq!(workspace_item(w).unwrap().0, "b");
+    assert!(!sidebar_lines(w).iter().any(|l| l == "Laptop board"));
+    assert!(!workspace_open(w, "b", "another"));
+    assert!(workspace_open(w, "a", "same"));
+    crate::auxiliary::dispatch(w);
+    let get = receive_create(&mut f.studio, |kind| matches!(kind, Kind::Get(_)));
+    assert_eq!(get.target(), ("a", Some(100)));
+}
+
+#[test]
+fn creation_uses_explicit_destination_and_retries_only_that_destination() {
+    let mut f = CreateWorkshops::new();
+    f.seed();
+    for _ in 0..3 {
+        f.app.update();
+    }
+    act(f.app.world_mut(), Action::New(Starter::Diagram));
+    f.app.update();
+    assert!(
+        crate::menus::tests::labels(f.app.world())
+            .iter()
+            .any(|l| l == "Laptop")
+    );
+    assert!(state(f.app.world()).unwrap().creating.is_none());
+    crate::menus::tests::pick(&mut f.app, "Laptop");
+    let w = f.app.world_mut();
+    assert_eq!(state(w).unwrap().creating.as_ref().unwrap().owner, "b");
+    crate::auxiliary::dispatch(w);
+    let create = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Create(_)));
+    let Kind::Create(original) = &create.kind else {
+        unreachable!()
+    };
+    pick_scope(w, Some("a".into()));
+    drop(f.chat.pop().unwrap());
+    sync(w);
+    act(w, Action::Retry);
+    assert!(
+        !take_commands(w)
+            .iter()
+            .any(|c| matches!(c.kind, Kind::Create(_)))
+    );
+    f.chat.push(workshops::recover_fixture(w, "b"));
+    f.laptop = workshops::attach_browse_fixture(w, "b", 201);
+    act(w, Action::Retry);
+    crate::auxiliary::dispatch(w);
+    let retry = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Create(_)));
+    let Kind::Create(request) = &retry.kind else {
+        unreachable!()
+    };
+    assert_eq!(original.id, request.id);
+    assert_eq!(retry.target(), ("b", Some(201)));
+    reply(w, &create, Ok(Response::Created(original.id.clone())));
+    assert!(state(w).unwrap().open.is_none());
+    reply(w, &retry, Ok(Response::Created(original.id.clone())));
+    crate::auxiliary::dispatch(w);
+    let get = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Get(_)));
+    assert_eq!(get.target(), ("b", Some(201)));
+    assert_eq!(state(w).unwrap().scope.as_deref(), Some("a"));
+}
+
+#[test]
+fn known_write_denial_disables_creation_without_falling_back() {
+    let mut f = CreateWorkshops::new();
+    f.seed();
+    let w = f.app.world_mut();
+    start_create(w, "b".into(), Starter::Diagram);
+    crate::auxiliary::dispatch(w);
+    let create = receive_create(&mut f.laptop, |kind| matches!(kind, Kind::Create(_)));
+    reply(
+        w,
+        &create,
+        Err(canvas_error(medousa_sdk::SdkError::Http(
+            "403 Forbidden".into(),
+        ))),
+    );
+    assert!(!state(w).unwrap().can_create("b"));
+    assert!(state(w).unwrap().can_create("a"));
+    act(w, Action::Retry);
+    act(w, Action::CancelCreation);
+    start_create(w, "b".into(), Starter::Diagram);
+    assert!(
+        !take_commands(w)
+            .iter()
+            .any(|c| matches!(c.kind, Kind::Create(_)))
+    );
+    assert!(state(w).unwrap().open.is_none());
+}
+
+#[test]
+#[ignore = "exports Create multi-workshop sidebar screenshots"]
+fn create_workshop_visual_smoke() {
+    let mut f = CreateWorkshops::new();
+    f.seed();
+    let w = f.app.world_mut();
+    w.insert_resource(rndr_ui::InteractionMotion::snap());
+    w.insert_resource(Arc::new(rndr_render::ParleyText::new()) as Arc<dyn TextEngine>);
+    publish_system_appearance(
+        w,
+        SystemAppearance {
+            dark: Some(true),
+            ..Default::default()
+        },
+    );
+    act(w, Action::Open(ProjectKey::new("a", "same")));
+    crate::auxiliary::dispatch(w);
+    let get = receive_create(&mut f.studio, |kind| matches!(kind, Kind::Get(_)));
+    reply(
+        w,
+        &get,
+        Ok(Response::Document(Box::new(document(
+            "same",
+            "Studio board",
+        )))),
+    );
+    drop(f.chat.pop().unwrap());
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let out = std::env::var_os("CREATE_SMOKE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| f.dir.path().join("verification"));
+    std::fs::create_dir_all(&out).unwrap();
+    let mut shoot = |app: &mut App, name: &str| {
+        for _ in 0..4 {
+            rndr_paint::frame(app);
+        }
+        let (_, image) = rndr_paint::frame_with_snapshot_frame(app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, 1200, 850, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            out.join(name),
+            &image.rgba,
+            image.width,
+            image.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    };
+    shoot(&mut f.app, "create-workshops.png");
+    act(f.app.world_mut(), Action::Availability);
+    shoot(&mut f.app, "create-workshop-availability.png");
+    assert!(
+        crate::menus::tests::labels(f.app.world())
+            .iter()
+            .any(|s| s.contains("Retry"))
+    );
 }

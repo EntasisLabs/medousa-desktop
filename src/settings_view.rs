@@ -9,6 +9,8 @@ use rndr_ui::{Token, Typography, UiColor, UiStyle, text};
 mod accounts_view;
 #[path = "settings_kit.rs"]
 pub(crate) mod kit;
+#[path = "settings_ssh_view.rs"]
+mod ssh_view;
 use accounts_view::{chatgpt_account, review_account, review_setup};
 pub(super) use kit::SwitchAction;
 use kit::*;
@@ -315,6 +317,47 @@ fn pinned(
     }
 }
 
+fn notifications(w: &mut World, s: &mut State, page: Entity) {
+    use crate::notifications::{Access, Category};
+    let body = group(
+        w,
+        page,
+        "Notifications",
+        "From every connected workshop. Stopped turns and scheduled results always notify.",
+    );
+    let access = crate::notifications::access(w);
+    match access {
+        Access::Allowed => {}
+        Access::Unasked => note(w, body, "Your system asks for permission the first time."),
+        Access::Denied => {
+            let side = row(
+                w,
+                body,
+                "Turned off for Medousa",
+                "Allow them in System Settings to see any of these",
+            );
+            act(w, side, s, "Open System Settings", Action::NotifySystem, true);
+        }
+        Access::Unbundled => note(
+            w,
+            body,
+            "Only the packaged Medousa app can notify. This one was started from a terminal.",
+        ),
+        Access::Unsupported => note(w, body, "Not available on this system yet."),
+    }
+    let usable = !matches!(access, Access::Unbundled | Access::Unsupported);
+    let choices = crate::notifications::choices(w);
+    for (name, hint, category) in [
+        ("Turn updates", "Final answers and completed work", Category::Turns),
+        ("Needs your input", "When work is waiting on you", Category::Input),
+        ("Peer messages", "Messages from connected devices", Category::Peers),
+        ("Reminders", "Calendar reminders", Category::Reminders),
+    ] {
+        let on = choices.on(category);
+        let a = Action::Notify(category, !on);
+        switch_row(w, body, s, name, hint, on, a, usable);
+    }
+}
 fn look(w: &mut World, s: &mut State, page: Entity) {
     let dark = w
         .resource::<rndr_ui::UiTheme>()
@@ -355,6 +398,8 @@ fn look(w: &mut World, s: &mut State, page: Entity) {
         }
     }
     shell_look(w, s, page);
+
+    notifications(w, s, page);
 
     use crate::code::folders::Autosave;
     let body = group(w, page, "Files", "");
@@ -875,6 +920,7 @@ fn connection(w: &mut World, s: &mut State, page: Entity) {
     if w.resource::<crate::workshops::Workshops>().is_some() {
         crate::workshops::mount(w, page);
     }
+    ssh_view::servers(w, s, page);
 }
 
 fn agent_section(w: &mut World, s: &mut State, page: Entity) {
@@ -2164,7 +2210,7 @@ fn mcp(w: &mut World, s: &mut State, page: Entity) {
         page,
         "Your servers",
         if status.local {
-            "Turn a server or one of its tools on or off. Discovery hints teach Medousa the words you’d use to ask for a tool."
+            "Open Tools to set permissions for each server, choose enabled tools and add discovery hints."
         } else {
             ""
         },
@@ -2317,6 +2363,52 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
     if !note.is_empty() {
         quiet(w, p, &note);
     }
+    if let Some((saved, draft)) = s.mcp_access {
+        let idle = idle && s.mcp_tools_reading.is_none();
+        let choices = McpAccess::CHOICES
+            .into_iter()
+            .map(|mode| {
+                offer(
+                    mode.label(),
+                    "",
+                    Action::McpAccess(server.into(), mode),
+                    mode == draft,
+                )
+            })
+            .collect();
+        pick_row(
+            w,
+            p,
+            s,
+            "Server permissions",
+            draft.hint(),
+            draft.label(),
+            choices,
+            idle,
+        );
+        if saved != draft {
+            let side = actions(w, p);
+            named_button(
+                w,
+                side,
+                s,
+                "Cancel",
+                "Cancel permission change".into(),
+                Action::McpAccess(server.into(), saved),
+                idle,
+            );
+            primary(
+                w,
+                side,
+                s,
+                "Save & restart",
+                format!("Save permissions for {server}"),
+                Action::McpSaveAccess(server.into()),
+                idle,
+            );
+        }
+    }
+    let idle = idle && s.mcp_access.is_none_or(|(saved, draft)| saved == draft);
     if tools.is_empty() {
         quiet(
             w,

@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 #[derive(Default)]
 pub(super) struct State {
     pub origin: Option<Origin>,
+    /// The last file the workshop refused to read, and why. Shown only while
+    /// Code is on that file, so it never sits over another file's text.
+    pub unreadable: Option<(Key, String)>,
     pub current: HashMap<Origin, String>,
     pub close: Option<Key>,
     roots: Vec<FolderRoot>,
@@ -382,7 +385,7 @@ fn new_buffer(baseline: Source) -> Buffer {
         error: String::new(),
     }
 }
-fn select_folder(w: &mut World, c: &mut Code, id: String) {
+pub(super) fn select_folder(w: &mut World, c: &mut Code, id: String) {
     c.selected = None;
     c.plain.watched.insert(id.clone());
     c.plain.origin = Some(Origin::Folder(id.clone()));
@@ -730,7 +733,9 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                         b.uncertain = true;
                         b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
                     } else {
-                        c.plain.notice = format!("Read failed: {e}");
+                        // Only about this file: shown while Code is on it,
+                        // never over another file's text.
+                        c.plain.unreadable = Some((key.clone(), read_failure(&e.to_string())));
                     }
                 }
             }
@@ -879,6 +884,13 @@ fn rekey(w: &mut World, c: &mut Code, from: &Key, to: &Key) {
     if c.views.contains_key(to) {
         sync_view(w, c, to);
     }
+}
+
+pub(super) fn connection_changed(c: &mut Code) {
+    c.plain.autosaves.clear();
+    c.plain.leaving.clear();
+    c.plain.focused = None;
+    c.plain.autosave_wake = None;
 }
 
 pub(super) fn tick(w: &mut World, c: &mut Code) {
@@ -1478,9 +1490,18 @@ pub(super) fn notes(w: &mut World, p: Entity, c: &mut Code) {
         button(w, p, c, "Cancel", Action::CancelUndertake, true);
     }
 }
+/// Why the file Code is on couldn't be read; nothing once another file shows.
+fn unreadable_notice(c: &Code) -> Option<&str> {
+    let (key, text) = c.plain.unreadable.as_ref()?;
+    (c.key().as_ref() == Some(key) && !c.views.contains_key(key)).then_some(text.as_str())
+}
 pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
     if !c.plain.notice.is_empty() {
         notice(w, p, &c.plain.notice);
+    }
+    if let Some(text) = unreadable_notice(c) {
+        let text = text.to_owned();
+        notice(w, p, &text);
     }
     if let Some(browser) = &c.plain.browser {
         let path = browser.path.clone();
@@ -2566,7 +2587,7 @@ pub(super) fn apply_copy(
         Ok(source) if !source.readonly && source.content == draft.base => source,
         _ => {
             c.status = format!(
-                "Could not copy {}: the undertaking must have a writable file matching the folder draft's base. Folder draft retained.",
+                "Couldn't copy {}: the undertaking has no editable copy of this file. Your draft is still in Folders.",
                 key.1
             );
             return;
@@ -2584,4 +2605,43 @@ pub(super) fn apply_copy(
         "Copied {} into the undertaking editor. Nothing was saved.",
         key.1
     );
+}
+
+/// A folder read the workshop refused, in words rather than its raw reply.
+fn read_failure(error: &str) -> String {
+    if error.contains("protected path") || error.contains("unsafe filesystem entry") {
+        "The workshop won't open this file: it's in a protected location or isn't a regular file.".into()
+    } else if error.contains("403") || error.contains("Forbidden") {
+        "The workshop didn't allow opening this file.".into()
+    } else if error.contains("404") || error.contains("not found") {
+        "This file is no longer in the folder.".into()
+    } else {
+        format!("Couldn't open this file: {error}")
+    }
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    #[test]
+    fn an_unreadable_file_warns_only_while_code_is_on_it() {
+        let mut c = super::Code::default();
+        let origin = super::Origin::Folder("f".into());
+        c.plain.origin = Some(origin.clone());
+        c.plain.current.insert(origin.clone(), "main.rs".into());
+        c.plain.unreadable = Some(((origin.clone(), "main.rs".into()), "Can't read it.".into()));
+        assert_eq!(super::unreadable_notice(&c), Some("Can't read it."));
+        c.plain.current.insert(origin, "other.md".into());
+        assert_eq!(super::unreadable_notice(&c), None);
+    }
+    #[test]
+    fn workshop_refusals_read_as_words_not_json() {
+        let raw = r#"http error: 403 Forbidden: {"code":"forbidden","message":"protected path or unsafe filesystem entry"}"#;
+        let text = super::read_failure(raw);
+        assert!(text.contains("protected location"));
+        assert!(!text.contains('{'));
+        assert_eq!(
+            super::read_failure("http error: 403 Forbidden"),
+            "The workshop didn't allow opening this file."
+        );
+    }
 }

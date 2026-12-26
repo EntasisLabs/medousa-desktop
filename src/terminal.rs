@@ -30,6 +30,7 @@ use tokio_tungstenite::{
     },
 };
 
+const REFRESH_SIDEBAR: u64 = 0x5445_0007;
 const REFRESH: u64 = 0x5445_0001;
 const RECONNECT: u64 = 0x5445_0002;
 const NEW: u64 = 0x5445_0003;
@@ -409,6 +410,12 @@ async fn attach(
     ) {
         return Ok(());
     }
+    if let Some(server) = open.server.as_deref()
+        && !open.fresh
+        && servers::live_target(&session) != Some(server)
+    {
+        return Err("This SSH session is no longer available. Refresh the terminal list.".into());
+    }
     if !bindable(&session, &open.work) {
         return Err("Workshop returned a different shell authority".into());
     }
@@ -600,7 +607,7 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
         .as_array()
         .ok_or("Malformed workshop session list")?
         .iter()
-        .filter(|s| active_human(s))
+        .filter(|s| active_human(s) || servers::live_target(s).is_some())
         .cloned()
         .collect();
     sessions.sort_by_key(|s| s["session_id"].as_str().unwrap_or_default().to_owned());
@@ -698,12 +705,17 @@ struct View {
     order: Vec<u64>,
     selected: Option<u64>,
     workspace_visible: HashSet<u64>,
+    /// Shells Workspace attached for itself. They stay out of Terminal's tabs
+    /// until opened here; Terminal's "Open in Workspace" chip lists them.
+    in_workspace: HashSet<u64>,
     work: Option<String>,
     projects: Vec<Value>,
     sessions: Vec<Value>,
     servers: Servers,
     names: HashMap<String, String>,
-    next_shell: usize,
+    /// Shell titles Workspace has saved, by session: a restored shell keeps
+    /// its title and a new one never takes a title a saved tab already shows.
+    saved_titles: Vec<(String, String)>,
     actions: HashMap<u64, Action>,
     discovery: Option<u64>,
     catalog_dirty: bool,
@@ -769,12 +781,13 @@ pub fn mount_view(w: &mut World, parent: Entity) {
         order: Vec::new(),
         selected: None,
         workspace_visible: HashSet::new(),
+        in_workspace: HashSet::new(),
         work: None,
         projects: Vec::new(),
         sessions: Vec::new(),
         servers: Servers::Unknown,
         names: HashMap::new(),
-        next_shell: 1,
+        saved_titles: Vec::new(),
         actions: HashMap::new(),
         discovery: None,
         catalog_dirty: false,
@@ -905,6 +918,104 @@ pub fn workspace_new(w: &mut World) -> Option<u64> {
     w.resource_mut::<ViewState>().unwrap().0 = Some(d);
     id
 }
+/// The shell Terminal shows, so Workspace can give it back.
+pub(crate) fn place(w: &World) -> Option<Option<u64>> {
+    w.resource::<ViewState>()?.0.as_ref().map(|d| d.selected)
+}
+/// Put Terminal back on the shell it showed, if that shell is still open.
+pub(crate) fn return_to(w: &mut World, pane: Option<u64>) -> bool {
+    let Some(d) = w.resource_mut::<ViewState>().and_then(|v| v.0.as_mut()) else {
+        return false;
+    };
+    match pane {
+        Some(id) if d.panes.contains_key(&id) => {
+            if d.selected != Some(id) {
+                panes::select(d, id);
+                d.redraw = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+fn pane_of(d: &View, entity: Entity) -> Option<u64> {
+    d.panes
+        .iter()
+        .find(|(_, p)| p.entity == entity)
+        .map(|(id, _)| *id)
+}
+/// The panes of shells Workspace keeps out of Terminal's tabs.
+pub(crate) fn workspace_tucked(w: &World) -> HashSet<Entity> {
+    let Some(d) = w.resource::<ViewState>().and_then(|s| s.0.as_ref()) else {
+        return HashSet::new();
+    };
+    d.in_workspace
+        .iter()
+        .filter_map(|id| d.panes.get(id))
+        .map(|p| p.entity)
+        .collect()
+}
+/// Workspace attached this shell for itself: keep it out of Terminal's tabs.
+pub(crate) fn workspace_hide(w: &mut World, entity: Entity) {
+    if let Some(d) = w.resource_mut::<ViewState>().and_then(|s| s.0.as_mut())
+        && let Some(id) = pane_of(d, entity)
+    {
+        d.in_workspace.insert(id);
+        d.redraw = true;
+    }
+}
+/// "Open here": the shell becomes one of Terminal's tabs, shown.
+pub(crate) fn workspace_adopt(w: &mut World, entity: Entity) {
+    let Some(id) = w
+        .resource_mut::<ViewState>()
+        .and_then(|s| s.0.as_mut())
+        .and_then(|d| {
+            let id = pane_of(d, entity)?;
+            d.in_workspace.remove(&id);
+            Some(id)
+        })
+    else {
+        return;
+    };
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Terminal);
+    if crate::surfaces::active(w) == crate::surfaces::SurfaceId::Terminal {
+        return_to(w, Some(id));
+    }
+}
+/// Workspace closed its last tab for this shell: Terminal lets go of it too.
+/// The shell keeps running in its workshop, as when its tab closes here.
+pub(crate) fn workspace_release(w: &mut World, entity: Entity) {
+    let Some(mut d) = w.resource_mut::<ViewState>().and_then(|s| s.0.take()) else {
+        return;
+    };
+    if let Some(id) = pane_of(&d, entity)
+        && d.in_workspace.remove(&id)
+    {
+        close(w, &mut d, id);
+    }
+    w.resource_mut::<ViewState>().unwrap().0 = Some(d);
+}
+/// Terminal never shows a shell that only Workspace has open.
+pub(crate) fn leave_tucked(w: &mut World) {
+    let Some(d) = w.resource_mut::<ViewState>().and_then(|s| s.0.as_mut()) else {
+        return;
+    };
+    if !d.selected.is_some_and(|id| d.in_workspace.contains(&id)) {
+        return;
+    }
+    let next = d
+        .tabs_open
+        .iter()
+        .find(|t| !panes::tucked(d, t))
+        .map(|t| t.focused);
+    match next {
+        Some(pane) => panes::select(d, pane),
+        None => {
+            d.selected = None;
+            d.redraw = true;
+        }
+    }
+}
 /// Attach a known shell, reusing an existing attachment without reconnecting it.
 /// The daemon's normal human-shell validation remains authoritative.
 pub fn workspace_attach(w: &mut World, work: String, session: String) -> Option<u64> {
@@ -931,16 +1042,45 @@ pub fn workspace_attach(w: &mut World, work: String, session: String) -> Option<
     id
 }
 // Retain names across refresh and detach; catalog order is not shell identity.
+// A new name is the lowest "Shell N" that no open, named or saved shell uses,
+// so two shells never share a name, even across launches.
 fn shell_name(d: &mut View, session: Option<&str>) -> String {
     if let Some(name) = session.and_then(|id| d.names.get(id)) {
         return name.clone();
     }
-    let name = format!("Shell {}", d.next_shell);
-    d.next_shell += 1;
+    let taken: HashSet<&str> = d
+        .panes
+        .values()
+        .map(|p| p.name.as_str())
+        .chain(d.names.values().map(String::as_str))
+        .collect();
+    let saved = session.and_then(|id| {
+        d.saved_titles
+            .iter()
+            .find(|(s, _)| s == id)
+            .map(|(_, title)| title.clone())
+            .filter(|title| !title.trim().is_empty() && !taken.contains(title.as_str()))
+    });
+    let name = saved.unwrap_or_else(|| {
+        let reserved: HashSet<&str> = d
+            .saved_titles
+            .iter()
+            .filter(|(s, _)| Some(s.as_str()) != session)
+            .map(|(_, title)| title.as_str())
+            .collect();
+        (1..)
+            .map(|n| format!("Shell {n}"))
+            .find(|name| !taken.contains(name.as_str()) && !reserved.contains(name.as_str()))
+            .unwrap()
+    });
     if let Some(id) = session {
         d.names.insert(id.into(), name.clone());
     }
     name
+}
+/// Learn the shell titles Workspace has saved before naming any shell.
+fn learn_saved_titles(w: &World, d: &mut View) {
+    d.saved_titles = crate::multiplexer::terminal_titles(w);
 }
 fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -> u64 {
     if let Some(existing) = session.as_ref().and_then(|s| {
@@ -949,9 +1089,11 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
             .find(|(_, p)| p.work == work && p.session.as_ref() == Some(s))
             .map(|(id, _)| *id)
     }) {
+        d.in_workspace.remove(&existing);
         panes::select(d, existing);
         return existing;
     }
+    learn_saved_titles(w, d);
     let name = shell_name(d, session.as_deref());
     let id = next();
     let e = column(w, d.park);
@@ -1118,7 +1260,20 @@ fn show_shell(w: &mut World, d: &mut View, work: String, session: String) {
         d.status = "Detach a tab before opening more terminals (32 maximum).".into();
         d.redraw = true;
     } else {
+        let remote = d
+            .sessions
+            .iter()
+            .find(|s| s["session_id"].as_str() == Some(&session))
+            .and_then(servers::live_target)
+            .map(|target| (target.to_owned(), servers::name(d, target)));
         let id = add_tab(w, d, work, Some(session));
+        if let Some((target, name)) = remote
+            && let Some(p) = d.panes.get_mut(&id)
+            && p.server.is_none()
+        {
+            p.server = Some(target);
+            p.name = format!("SSH · {name}");
+        }
         connect(w, d, id, false);
     }
 }
@@ -1134,7 +1289,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         return false;
     };
     let handled = match *id {
-        REFRESH => {
+        REFRESH | REFRESH_SIDEBAR => {
             refresh(w, &mut d);
             true
         }
@@ -1271,6 +1426,9 @@ pub fn tick(w: &mut World) {
             match result {
                 Ok((projects, sessions)) => {
                     d.projects = projects;
+                    if sessions.iter().any(|s| servers::live_target(s).is_some()) {
+                        servers::request_list(w);
+                    }
                     d.sessions = sessions;
                     d.status.clear();
                 }
@@ -1281,6 +1439,7 @@ pub fn tick(w: &mut World) {
         }
         if let Fact::Servers(result) = u.fact {
             d.servers = result.map_or_else(Servers::Failed, Servers::Ready);
+            d.redraw = true;
             continue;
         }
         if let Fact::Ended { session, done } = u.fact {
@@ -1460,7 +1619,8 @@ pub fn tick(w: &mut World) {
         w.resource_mut::<Focus>().unwrap().entity = Some(p.entity);
         d.want_focus = false;
     }
-    if d.panes.is_empty() {
+    // Shells only Workspace holds don't count: Terminal still offers new ones.
+    if d.panes.keys().all(|id| d.in_workspace.contains(id)) {
         w.remove::<Hidden>(d.empty);
     } else {
         w.insert(d.empty, Hidden);
@@ -1583,6 +1743,7 @@ fn landing(w: &mut World, d: &mut View, available: bool) {
         "Refresh",
         d.discovery.is_none(),
     );
+    servers::running(w, d, l.list, true);
     let sessions: Vec<_> = d
         .sessions
         .iter()
@@ -1632,6 +1793,7 @@ fn landing(w: &mut World, d: &mut View, available: bool) {
     }
 }
 fn render(w: &mut World, d: &mut View) {
+    learn_saved_titles(w, d);
     for parent in [d.header, d.sidebar] {
         for child in children_of(w, parent) {
             despawn(w, child);
@@ -1652,6 +1814,19 @@ fn render(w: &mut World, d: &mut View) {
             true,
         );
     }
+    if available && !d.panes.is_empty() {
+        sidebar_row(
+            w,
+            d.sidebar,
+            REFRESH_SIDEBAR,
+            Icon::RefreshCw,
+            "Refresh sessions",
+            None,
+            false,
+            d.discovery.is_none(),
+        );
+    }
+    servers::running(w, d, d.sidebar, false);
     sidebar_heading(w, d.sidebar, "Running");
     let sessions: Vec<_> = d
         .sessions
@@ -1750,7 +1925,10 @@ fn render(w: &mut World, d: &mut View) {
     } else {
         w.insert(d.header, Hidden);
     }
-    if let Some(selected) = panes::active_tab(d).map(|i| d.tabs_open[i].id) {
+    if let Some(selected) = panes::active_tab(d)
+        .filter(|i| !panes::tucked(d, &d.tabs_open[*i]))
+        .map(|i| d.tabs_open[i].id)
+    {
         w.remove::<Hidden>(d.tabs);
         let specs = panes::tab_specs(d);
         let strip = TabStrip::mount(

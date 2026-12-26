@@ -32,6 +32,7 @@ pub enum Resource {
     Note {
         path: String,
         workshop_id: String,
+        root_id: Option<String>,
     },
     Code {
         path: String,
@@ -86,8 +87,12 @@ impl Resource {
             } => {
                 json!({"kind":"terminal","session_id":session_id,"workshop_id":workshop_id,"work_id":work_id})
             }
-            Self::Note { path, workshop_id } => {
-                json!({"kind":"note","path":path,"workshop_id":workshop_id})
+            Self::Note {
+                path,
+                workshop_id,
+                root_id,
+            } => {
+                json!({"kind":"note","path":path,"workshop_id":workshop_id,"root_id":root_id})
             }
             Self::Code {
                 path,
@@ -131,6 +136,11 @@ impl Resource {
             "note" => Self::Note {
                 path: text(v, "path", MAX_TEXT)?,
                 workshop_id: text(v, "workshop_id", MAX_TEXT)?,
+                root_id: if v.get("root_id").is_some() {
+                    optional_text(v, "root_id")?
+                } else {
+                    None
+                },
             },
             "code" => Self::Code {
                 path: text(v, "path", MAX_TEXT)?,
@@ -203,8 +213,15 @@ impl Resource {
                 valid(name)?;
                 valid(workshop_id)
             }
-            Self::Note { path, workshop_id } => {
+            Self::Note {
+                path,
+                workshop_id,
+                root_id,
+            } => {
                 valid(path)?;
+                if let Some(root) = root_id {
+                    valid(root)?;
+                }
                 valid(workshop_id)
             }
             Self::Create {
@@ -1186,6 +1203,7 @@ mod tests {
             },
             Resource::Note {
                 path: "notes/a.md".into(),
+                root_id: Some("vault-a".into()),
                 workshop_id: "remote".into(),
             },
             Resource::Code {
@@ -1258,6 +1276,7 @@ mod tests {
         let c = m
             .open(
                 Resource::Note {
+                    root_id: None,
                     path: "same".into(),
                     workshop_id: "one".into(),
                 },

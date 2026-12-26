@@ -3,12 +3,13 @@
 use super::*;
 use crate::native_style as visual;
 use rndr_ui::controls::{ButtonProps, NavigationMeta, NavigationRow};
-use rndr_ui::{SearchField, Token, Typography, UiId, UiStyle, text};
+use rndr_ui::{Token, Typography, UiId, UiStyle, text};
 
 pub(super) struct Parts {
     pub sidebar: Entity,
     pub search: Entity,
-    pub new: u64,
+    pub new: (u64, Entity),
+    pub header: Entity,
     pub list: Entity,
     pub editor: Entity,
     pub empty: Entity,
@@ -96,20 +97,19 @@ pub(super) fn mount(w: &mut World, root: Entity, slot_id: u64) -> Parts {
             ..Default::default()
         },
     );
-    let radii = w.resource::<rndr_ui::RadiusScale>().copied();
-    let radius = radii.unwrap_or_default().of(rndr_ui::RadiusRole::Input);
-    let well = Layout {
-        width: Size::Fill,
-        height: Size::Px(36.),
-        ..Layout::row()
-    };
-    let well = visual::inset_well(w, top, well, radius);
-    let search = SearchField::mount(w, well, UiId(1), "Search projects", "Search").unwrap();
-    // The well is its surface, and RNDR keeps 4 points around the field.
-    visual::transparent_plane(w, search.root);
-    snug(w, search.field, 28.);
+    let search = sidebar::search_field(w, top, "Search canvases", "Search canvases");
     let new = next();
-    visual::icon_action(w, top, new, Icon::Plus, "New canvas", true);
+    let button = visual::icon_action(w, top, new, Icon::Plus, "New canvas", true).root;
+    let header = panel(
+        w,
+        sidebar,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 4.,
+            ..Layout::row()
+        },
+    );
     let list = panel(
         w,
         sidebar,
@@ -191,8 +191,9 @@ pub(super) fn mount(w: &mut World, root: Entity, slot_id: u64) -> Parts {
     );
     Parts {
         sidebar,
-        search: search.field,
-        new,
+        search,
+        new: (new, button),
+        header,
         list,
         editor,
         empty,
@@ -202,26 +203,54 @@ pub(super) fn mount(w: &mut World, root: Entity, slot_id: u64) -> Parts {
 }
 
 pub(super) fn render(w: &mut World, s: &mut State) {
-    let open = s.open.is_some()
-        && w.resource::<CanvasView>()
-            .is_some_and(|v| s.open.as_deref() == Some(v.editor.document_id()));
+    let open = s.editor_loaded(w);
     let shown = format!(
-        "{:?}|{:?}|{open}|{}|{}|{}|{}",
+        "{:?}|{:?}|{open}|{}|{:?}|{:?}|{:?}|{:?}|{}",
         s.projects,
         s.open,
         s.query,
-        s.creating.is_some(),
-        s.list.is_some() && s.projects.is_empty(),
-        s.message,
+        s.creating.as_ref().map(|c| c.pending),
+        s.lists,
+        s.sources,
+        s.scope,
+        s.message
     );
+    // Keep the search input and New anchor alive across redraws.
+    if w.get::<HeaderKey>(s.header)
+        .is_none_or(|k| k.0 != header_key(s))
+    {
+        let key = header_key(s);
+        for e in children_of(w, s.header) {
+            despawn(w, e);
+        }
+        s.actions
+            .retain(|_, a| !matches!(a, Action::Scope | Action::Availability));
+        let id = next();
+        sidebar::scope_button(
+            w,
+            s.header,
+            id,
+            s.scope
+                .as_deref()
+                .map_or("All workshops", |owner| s.label(owner)),
+        );
+        s.actions.insert(id, Action::Scope);
+        if !s.warning_details().is_empty() {
+            let id = next();
+            sidebar::warning_button(w, s.header, id, "Canvas workshop availability");
+            s.actions.insert(id, Action::Availability);
+        }
+        w.insert(s.header, HeaderKey(key));
+    }
     if s.shown == shown {
         return;
     }
     s.shown = shown;
     // The canvas controls share this table and are drawn on their own.
-    let new = s.new;
-    s.actions
-        .retain(|id, a| *id == new || matches!(a, Action::Canvas(_)));
+    let new = s.new.0;
+    s.actions.retain(|id, a| {
+        *id == new || matches!(a, Action::Canvas(_) | Action::Scope | Action::Availability)
+    });
     for root in [s.list_body, s.empty] {
         if let Some(f) = w.resource::<Focus>().and_then(|f| f.entity)
             && crate::surfaces::descendant(w, f, root)
@@ -244,13 +273,30 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     }
 }
 
+struct HeaderKey(String);
+impl Component for HeaderKey {}
+fn header_key(s: &State) -> String {
+    format!(
+        "{:?}|{:?}|{}",
+        s.scope,
+        s.scope.as_deref().map(|owner| s.label(owner)),
+        !s.warning_details().is_empty()
+    )
+}
+fn visible(s: &State, p: &Project) -> bool {
+    s.scope.as_ref().is_none_or(|owner| p.owner == *owner)
+}
 fn list(w: &mut World, s: &mut State) {
     let body = s.list_body;
     let query = s.query.to_lowercase();
     let projects: Vec<_> = s
         .projects
         .iter()
-        .filter(|p| projects::named(&p.title).to_lowercase().contains(&query))
+        .filter(|p| visible(s, p))
+        .filter(|p| {
+            projects::named(&p.title).to_lowercase().contains(&query)
+                || s.label(&p.owner).to_lowercase().contains(&query)
+        })
         .cloned()
         .collect();
     let (pinned, recent): (Vec<_>, Vec<_>) = projects.iter().partition(|p| p.pinned);
@@ -264,22 +310,49 @@ fn list(w: &mut World, s: &mut State) {
             row(w, s, p);
         }
     }
-    // An open canvas says it itself.
-    if !s.message.is_empty() && s.open.is_none() {
+    if projects.is_empty() {
+        let loading = s
+            .lists
+            .keys()
+            .any(|owner| s.scope.as_ref().is_none_or(|scope| scope == owner));
+        let status = if loading {
+            "Loading canvases…"
+        } else if !query.is_empty() {
+            "No matches."
+        } else if !s.warning_details().is_empty() {
+            "No canvases from available workshops."
+        } else {
+            "No projects yet."
+        };
+        line(w, body, status);
+    }
+    if let Some(c) = &s.creating {
+        // A failed write is never redirected. Leaving it only stops retrying;
+        // a request with a lost response may already exist on its owner.
+        line(
+            w,
+            body,
+            &format!("New canvas · {}", destination_name(&c.label)),
+        );
+        if c.pending.is_none() {
+            if !s.message.is_empty() {
+                line(w, body, &s.message);
+            }
+            let online = s.can_create(&c.owner);
+            for (label, action, enabled) in [
+                ("Retry creation", Action::Retry, online),
+                ("Stop retrying", Action::CancelCreation, true),
+            ] {
+                let id = next();
+                visual::document_action(w, body, id, label, enabled);
+                s.actions.insert(id, action);
+            }
+        }
+    } else if !s.message.is_empty() && !s.editor_loaded(w) {
         line(w, body, &s.message);
-        let retry = match s.creating {
-            Some(_) => Action::Retry,
-            None => Action::Refresh,
-        };
         let id = next();
-        visual::document_action(w, body, id, "Try again", true);
-        s.actions.insert(id, retry);
-    } else if projects.is_empty() && s.list.is_none() {
-        let none = match s.projects.is_empty() {
-            true => "No projects yet.",
-            false => "No matches.",
-        };
-        line(w, body, none);
+        visual::document_action(w, body, id, "Refresh canvases", true);
+        s.actions.insert(id, Action::Refresh);
     }
 }
 fn line(w: &mut World, parent: Entity, value: &str) -> Entity {
@@ -296,35 +369,42 @@ fn line(w: &mut World, parent: Entity, value: &str) -> Entity {
     );
     e
 }
-fn row(w: &mut World, s: &mut State, p: &CreativeProjectSummary) {
+fn metadata(s: &State, p: &Project) -> Option<String> {
+    let when = visual::relative_day_str(&p.updated_at);
+    let owner = s.label(&p.owner);
+    let status = if s.route(&p.owner).is_none() {
+        "Offline"
+    } else {
+        ""
+    };
+    let text = [owner, status, when.as_str()]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (!text.is_empty()).then_some(text)
+}
+fn row(w: &mut World, s: &mut State, p: &Project) {
     let id = next();
-    let when = Some(visual::relative_day_str(&p.updated_at)).filter(|m| !m.is_empty());
-    let props = ButtonProps::new(projects::named(&p.title), HostIntent::Command(id));
+    let key = p.key();
+    let mut props = ButtonProps::new(projects::named(&p.title), HostIntent::Command(id));
+    let secondary = metadata(s, p);
+    props.description = secondary.clone().unwrap_or_default();
     let meta = NavigationMeta {
-        selected: s.open.as_deref() == Some(p.id.as_str()),
-        secondary: when,
+        selected: s.open.as_ref() == Some(&key),
+        secondary,
         ..Default::default()
     };
     let h = NavigationRow::mount(w, s.list_body, UiId(id), props, meta).unwrap();
-    w.insert(
-        h.root,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(visual::ROW_HEIGHT),
-            padding: 0.,
-            ..Layout::column()
-        },
-    );
+    w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(44.);
     w.insert(h.root, Radius(visual::CONTROL_RADIUS));
     w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-    visual::trailing_meta(w, h);
-    offers(w, h.root, &p.id);
-    s.actions.insert(id, Action::Open(p.id.clone()));
+    offers(w, h.root, key.clone());
+    s.actions.insert(id, Action::Open(key));
 }
-fn offers(w: &mut World, e: Entity, id: &str) {
-    let id = id.to_owned();
+fn offers(w: &mut World, e: Entity, key: ProjectKey) {
     crate::menus::attach(w, e, move |w| {
-        with_state(w, |w, s| projects::menu(w, s, &id, e)).unwrap_or_default()
+        with_state(w, |w, s| projects::menu(w, s, &key, e)).unwrap_or_default()
     });
 }
 
@@ -344,16 +424,21 @@ fn landing(w: &mut World, s: &mut State) {
         visual::landing_tile(w, landing.actions, id, icon, name, s.creating.is_none());
         s.actions.insert(id, Action::New(starter));
     }
-    let mut recent = s.projects.clone();
+    let mut recent: Vec<_> = s
+        .projects
+        .iter()
+        .filter(|p| visible(s, p))
+        .cloned()
+        .collect();
     recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     if !recent.is_empty() {
         visual::landing_section(w, landing.list, "Recent");
     }
     for p in recent.into_iter().take(5) {
         let id = next();
-        let when = Some(visual::relative_day_str(&p.updated_at)).filter(|m| !m.is_empty());
+        let when = metadata(s, &p);
         let h = visual::landing_row(w, landing.list, id, projects::named(&p.title), when);
-        offers(w, h.root, &p.id);
-        s.actions.insert(id, Action::Open(p.id.clone()));
+        offers(w, h.root, p.key());
+        s.actions.insert(id, Action::Open(p.key()));
     }
 }

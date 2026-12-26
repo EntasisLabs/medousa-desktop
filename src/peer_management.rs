@@ -701,7 +701,7 @@ pub fn sync(w: &mut World) {
                     if p["inbound"] == true {
                         "Connected to you"
                     } else {
-                        "Outbound — removal forgets daemon connection credentials only"
+                        "Outbound — removing forgets this workshop's sign-in only"
                     },
                     text(&p, "device"),
                     text(&p, "pairing"),
@@ -744,7 +744,7 @@ pub fn sync(w: &mut World) {
                     device,
                     pairing,
                 } => format!(
-                    "Forget {id}\nDevice: {device}\nPairing: {pairing}\nIncoming: revoke this device's trust. Outbound: remove this daemon's connection credentials only, not trust held by the remote workshop. Message drafts stay in this window."
+                    "Forget {id}\nDevice: {device}\nPairing: {pairing}\nIncoming: revoke this device's trust. Outbound: forget this workshop's sign-in. The other workshop still trusts you until it removes you. Message drafts stay in this window."
                 ),
                 Request::Policy {
                     device,

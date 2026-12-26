@@ -1941,3 +1941,207 @@ fn browser_beside_chat_visual_acceptance() {
     crate::browser::open(app.world_mut(), "https://doc.rust-lang.org/book/");
     ui::visual_tests::render_sized(&mut app, "workspace-browser", 1400, 860);
 }
+
+#[test]
+fn saved_shells_from_separate_launches_stop_sharing_a_title() {
+    let shell = |s: &str| Resource::Terminal {
+        session_id: s.into(),
+        workshop_id: "w".into(),
+        work_id: None,
+    };
+    let mut model = Multiplexer::default();
+    model.open(shell("older"), "Shell 1").unwrap();
+    model.open(shell("newer"), "Shell 1").unwrap();
+    model.open(shell("third"), "Shell 2").unwrap();
+    let mut app = fixture();
+    let entity = app.world_mut().spawn(Layout::column());
+    // Only "newer" is attached this launch: it keeps its title.
+    let open = [Item {
+        resource: shell("newer"),
+        title: "Shell 1".into(),
+        entity,
+        local: Local::Terminal(1),
+        dirty: false,
+    }];
+    dedupe_shell_titles(&mut model, &open);
+    let titles: Vec<_> = model
+        .active()
+        .groups
+        .iter()
+        .flat_map(|g| &g.tabs)
+        .map(|t| (t.resource.clone(), t.title.clone()))
+        .collect();
+    assert!(titles.contains(&(shell("newer"), "Shell 1".into())));
+    assert!(titles.contains(&(shell("older"), "Shell 3".into())));
+    assert!(titles.contains(&(shell("third"), "Shell 2".into())));
+}
+
+#[test]
+fn chat_gets_back_its_own_conversation_after_workspace_focuses_another() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    // The Chat view shows A.
+    assert!(conversations::return_to(app.world_mut(), a.route));
+    enter(&mut app);
+    command(&mut app, Action::Open(b.resource.clone()));
+    let item = items(app.world())
+        .into_iter()
+        .find(|i| i.resource == b.resource)
+        .unwrap();
+    focus_item(app.world_mut(), &item);
+    assert_eq!(conversations::place(app.world()), Some(b.route));
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    // Going back and forth again still returns Chat to A, not to B.
+    enter(&mut app);
+    focus_item(app.world_mut(), &item);
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    assert_retained(&app, &[&a, &b]);
+}
+
+#[test]
+fn a_tab_shown_later_opens_itself_without_the_open_prompt() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    let later = Resource::Chat {
+        session_id: "chat-later".into(),
+        workshop_id: "fixture-owner".into(),
+    };
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    let tab = s.model.open(later.clone(), "Later").unwrap();
+    s.model.activate_tab(a_tab(&s.model, &a.resource)).unwrap();
+    sync(app.world_mut());
+    assert!(!app.world().resource::<State>().unwrap().requested.contains(&later));
+    command(&mut app, Action::Tab(tab));
+    // Showing the tab is enough: Workspace asks the conversation to open
+    // without the pane's button. (This fixture has no workshop to answer.)
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.shown.contains(&later));
+    assert!(
+        s.requested.contains(&later)
+            || s.items.iter().any(|i| i.resource == later)
+            || s.notice.starts_with("Couldn't reopen this yet"),
+        "showing the tab should try to open its conversation"
+    );
+}
+
+fn a_tab(model: &Multiplexer, resource: &Resource) -> u64 {
+    model
+        .active()
+        .groups
+        .iter()
+        .flat_map(|g| &g.tabs)
+        .find(|t| &t.resource == resource)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn a_chat_only_workspace_opened_stays_out_of_chat_until_opened_there() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    assert!(conversations::return_to(app.world_mut(), a.route));
+    enter(&mut app);
+    command(&mut app, Action::Open(b.resource.clone()));
+    // As if Workspace had opened B for itself.
+    conversations::workspace_hide(app.world_mut(), b.root);
+    sync(app.world_mut());
+    let tucked = chip::tucked(app.world(), SurfaceId::Chat);
+    assert_eq!(tucked.len(), 1);
+    assert_eq!(tucked[0].0, b.resource);
+    assert_eq!(tucked[0].2, "Desktop 1");
+    // Chat comes back to A, and never lands on B, which has no tab there.
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    assert_eq!(conversations::place(app.world()), Some(a.route));
+    chip::update(app.world_mut());
+    let chip = app.world().resource::<State>().unwrap().chips[0].unwrap().0;
+    assert!(!app.world().has::<Hidden>(chip));
+    // "Open here" makes B one of Chat's own tabs and shows it.
+    chip::open_here(app.world_mut(), &b.resource);
+    assert_eq!(conversations::place(app.world()), Some(b.route));
+    assert!(chip::tucked(app.world(), SurfaceId::Chat).is_empty());
+    chip::update(app.world_mut());
+    assert!(app.world().has::<Hidden>(chip));
+    assert_retained(&app, &[&a, &b]);
+}
+
+#[test]
+fn closing_a_workspace_only_chat_in_workspace_closes_it_in_chat() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Open(b.resource.clone()));
+    conversations::workspace_hide(app.world_mut(), b.root);
+    sync(app.world_mut());
+    let b_tab = tab(app.world(), &b.resource);
+    app.world_mut()
+        .resource_mut::<State>()
+        .unwrap()
+        .model
+        .close_tab(b_tab)
+        .unwrap();
+    sync(app.world_mut());
+    sync(app.world_mut());
+    let open: Vec<_> = conversations::workspace_items(app.world())
+        .into_iter()
+        .map(|i| i.route)
+        .collect();
+    assert!(!open.contains(&b.route), "B closes with its last Workspace tab");
+    assert!(open.contains(&a.route), "A was Chat's own and stays open");
+}
+
+#[test]
+fn reviews_gets_back_its_own_review_and_lists_workspaces_in_its_chip() {
+    let mut app = fixture();
+    assert!(crate::reviews::workspace_open(app.world_mut(), "mine"));
+    let theirs = Resource::Review {
+        work_id: "theirs".into(),
+        workshop_id: "fixture-owner".into(),
+    };
+    enter(&mut app);
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    s.model.open(theirs.clone(), "Their review").unwrap();
+    // Workspace shows its review in the shared Reviews detail.
+    assert!(crate::reviews::workspace_open(app.world_mut(), "theirs"));
+    surfaces::select(app.world_mut(), SurfaceId::Reviews);
+    assert_eq!(
+        crate::reviews::place(app.world()),
+        Some(Some("mine".to_owned()))
+    );
+    let tucked = chip::tucked(app.world(), SurfaceId::Reviews);
+    assert_eq!(tucked.len(), 1);
+    assert_eq!(tucked[0].0, theirs);
+    assert_eq!(tucked[0].1, "Their review");
+    // "Open here" switches Reviews to it; the chip then has nothing to list.
+    chip::open_here(app.world_mut(), &theirs);
+    assert_eq!(
+        crate::reviews::place(app.world()),
+        Some(Some("theirs".to_owned()))
+    );
+    assert!(chip::tucked(app.world(), SurfaceId::Reviews).is_empty());
+}
+
+#[test]
+fn a_chat_started_in_workspace_stays_out_of_chats_tabs_and_survives_its_first_frames() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::NewChat);
+    for _ in 0..3 {
+        sync(app.world_mut());
+        app.update();
+    }
+    let tucked = chip::tucked(app.world(), SurfaceId::Chat);
+    assert_eq!(tucked.len(), 1, "the new chat is Workspace's");
+    let new = tucked[0].0.clone();
+    assert_ne!(new, a.resource);
+    // Still open: nothing released it while it settled in.
+    assert!(items(app.world()).iter().any(|i| i.resource == new));
+}

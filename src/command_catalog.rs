@@ -54,6 +54,8 @@ pub(super) enum Target {
     Ask(Prompt),
     /// Run the prompt on show with what is typed.
     Submit,
+    Screenshot,
+    ScreenshotSize(super::screenshot::Preset),
     SearchNotes,
     Servers,
     Server(Server),
@@ -154,6 +156,7 @@ impl Prompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Prompt(Prompt),
+    Screenshot,
     Notes,
     Servers,
     /// A question about the tasks activity is holding.
@@ -163,6 +166,7 @@ impl Step {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Prompt(p) => p.title(),
+            Self::Screenshot => "Take screenshot",
             Self::Notes => "Search notes",
             Self::Servers => "SSH terminal",
             Self::Tidy => "Tidy up",
@@ -171,6 +175,7 @@ impl Step {
     pub fn placeholder(&self) -> &'static str {
         match self {
             Self::Prompt(p) => p.wants(),
+            Self::Screenshot => "Choose PNG resolution",
             Self::Notes => "Search notes",
             Self::Servers => "Search saved SSH servers",
             Self::Tidy => "Return to go ahead, Escape to keep them",
@@ -415,6 +420,16 @@ fn gather(world: &mut World) -> Vec<Entry> {
         )
         .keywords("workspace layout panes"),
     );
+    let mut screenshot = E::new(
+        T::Screenshot,
+        K::Action,
+        Icon::Camera,
+        "Take screenshot",
+        "Export this app’s RNDR content as PNG",
+    )
+    .keywords("capture image export window resolution png");
+    screenshot.verb = "Continue";
+    out.push(screenshot);
     let mut search = E::new(
         T::SearchNotes,
         K::Action,
@@ -588,13 +603,15 @@ fn gather(world: &mut World) -> Vec<Entry> {
         ));
     }
     for note in crate::notes::recent_notes(world) {
-        let name = note.path.rsplit('/').next().unwrap_or(&note.path);
+        let path = crate::notes::local_path(&note.path);
+        let name = path.rsplit('/').next().unwrap_or(&path);
         let title = Some(note.title.trim())
             .filter(|t| !t.is_empty())
             .unwrap_or(name);
         let subtitle = format!(
-            "{} · {}",
-            note.path,
+            "{} · {} · {}",
+            path,
+            crate::notes::location(world, &note.path),
             visual::relative_day(note.modified_at_utc)
         );
         out.push(E::new(
@@ -683,7 +700,8 @@ pub(super) fn showing(world: &World) -> Option<(Target, String)> {
     if surface == SurfaceId::Notes
         && let Some(path) = crate::notes::selected_path(world)
     {
-        let title = path.rsplit('/').next().unwrap_or(&path);
+        let local = crate::notes::local_path(&path);
+        let title = local.rsplit('/').next().unwrap_or(&local);
         let title = title.trim_end_matches(".md").to_owned();
         return Some((Target::Note(path), title));
     }
@@ -952,6 +970,36 @@ pub(super) fn step_rows(
 ) -> (Vec<(String, Entry)>, bool) {
     let query = typed.trim().to_lowercase();
     match step {
+        Step::Screenshot => {
+            let rows = super::screenshot::Preset::ALL
+                .into_iter()
+                .map(|preset| {
+                    let size = super::screenshot::size(world, preset);
+                    let subtitle = match &size {
+                        Ok(size) => format!("{} × {} px · lossless PNG", size.width, size.height),
+                        Err(error) => error.clone(),
+                    };
+                    let mut row = Entry::new(
+                        Target::ScreenshotSize(preset),
+                        Kind::Action,
+                        Icon::Camera,
+                        preset.title(),
+                        &subtitle,
+                    );
+                    row.verb = "Save";
+                    row.enabled = size.is_ok();
+                    ("App screenshot · no OS chrome or web views".into(), row)
+                })
+                .collect();
+            (
+                if query.is_empty() {
+                    rows
+                } else {
+                    ranked(rows, &query)
+                },
+                false,
+            )
+        }
         Step::Prompt(prompt) => {
             let row = match prompt.value(world, typed) {
                 Some(value) => {
@@ -1021,16 +1069,13 @@ pub(super) fn step_rows(
                 if rows.iter().any(|(_, e)| e.target == target) {
                     continue;
                 }
+                let local = crate::notes::local_path(&hit.note.path);
                 let title = Some(hit.note.title.trim())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or(&hit.note.path);
+                    .unwrap_or(&local);
                 let snippet = hit.snippet.unwrap_or_default();
                 let words = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let about = if words.is_empty() {
-                    &hit.note.path
-                } else {
-                    &words
-                };
+                let about: &str = if words.is_empty() { &local } else { &words };
                 let e = Entry::new(target, Kind::Note, Icon::Book, title, about);
                 rows.push(("In your notes".into(), e));
             }
@@ -1054,14 +1099,17 @@ pub(super) fn step_rows(
                     e.verb = "Retry";
                     (one(e), false)
                 }
-                Servers::Ready(servers) if servers.is_empty() => (
-                    one(Entry::says(
-                        Icon::Globe,
+                Servers::Ready(servers) if servers.is_empty() => {
+                    let mut e = Entry::new(
+                        Target::Connection,
+                        Kind::Action,
+                        Icon::Plus,
                         "No saved SSH servers yet",
-                        "Servers saved on this workshop appear here",
-                    )),
-                    false,
-                ),
+                        "Add one in Settings → Connection",
+                    );
+                    e.verb = "Add";
+                    (one(e), false)
+                }
                 Servers::Ready(servers) => {
                     let rows = servers.into_iter().map(Entry::server);
                     let rows: Vec<_> = rows.map(|e| ("Saved servers".to_owned(), e)).collect();

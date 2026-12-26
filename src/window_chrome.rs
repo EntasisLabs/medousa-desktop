@@ -45,6 +45,7 @@ struct Chrome {
     destination: Entity,
     /// Tab rows in the titlebar: Notes, Code, Artifacts, Terminal, Browser.
     documents: [Entity; 5],
+    extra: Entity,
     caption: Entity,
 }
 
@@ -179,6 +180,17 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             },
         )
     });
+    // Chips for views without a tab row of their own (Create, Reviews).
+    let extra = container(
+        world,
+        Some(band),
+        Layout {
+            width: Size::Hug,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    world.insert(extra, Align::center());
     let caption = container(
         world,
         Some(band),
@@ -309,6 +321,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         fallback,
         destination,
         documents,
+        extra,
         caption,
     });
     body
@@ -316,6 +329,19 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
 /// The open conversation's ⋯ button, which its menu hangs from.
 pub(crate) fn conversation_button(world: &World) -> Option<Entity> {
     world.resource::<Chrome>().map(|c| c.more)
+}
+/// Where a view's "Open in Workspace" chip sits: beside Chat's own buttons,
+/// or at the end of Code's, Notes' or Terminal's tab row.
+pub(crate) fn chip_host(world: &World, slot: usize) -> Option<Entity> {
+    let c = world.resource::<Chrome>()?;
+    match slot {
+        0 => Some(c.chat),
+        1 => Some(c.documents[1]),
+        2 => Some(c.documents[0]),
+        3 => Some(c.documents[3]),
+        4 | 5 => Some(c.extra),
+        _ => None,
+    }
 }
 /// The window band, for overlays that hang from it.
 pub(crate) fn band(world: &World) -> Option<Entity> {
@@ -734,12 +760,27 @@ pub fn polish(world: &mut World) {
                 3 => crate::surfaces::SurfaceId::Terminal,
                 _ => crate::surfaces::SurfaceId::Web,
             };
-        let populated = children_of(world, host)
-            .iter()
-            .any(|e| !world.has::<Hidden>(*e));
-        show(world, host, selected && populated);
-        has_document |= selected && populated;
+        let shown: Vec<Entity> = children_of(world, host)
+            .into_iter()
+            .filter(|e| !world.has::<Hidden>(*e))
+            .collect();
+        // A tab row takes the band; a lone "Open in Workspace" chip sits at
+        // its end and leaves the view's name in place.
+        // Artifacts' toolbar is no tab row but still takes the band.
+        let bar = shown.iter().any(|e| i == 2 || world.has::<BandStrip>(*e));
+        show(world, host, selected && !shown.is_empty());
+        let width = if bar { Size::Fill } else { Size::Hug };
+        if world.get::<Layout>(host).is_some_and(|l| l.width != width) {
+            world.get_mut::<Layout>(host).unwrap().width = width;
+        }
+        has_document |= selected && bar;
     }
+    // Create's and Reviews' chip slot takes no room while it holds nothing.
+    let extra = world.resource::<Chrome>().unwrap().extra;
+    let filled = children_of(world, extra)
+        .iter()
+        .any(|e| !world.has::<Hidden>(*e));
+    show(world, extra, filled);
     show(
         world,
         destination,

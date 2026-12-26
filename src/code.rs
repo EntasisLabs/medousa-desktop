@@ -1,6 +1,8 @@
 //! Native source editor. SourceDocuments owns per-file history; the bound
 //! workshop owns plain files and governed undertaking files alike.
-use crate::native_style as visual;
+use crate::{native_style as visual, sidebar_sources as sidebar, surfaces::SurfaceId, workshops};
+#[path = "code_catalog.rs"]
+pub(crate) mod catalog;
 use medousa_sdk::{MedousaClient, operations as ops};
 use rndr_core::{
     editing::{DocumentId, Revision, SourceDocuments},
@@ -196,6 +198,11 @@ enum Action {
     Acknowledge,
     Folder(String),
     Repository(String),
+    WorkshopRepo(String, catalog::Repo),
+    WorkshopWork(String, String),
+    Scope(Entity),
+    Availability(Entity),
+    ClearSearch,
     ChooseProjects,
     ChooseUndertakings,
     ClosePicker,
@@ -209,6 +216,7 @@ enum Action {
 enum ExplorerPicker {
     Projects,
     Undertakings(String),
+    WorkshopRepo(String, catalog::Repo),
 }
 #[derive(Default)]
 struct Code {
@@ -219,6 +227,11 @@ struct Code {
     explorer_context: Option<Entity>,
     explorer_filter: Option<Entity>,
     explorer_query: String,
+    catalog_revision: u64,
+    catalog_owner: Option<String>,
+    connection: Option<(String, u64)>,
+    connection_observed: bool,
+    in_flight: HashMap<u64, CodeCommand>,
     context_targets: HashMap<Entity, Key>,
     context_menu: Option<(rndr_ui::menu::MenuHandle, Key, HashMap<u64, Action>)>,
     // Overflow anchor and the commands it offers, rebuilt with the toolbar.
@@ -247,6 +260,9 @@ struct Code {
     // Visible tabs are independent of retained drafts: closing never discards
     // one. Closing a clean file releases its buffer, editor and document.
     open_tabs: Vec<Key>,
+    /// Files Workspace opened for itself. They stay out of Code's tabs until
+    /// opened here; Code's "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<Key>,
     buffers: HashMap<Key, Buffer>,
     views: HashMap<Key, View>,
     workspace_visible: HashSet<Key>,
@@ -290,7 +306,10 @@ impl Code {
         self.queue.push(CodeCommand { serial, operation });
         self.redraw = true;
     }
+    /// Opening a file in Code makes it one of Code's own tabs. Workspace's own
+    /// openers put back what they borrowed.
     fn open_tab(&mut self, key: &Key) {
+        self.in_workspace.remove(key);
         if !self.open_tabs.contains(key) {
             self.open_tabs.push(key.clone());
         }
@@ -303,6 +322,7 @@ impl Code {
                 Some(&k.0) == active.as_ref()
                     || (self.selected.is_none() && k.0 == Origin::Untitled)
             })
+            .filter(|k| !self.in_workspace.contains(*k))
             .filter_map(|k| {
                 let view = self.views.get(k)?;
                 Some(
@@ -684,7 +704,16 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
-    let explorer_context = column(w, heading, Size::Fill, Size::Hug);
+    // One line: a back arrow, then the project or folder switcher.
+    let explorer_context = row(w, heading);
+    w.remove::<Wrap>(explorer_context);
+    *w.get_mut::<Layout>(explorer_context).unwrap() = Layout {
+        width: Size::Fill,
+        height: Size::Hug,
+        gap: 2.,
+        ..Layout::row()
+    };
+    w.insert(explorer_context, Align::center());
     let explorer_actions = w.spawn((Layout::row(),));
     set_parent(w, explorer_actions, heading);
     let filter = w.spawn((
@@ -781,11 +810,17 @@ pub fn mount(w: &mut World, parent: Entity) {
     sync(w);
 }
 pub fn activate(w: &mut World) {
+    let w_has_no_workshops = w.resource::<workshops::Workshops>().is_none();
+    let load_folders = w_has_no_workshops || connection(w).is_some();
     if let Some(c) = w.resource_mut::<Code>() {
         if !c.started {
             c.started = true;
-            c.enqueue(Operation::Projects);
-            c.enqueue(Operation::Plain(folders::Request::List));
+            if w_has_no_workshops {
+                c.enqueue(Operation::Projects);
+            }
+            if load_folders {
+                c.enqueue(Operation::Plain(folders::Request::List));
+            }
         }
     }
 }
@@ -802,7 +837,8 @@ pub(crate) fn can_rebind(w: &mut World) -> bool {
         .values()
         .all(|b| !b.dirty() && !b.uncertain && b.remote.is_none())
         && c.sessions.is_empty()
-        && c.pending.is_empty();
+        && !workbench::has_uncertain_run(&c)
+        && c.pending.keys().all(|tag| tag.starts_with("plain:stream:"));
     w.insert_resource(c);
     safe
 }
@@ -1015,13 +1051,32 @@ fn render_explorer_context(w: &mut World, c: &mut Code, picking: bool) {
         despawn(w, child);
     }
     if picking {
+        if let Some(catalog) = w.resource::<catalog::Catalog>() {
+            let label = catalog
+                .scope
+                .as_ref()
+                .and_then(|owner| {
+                    catalog
+                        .sources
+                        .iter()
+                        .find(|s| s.owner.as_ref() == Some(owner))
+                })
+                .map_or("All workshops", |s| s.label.as_str())
+                .to_owned();
+            let id = next();
+            let anchor = sidebar::scope_button(w, parent, id, &label);
+            c.actions.insert(id, Action::Scope(anchor));
+            return;
+        }
         let title = match &c.explorer_picker {
             Some(ExplorerPicker::Undertakings(id)) => c
                 .repositories
                 .values()
                 .find(|r| &r.0 == id)
                 .map_or("Project".into(), |r| r.1.clone()),
-            Some(ExplorerPicker::Projects) => "Switch to…".into(),
+            Some(ExplorerPicker::Projects | ExplorerPicker::WorkshopRepo(..)) => {
+                "Switch to…".into()
+            }
             None => "Open".into(),
         };
         caption(w, parent, &title);
@@ -1044,6 +1099,18 @@ fn render_explorer_context(w: &mut World, c: &mut Code, picking: bool) {
     let mut short: String = name.chars().take(17).collect();
     if short.len() < name.len() {
         short.push('…');
+    }
+    if w.resource::<catalog::Catalog>().is_some() && c.selected.is_some() {
+        let id = next();
+        visual::icon_action(
+            w,
+            parent,
+            id,
+            Icon::ChevronLeft,
+            "Browse repositories",
+            true,
+        );
+        c.actions.insert(id, Action::ChooseProjects);
     }
     let label = format!("{short}  {}", Icon::ChevronDown.scalar());
     let id = next();
@@ -1079,6 +1146,20 @@ fn render_explorer_actions(w: &mut World, c: &mut Code, picking: bool) {
         despawn(w, child);
     }
     c.add = None;
+    if picking && w.resource::<catalog::Catalog>().is_some() {
+        if !c.explorer_query.is_empty() {
+            let id = next();
+            visual::icon_action(w, parent, id, Icon::X, "Clear repository search", true);
+            c.actions.insert(id, Action::ClearSearch);
+        }
+        if w.resource::<catalog::Catalog>()
+            .is_some_and(|s| !s.warnings().is_empty())
+        {
+            let id = next();
+            let anchor = sidebar::warning_button(w, parent, id, "Workshop availability");
+            c.actions.insert(id, Action::Availability(anchor));
+        }
+    }
     let refresh = !c.pending.contains_key("projects");
     let mut icons = Vec::new();
     if picking || c.selected.is_some() {
@@ -1172,7 +1253,7 @@ fn landing(w: &mut World, c: &mut Code) {
         w,
         c,
         Icon::GitBranch,
-        "Choose undertaking",
+        "Undertakings",
         Action::ChooseProjects,
         true,
     );
@@ -1194,6 +1275,12 @@ fn landing(w: &mut World, c: &mut Code) {
         Action::Refresh,
         !c.pending.contains_key("projects"),
     );
+    if w.resource::<catalog::Catalog>().is_some() {
+        if !c.status.is_empty() {
+            caption(w, l.list, &c.status);
+        }
+        return;
+    }
     if !c.projects.is_empty() {
         visual::landing_section(w, l.list, "Undertakings");
     }
@@ -1234,21 +1321,38 @@ fn render(w: &mut World, c: &mut Code) {
     if !picking && plain {
         folders::explorer(w, rows, c, &turns);
     }
-    if picking && !matches!(c.explorer_picker, Some(ExplorerPicker::Undertakings(_))) {
+    if picking
+        && !matches!(
+            c.explorer_picker,
+            Some(ExplorerPicker::Undertakings(_) | ExplorerPicker::WorkshopRepo(..))
+        )
+    {
         folders::switcher(w, rows, c);
     }
     if let Some(filter) = c.explorer_filter {
         w.insert(
             filter,
             Placeholder::new(if picking {
-                "Filter…"
+                if w.resource::<catalog::Catalog>().is_some() {
+                    if matches!(c.explorer_picker, Some(ExplorerPicker::WorkshopRepo(..))) {
+                        "Search undertakings…"
+                    } else {
+                        "Search repositories…"
+                    }
+                } else {
+                    "Filter…"
+                }
             } else {
                 "Filter files…"
             }),
         );
     }
     if picking {
-        render_projects(w, rows, c);
+        if w.resource::<catalog::Catalog>().is_some() {
+            catalog::render(w, rows, c);
+        } else {
+            render_projects(w, rows, c);
+        }
         if c.pending.contains_key("projects") {
             caption(w, rows, "Loading undertakings…");
         }
@@ -1259,6 +1363,12 @@ fn render(w: &mut World, c: &mut Code) {
         .and_then(|work| c.projects.iter().find(|p| &p.id == work))
         .cloned();
     if let Some(work) = c.selected.clone().filter(|_| !picking) {
+        if let Some(cat) = w.resource::<catalog::Catalog>()
+            && let Some(owner) = c.catalog_owner.as_deref()
+        {
+            let context = cat.work_context(owner, &work);
+            caption(w, rows, &context);
+        }
         if c.pending.contains_key(&format!("tree:{work}")) {
             caption(w, rows, "Loading source tree…");
         }
@@ -1517,7 +1627,7 @@ fn render(w: &mut World, c: &mut Code) {
                         w,
                         toolbar,
                         &format!(
-                            "Latest daemon content (bounded comparison):\n{}",
+                            "Latest version on the workshop (partial comparison):\n{}",
                             remote.content.chars().take(1200).collect::<String>()
                         ),
                     );
@@ -1560,7 +1670,7 @@ fn render(w: &mut World, c: &mut Code) {
         w.insert(parent, Hidden);
     }
     if let (Some(parent), Some(key)) = (c.tabs, c.key()) {
-        if c.views.contains_key(&key) {
+        if c.views.contains_key(&key) && !c.in_workspace.contains(&key) {
             w.remove::<Hidden>(parent);
             let specs = c.tab_specs();
             let strip = TabStrip::mount(
@@ -1671,7 +1781,12 @@ pub fn workspace_open_folder(w: &mut World, id: &str, path: &str) -> bool {
     capture(w, &mut c);
     let accepted = !composing(w, &c);
     if accepted {
-        folders::open(w, &mut c, (Origin::Folder(id.into()), path.into()));
+        let key = (Origin::Folder(id.into()), path.to_owned());
+        let tucked = c.in_workspace.contains(&key);
+        folders::open(w, &mut c, key.clone());
+        if tucked {
+            c.in_workspace.insert(key);
+        }
         c.redraw = true;
     }
     *w.resource_mut::<Code>().unwrap() = c;
@@ -1692,6 +1807,133 @@ pub fn workspace_focus(w: &mut World, key: &Key) -> bool {
         c.redraw = true;
     }
     true
+}
+
+/// What the Code view shows: its folder or undertaking, and its file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Place {
+    /// The workshop Code was on; a Code pane in Workspace may switch it.
+    owner: Option<String>,
+    origin: Option<Origin>,
+    key: Option<Key>,
+}
+/// Where Code is now, so Workspace can give it back after borrowing files.
+pub(crate) fn place(w: &World) -> Option<Place> {
+    let c = w.resource::<Code>()?;
+    Some(Place {
+        owner: workshops::binding(w, SurfaceId::Code).map(|b| b.authority),
+        origin: c.origin(),
+        key: c.key(),
+    })
+}
+/// Put Code back where it was. Nothing moves while an edit is composing, and
+/// a file that has since closed leaves Code where it is.
+pub(crate) fn return_to(w: &mut World, place: Place) -> bool {
+    if w.resource::<Code>().is_none_or(|c| composing(w, c)) {
+        return false;
+    }
+    let now = workshops::binding(w, SurfaceId::Code).map(|b| b.authority);
+    if place.owner.is_some() && now != place.owner && can_deactivate(w) {
+        bind_owner(w, place.owner.as_deref());
+    }
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    let open = |c: &Code, key: &Key| c.views.contains_key(key) && c.open_tabs.contains(key);
+    let key = place.key.filter(|key| open(&c, key));
+    let origin = key.as_ref().map(|k| k.0.clone()).or(place.origin);
+    if c.origin() != origin {
+        match &origin {
+            Some(Origin::Undertaking(work)) => show_work(w, &mut c, work),
+            Some(Origin::Folder(id)) => folders::select_folder(w, &mut c, id.clone()),
+            _ => {}
+        }
+    }
+    if let Some(key) = &key {
+        c.select_key(key);
+    }
+    c.redraw = true;
+    *w.resource_mut::<Code>().unwrap() = c;
+    true
+}
+
+fn key_of(c: &Code, entity: Entity) -> Option<Key> {
+    c.views
+        .iter()
+        .find(|(_, v)| v.handle.root == entity)
+        .map(|(k, _)| k.clone())
+}
+/// The panes of files Workspace keeps out of Code's tabs.
+pub(crate) fn workspace_tucked(w: &World) -> std::collections::HashSet<Entity> {
+    let Some(c) = w.resource::<Code>() else {
+        return Default::default();
+    };
+    c.in_workspace
+        .iter()
+        .filter_map(|k| c.views.get(k))
+        .map(|v| v.handle.root)
+        .collect()
+}
+/// Workspace opened this file for itself: keep it out of Code's tabs.
+pub(crate) fn workspace_hide(w: &mut World, entity: Entity) {
+    let Some(c) = w.resource_mut::<Code>() else {
+        return;
+    };
+    if let Some(key) = key_of(c, entity) {
+        c.in_workspace.insert(key);
+        c.redraw = true;
+    }
+}
+/// "Open here": the file becomes one of Code's tabs, shown.
+pub(crate) fn workspace_adopt(w: &mut World, entity: Entity, owner: Option<String>) {
+    let Some(key) = w.resource::<Code>().and_then(|c| key_of(c, entity)) else {
+        return;
+    };
+    w.resource_mut::<Code>().unwrap().in_workspace.remove(&key);
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Code);
+    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Code {
+        return;
+    }
+    return_to(
+        w,
+        Place {
+            owner,
+            origin: Some(key.0.clone()),
+            key: Some(key),
+        },
+    );
+}
+/// Workspace closed its last tab for this file: close it here too. A draft
+/// keeps its editor and undo history, as when a tab closes in Code.
+pub(crate) fn workspace_release(w: &mut World, entity: Entity) {
+    let Some(key) = w.resource::<Code>().and_then(|c| key_of(c, entity)) else {
+        return;
+    };
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    if c.in_workspace.remove(&key) {
+        close_tab(w, &mut c, &key, false);
+        c.redraw = true;
+    }
+    *w.resource_mut::<Code>().unwrap() = c;
+}
+/// Code never shows a file that only Workspace has open: move to another of
+/// its own tabs from the same place, or none.
+pub(crate) fn leave_tucked(w: &mut World) {
+    if w.resource::<Code>().is_none_or(|c| composing(w, c)) {
+        return;
+    }
+    let c = w.resource_mut::<Code>().unwrap();
+    let Some(key) = c.key().filter(|k| c.in_workspace.contains(k)) else {
+        return;
+    };
+    let next = c
+        .open_tabs
+        .iter()
+        .find(|k| k.0 == key.0 && !c.in_workspace.contains(*k))
+        .cloned();
+    match next {
+        Some(next) => c.select_key(&next),
+        None => c.clear_key(&key.0),
+    }
+    c.redraw = true;
 }
 
 /// Called only when the effective theme changes, including retained hidden files.
@@ -1715,10 +1957,34 @@ pub fn refresh_appearance(w: &mut World) {
 }
 
 pub fn sync(w: &mut World) {
+    observe_connection(w);
+    catalog::observe(w, w.resource::<Code>().is_some_and(|c| c.started));
+    let bound = workshops::binding(w, SurfaceId::Code).map(|b| b.authority);
     let Some(r) = w.resource_mut::<Code>() else {
         return;
     };
     let mut c = std::mem::take(r);
+    if let Some(catalog) = w
+        .resource::<catalog::Catalog>()
+        .filter(|s| s.revision != c.catalog_revision || bound != c.catalog_owner)
+    {
+        c.catalog_revision = catalog.revision;
+        c.catalog_owner = bound.clone();
+        c.redraw = true;
+        if let Some(owner) = bound.as_deref()
+            && catalog.has_snapshot(owner)
+        {
+            c.projects = catalog
+                .rows(owner)
+                .iter()
+                .map(|r| r.project.clone())
+                .collect();
+        }
+        if matches!(&c.explorer_picker, Some(ExplorerPicker::WorkshopRepo(owner, _)) if !catalog.sources.iter().any(|s| s.owner.as_ref() == Some(owner)))
+        {
+            c.explorer_picker = Some(ExplorerPicker::Projects);
+        }
+    }
     capture(w, &mut c);
     folders::capture_fields(w, &mut c);
     if let Some(query) = c
@@ -1798,7 +2064,9 @@ pub fn sync(w: &mut World) {
         }
     }
 
-    folders::tick(w, &mut c);
+    if !c.connection_observed || c.connection.is_some() {
+        folders::tick(w, &mut c);
+    }
     let heartbeats: Vec<_> = c
         .sessions
         .iter()
@@ -2173,25 +2441,70 @@ pub fn shortcut(w: &mut World, command: &str) -> bool {
 /// Show one undertaking file in Code, as medousa-home's "Open in Code".
 /// Selecting the surface may be refused (an unsaved draft elsewhere); then
 /// nothing changes here either.
-pub(crate) fn open_file(w: &mut World, work: &str, path: &str) {
+fn open_catalog_work(w: &mut World, owner: &str, work: &str) {
+    catalog::observe(w, true);
+    let cat = w.resource::<catalog::Catalog>().unwrap();
+    let status = if !cat
+        .sources
+        .iter()
+        .any(|s| s.owner.as_deref() == Some(owner))
+    {
+        Some("This undertaking’s workshop is no longer saved.")
+    } else if cat.route(owner).is_none() {
+        Some("This undertaking's workshop isn't connected.")
+    } else if !cat.rows(owner).iter().any(|r| r.project.id == work) {
+        Some("This undertaking is no longer listed by its workshop.")
+    } else if !can_deactivate(w) || !bind_owner(w, Some(owner)) {
+        Some("Finish pending edits or operations before opening another workshop.")
+    } else {
+        open_work(w, work);
+        return;
+    };
+    if let Some(c) = w.resource_mut::<Code>() {
+        c.status = status.unwrap().into();
+        c.redraw = true;
+    }
+    sync(w);
+}
+
+pub(crate) fn bind_owner(w: &mut World, owner: Option<&str>) -> bool {
+    if w.resource::<workshops::Workshops>().is_none() {
+        return owner.is_none();
+    }
+    let Some(owner) = owner else { return false };
+    if !workshops::browse_sources(w)
+        .iter()
+        .any(|s| s.owner.as_deref() == Some(owner) && s.route.is_some())
+    {
+        return false;
+    }
+    workshops::navigate_binding(w, SurfaceId::Code, owner)
+}
+
+pub(crate) fn open_file(w: &mut World, owner: Option<&str>, work: &str, path: &str) -> bool {
+    if work.is_empty()
+        || !crate::navigation::safe_path(path)
+        || !can_deactivate(w)
+        || !bind_owner(w, owner)
+    {
+        return false;
+    }
     crate::surfaces::select(w, crate::surfaces::SurfaceId::Code);
     if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Code {
-        return;
+        return false;
     }
-    let _ = workspace_open(w, work, path);
+    workspace_open(w, work, path)
 }
 /// Reopen exactly this undertaking file, retaining all other buffers and navigation.
 /// Show an undertaking's files without opening one.
 pub(crate) fn open_work(w: &mut World, work: &str) {
-    if !can_deactivate(w) {
+    if work.is_empty() || !can_deactivate(w) {
         return;
     }
     let Some(mut c) = w.resource_mut::<Code>().map(std::mem::take) else {
         return;
     };
-    if c.selected.as_deref() != Some(work) {
-        show_work(w, &mut c, work);
-    }
+    show_work(w, &mut c, work);
     c.redraw = true;
     *w.resource_mut::<Code>().unwrap() = c;
     sync(w);
@@ -2205,17 +2518,21 @@ fn show_work(w: &mut World, c: &mut Code, work: &str) {
     }
 }
 pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
-    if work.is_empty() || path.is_empty() || !can_deactivate(w) {
+    if work.is_empty() || !crate::navigation::safe_path(path) || !can_deactivate(w) {
         return false;
     }
     let Some(mut c) = w.resource_mut::<Code>().map(std::mem::take) else {
         return false;
     };
-    if c.selected.as_deref() != Some(work) {
+    if c.selected.as_deref() != Some(work) || c.explorer_picker.is_some() {
         show_work(w, &mut c, work);
     }
     let key = undertaking(work, path);
+    let tucked = c.in_workspace.contains(&key);
     c.open_tab(&key);
+    if tucked {
+        c.in_workspace.insert(key.clone());
+    }
     c.select_key(&key);
     if !c.buffers.contains_key(&key) {
         c.enqueue(Operation::Load(key));
@@ -2228,21 +2545,24 @@ pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
 }
 /// Link lines are one-based, while the retained workbench jump is zero-based.
 /// Keep a jump pending when the daemon load has not produced a view yet.
-pub(crate) fn open_location(w: &mut World, work: &str, path: &str, line: Option<usize>) {
-    if !can_deactivate(w) {
-        return;
-    }
-    open_file(w, work, path);
-    if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Code {
-        return;
+pub(crate) fn open_location(
+    w: &mut World,
+    owner: &str,
+    work: &str,
+    path: &str,
+    line: Option<usize>,
+) -> bool {
+    if !can_deactivate(w) || !open_file(w, Some(owner), work, path) {
+        return false;
     }
     if let Some(line) = line {
         let Some(mut c) = w.resource_mut::<Code>().map(std::mem::take) else {
-            return;
+            return false;
         };
         workbench::navigate_to(w, &mut c, undertaking(work, path), line);
         *w.resource_mut::<Code>().unwrap() = c;
     }
+    true
 }
 
 /// Hang a menu of labelled commands from the button that opened it.
@@ -2268,17 +2588,22 @@ fn open_commands(w: &mut World, c: &mut Code, anchor: Entity, commands: Vec<Comm
     }
 }
 pub fn action(w: &mut World, host: &HostIntent) -> bool {
+    observe_connection(w);
+    catalog::observe(w, w.resource::<Code>().is_some_and(|c| c.started));
     if *host == HostIntent::Command(0x5445_0001) {
         let selected = w.resource::<Code>().and_then(|c| c.selected.clone());
         if let Some(work) = selected {
             let owner = crate::workshops::binding(w, crate::surfaces::SurfaceId::Code);
-            if owner.is_none_or(|b| {
-                crate::workshops::navigate_binding(
-                    w,
-                    crate::surfaces::SurfaceId::Terminal,
-                    &b.authority,
-                )
-            }) {
+            if (owner.is_some() || w.resource::<workshops::Workshops>().is_none())
+                && owner.is_none_or(|b| {
+                    connection(w).is_some()
+                        && crate::workshops::navigate_binding(
+                            w,
+                            crate::surfaces::SurfaceId::Terminal,
+                            &b.authority,
+                        )
+                })
+            {
                 crate::surfaces::select(w, crate::surfaces::SurfaceId::Terminal);
                 if crate::surfaces::active(w) == crate::surfaces::SurfaceId::Terminal {
                     crate::terminal::open_work(w, work);
@@ -2297,9 +2622,42 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     else {
         return false;
     };
+    if let Action::WorkshopWork(owner, work) = a {
+        open_catalog_work(w, &owner, &work);
+        return true;
+    }
     let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
     capture(w, &mut c);
     match a {
+        Action::WorkshopWork(..) => unreachable!(),
+        Action::Scope(anchor) => {
+            if let Some(cat) = w.resource::<catalog::Catalog>() {
+                let menu =
+                    sidebar::scope_menu(&cat.sources, cat.scope.as_deref(), catalog::pick_scope);
+                crate::menus::open_below(w, anchor, menu);
+            }
+        }
+        Action::Availability(anchor) => {
+            if let Some(cat) = w.resource::<catalog::Catalog>() {
+                let menu = sidebar::warning_menu(&cat.warnings(), catalog::retry);
+                crate::menus::open_below(w, anchor, menu);
+            }
+        }
+        Action::ClearSearch => reset_explorer_query(w, &mut c),
+        Action::WorkshopRepo(owner, repo) => {
+            let singleton = w.resource::<catalog::Catalog>().and_then(|cat| {
+                let mut rows = cat.rows(&owner).iter().filter(|r| r.repo == repo);
+                let first = rows.next()?;
+                rows.next().is_none().then(|| first.project.id.clone())
+            });
+            c.explorer_picker = Some(ExplorerPicker::WorkshopRepo(owner.clone(), repo));
+            reset_explorer_query(w, &mut c);
+            if let Some(work) = singleton {
+                *w.resource_mut::<Code>().unwrap() = c;
+                open_catalog_work(w, &owner, &work);
+                return true;
+            }
+        }
         Action::More => {
             if let Some((anchor, commands)) = c.more.clone() {
                 open_commands(w, &mut c, anchor, commands);
@@ -2366,7 +2724,12 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
         }
         Action::Refresh => {
-            c.enqueue(Operation::Projects);
+            if let Some(cat) = w.resource_mut::<catalog::Catalog>() {
+                cat.refresh(false);
+            }
+            if w.resource::<catalog::Catalog>().is_none() || c.selected.is_some() {
+                c.enqueue(Operation::Projects);
+            }
             c.enqueue(Operation::Plain(folders::Request::List));
             if let Some(work) = c.selected.clone() {
                 c.enqueue(Operation::Tree(work));
@@ -2378,7 +2741,19 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         }
         Action::ChooseUndertakings => {
             if let Some(work) = &c.selected {
-                c.explorer_picker = Some(ExplorerPicker::Undertakings(repository(&c, work).0));
+                c.explorer_picker = if let Some(cat) = w.resource::<catalog::Catalog>() {
+                    workshops::binding(w, SurfaceId::Code)
+                        .and_then(|b| {
+                            let row = cat
+                                .rows(&b.authority)
+                                .iter()
+                                .find(|r| &r.project.id == work)?;
+                            Some(ExplorerPicker::WorkshopRepo(b.authority, row.repo.clone()))
+                        })
+                        .or(Some(ExplorerPicker::Projects))
+                } else {
+                    Some(ExplorerPicker::Undertakings(repository(&c, work).0))
+                };
                 reset_explorer_query(w, &mut c);
             }
         }
@@ -2535,6 +2910,93 @@ fn clear_focus(w: &mut World, c: &Code) {
         }
     }
 }
+// The binding owns the single workbench, but it does not identify an individual
+// connection. A replacement must settle (not replay) queued/in-flight commands.
+fn connection(w: &World) -> Option<(String, u64)> {
+    let owner = workshops::binding(w, SurfaceId::Code)?.authority;
+    let route =
+        workshops::browse_auxiliary(w.resource::<workshops::Workshops>()?, &owner)?.route()?;
+    Some((owner, route))
+}
+
+fn observe_connection(w: &mut World) {
+    if w.resource::<workshops::Workshops>().is_none() {
+        return;
+    }
+    let current = connection(w);
+    let Some(c) = w.resource_mut::<Code>() else {
+        return;
+    };
+    if !c.started || (c.connection_observed && c.connection == current) {
+        return;
+    }
+    let initial = !c.connection_observed;
+    c.connection_observed = true;
+    c.connection = current.clone();
+    if initial {
+        if current.is_some() && !c.pending.contains_key("plain:list") {
+            c.enqueue(Operation::Plain(folders::Request::List));
+        }
+        return;
+    }
+    folders::connection_changed(c);
+    let mut interrupted = std::mem::take(&mut c.queue);
+    interrupted.extend(c.in_flight.drain().map(|(_, command)| command));
+    interrupted.extend(c.deferred.drain(..).map(|u| u.command));
+    c.begin_blocked.extend(c.sessions.keys().cloned());
+    c.sessions.clear();
+    c.status = if current.is_none() {
+        "Owning workshop unavailable. Drafts retained."
+    } else {
+        "Workshop connection changed. Drafts retained; no operations retried."
+    }
+    .into();
+    c.redraw = true;
+    for command in interrupted {
+        failed_dispatch(
+            w,
+            command,
+            "Workshop connection changed; operation not confirmed",
+        );
+    }
+    if current.is_some()
+        && let Some(c) = w.resource_mut::<Code>()
+    {
+        c.enqueue(Operation::Plain(folders::Request::List));
+        if let Some(work) = c.selected.clone() {
+            c.enqueue(Operation::Tree(work));
+        }
+    }
+}
+
+pub(crate) fn dispatch(w: &mut World) -> Vec<CodeCommand> {
+    observe_connection(w);
+    take_commands(w)
+}
+
+pub(crate) fn dispatched(w: &mut World, c: CodeCommand) {
+    if let Some(code) = w.resource_mut::<Code>() {
+        code.in_flight.insert(c.serial, c);
+    }
+}
+
+pub(crate) fn receive(w: &mut World, owner: &str, route: u64, u: CodeUpdate) {
+    observe_connection(w);
+    if connection(w).is_some_and(|(o, r)| o == owner && r == route) {
+        apply(w, u);
+    }
+}
+
+pub(crate) fn failed_dispatch(w: &mut World, command: CodeCommand, reason: &str) {
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Err(reason.into()),
+        },
+    );
+}
+
 pub fn take_commands(w: &mut World) -> Vec<CodeCommand> {
     w.resource_mut::<Code>()
         .map(|c| std::mem::take(&mut c.queue))
@@ -2611,6 +3073,10 @@ pub(crate) async fn list_projects(client: &MedousaClient) -> Result<Value, medou
                 ));
             }
             cursor = Some(next.to_owned());
+        } else if v["truncated"].as_bool() == Some(true) {
+            return Err(medousa_sdk::SdkError::Serde(
+                "Missing undertaking page cursor".into(),
+            ));
         } else {
             break;
         }
@@ -2639,6 +3105,7 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
     let command = u.command;
     let pending = tag(&command.operation);
     if c.pending.get(&pending) != Some(&command.serial) {
+        c.in_flight.remove(&command.serial);
         *w.resource_mut::<Code>().unwrap() = c;
         return;
     }
@@ -2649,6 +3116,7 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
     ) && u.result.as_ref().is_ok_and(|batch| !batch.is_null());
     if !streaming {
         c.pending.remove(&pending);
+        c.in_flight.remove(&command.serial);
     }
     match command.operation {
         Operation::Plain(request) => folders::apply(w, &mut c, request, u.result),

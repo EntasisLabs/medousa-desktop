@@ -35,6 +35,9 @@ struct Deck {
     strips: [Option<Entity>; 2],
     strip_cache: [Option<(Vec<TabSpec>, TabId, bool, TabStripHandle)>; 2],
     closed: std::collections::HashSet<u64>,
+    /// Conversations Workspace opened for itself. They stay out of Chat's
+    /// tabs until opened here; Chat's "Open in Workspace" chip lists them.
+    in_workspace: std::collections::HashSet<u64>,
     /// Unsent text of released conversations, by session. Reopening one
     /// starts its composer with this instead of keeping the whole tab alive.
     stashed: HashMap<String, String>,
@@ -64,7 +67,7 @@ fn id(route: u64) -> String {
 fn route(id: &str) -> Option<u64> {
     id.strip_prefix("chat-")?.parse().ok()
 }
-fn current(world: &World) -> u64 {
+pub(super) fn current(world: &World) -> u64 {
     world.resource::<Model>().unwrap().generation
 }
 fn shared(ui: Ui) -> Shared {
@@ -138,6 +141,7 @@ pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
         strips: [None, None],
         strip_cache: [None, None],
         closed: Default::default(),
+        in_workspace: Default::default(),
         stashed: HashMap::new(),
         empty,
     });
@@ -250,8 +254,114 @@ pub(crate) fn workspace_focus(world: &mut World, route: u64) -> bool {
     }
     current(world) == route
 }
+/// The conversation the Chat view shows, so Workspace can give it back.
+pub(crate) fn place(world: &World) -> Option<u64> {
+    let m = world.resource::<Model>()?;
+    (!model_is_bot(world, m)).then(|| current(world))
+}
+/// Put Chat back on the conversation it showed, if its tab is still open.
+pub(crate) fn return_to(world: &mut World, route: u64) -> bool {
+    let open = route == current(world)
+        || world
+            .resource::<Deck>()
+            .is_some_and(|d| d.parked.contains_key(&route) && !d.closed.contains(&route));
+    if !open {
+        return false;
+    }
+    if route != current(world) {
+        focus(world, route);
+    }
+    current(world) == route
+}
+/// Opening a conversation from Chat itself makes it one of Chat's tabs again.
+fn adopt_here(world: &mut World, route: u64) {
+    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Workspace {
+        world.resource_mut::<Deck>().unwrap().in_workspace.remove(&route);
+    }
+}
+fn route_of(world: &World, entity: Entity) -> Option<u64> {
+    workspace_items(world)
+        .into_iter()
+        .find(|i| i.entity == entity)
+        .map(|i| i.route)
+}
+/// The panes of conversations Workspace keeps out of Chat's tabs.
+pub(crate) fn workspace_tucked(world: &World) -> std::collections::HashSet<Entity> {
+    let Some(deck) = world.resource::<Deck>() else {
+        return Default::default();
+    };
+    workspace_items(world)
+        .into_iter()
+        .filter(|i| deck.in_workspace.contains(&i.route))
+        .map(|i| i.entity)
+        .collect()
+}
+/// Workspace opened this conversation for itself: keep it out of Chat's tabs.
+pub(crate) fn workspace_hide(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    world.resource_mut::<Deck>().unwrap().in_workspace.insert(r);
+    if snapshot(world).layout.tabs.iter().any(|t| t.id() == id(r)) {
+        command(world, ShellCommand::CloseTab { tab_id: id(r) });
+    }
+}
+/// "Open here": the conversation becomes one of Chat's tabs, shown.
+pub(crate) fn workspace_adopt(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    world.resource_mut::<Deck>().unwrap().in_workspace.remove(&r);
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Chat);
+    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Chat {
+        return;
+    }
+    focus(world, r);
+    if current(world) == r {
+        register(world);
+    }
+}
+/// Workspace closed its last tab for this conversation: close it here too.
+pub(crate) fn workspace_release(world: &mut World, entity: Entity) {
+    let Some(r) = route_of(world, entity) else {
+        return;
+    };
+    let deck = world.resource_mut::<Deck>().unwrap();
+    if deck.in_workspace.remove(&r) {
+        deck.closed.insert(r);
+    }
+}
+/// Chat never shows a conversation that only Workspace has open: move to one
+/// of its own tabs, or a new chat when it has none.
+pub(crate) fn leave_tucked(world: &mut World) {
+    let Some(deck) = world.resource::<Deck>() else {
+        return;
+    };
+    if !deck.in_workspace.contains(&current(world)) || composing(world) {
+        return;
+    }
+    let snap = snapshot(world);
+    let next = snap
+        .layout
+        .groups
+        .iter()
+        .find(|g| g.id == snap.layout.active_group_id)
+        .and_then(|g| g.active_tab_id.as_deref())
+        .and_then(route)
+        .or_else(|| snap.layout.tabs.iter().find_map(|t| route(t.id())));
+    match next {
+        Some(r) => focus(world, r),
+        None => open(world, None),
+    }
+}
 pub(crate) fn workspace_new(world: &mut World) {
-    open(world, None);
+    let m = world.resource::<Model>().unwrap();
+    let destination = m
+        .chat
+        .session()
+        .filter(|session| chat_context::has_project(world, session))
+        .map(|_| m.owner.clone());
+    open_on(world, None, destination);
 }
 /// Visibility and parent ownership remain with the mixed workspace coordinator.
 pub(crate) fn workspace_show(world: &mut World, routes: &[u64]) {
@@ -391,6 +501,51 @@ fn within(world: &World, mut entity: Entity, root: Entity) -> bool {
         entity = p.entity;
     }
 }
+/// A renamed conversation takes its new title everywhere at once: every
+/// tab showing it, parked or not, and the chat list each of them keeps.
+fn retitle(world: &mut World, session: &str, title: &str) {
+    if title.trim().is_empty() {
+        return;
+    }
+    // A model showing the conversation learns its title even when the row
+    // isn't in its list yet, as for an older chat that was never paged in.
+    let learn = |m: &mut Model| {
+        let shows = m.chat.session() == Some(session);
+        match m.sessions.iter_mut().find(|row| row.0 == session) {
+            Some(row) => row.1 = title.into(),
+            None if shows => m.sessions.push((session.into(), title.into())),
+            None => {}
+        }
+    };
+    if let Some(m) = world.resource_mut::<Model>() {
+        learn(m);
+    }
+    if let Some(deck) = world.resource_mut::<Deck>() {
+        for parked in deck.parked.values_mut() {
+            learn(&mut parked.model);
+        }
+    }
+    let tabs: Vec<_> = snapshot(world)
+        .layout
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            ShellTab::Chat { id, session_id, title: shown } if session_id == session && shown != title => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for tab_id in tabs {
+        command(
+            world,
+            ShellCommand::PatchTabTitle {
+                tab_id,
+                title: title.into(),
+            },
+        );
+    }
+}
 pub(super) fn with_session(world: &mut World, session: &str, apply: impl FnOnce(&mut World)) {
     let old = current(world);
     let target = if world.resource::<Model>().unwrap().chat.session() == Some(session) {
@@ -490,7 +645,8 @@ pub(super) fn navigate(world: &mut World, action: u64) {
             world.resource_mut::<Model>().unwrap().loading = true;
             dispatch(world, Command::Open(s));
         } else {
-            dispatch(world, Command::List(String::new()));
+            let query = world.resource::<Model>().unwrap().search_query.clone();
+            dispatch(world, Command::List(query));
         }
     } else {
         let session = if action == NEW {
@@ -506,10 +662,17 @@ pub(super) fn navigate(world: &mut World, action: u64) {
         if action != NEW && session.is_none() {
             return;
         }
-        open(world, session);
+        if session.is_none() {
+            workspace_new(world);
+        } else {
+            open(world, session);
+        }
     }
 }
 pub(super) fn open(world: &mut World, session: Option<String>) {
+    open_on(world, session, None);
+}
+pub(super) fn open_on(world: &mut World, session: Option<String>, destination: Option<String>) {
     if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Bots
         && !session
             .as_deref()
@@ -542,6 +705,7 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
         {
             let r = current(world);
             world.resource_mut::<Deck>().unwrap().closed.remove(&r);
+            adopt_here(world, r);
             register(world);
             return;
         }
@@ -556,6 +720,7 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
             .map(|(r, _)| *r);
         if let Some(r) = known {
             world.resource_mut::<Deck>().unwrap().closed.remove(&r);
+            adopt_here(world, r);
             focus(world, r);
             register(world);
             return;
@@ -579,17 +744,16 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
     }
     let m = world.resource::<Model>().unwrap();
     if world.resource::<crate::workshops::Workshops>().is_some() {
-        let Some(owner) = crate::workshops::owner(world, session.as_deref()) else {
+        if let Some(owner) =
+            destination.or_else(|| crate::workshops::owner(world, session.as_deref()))
+        {
+            configure_owner(world, &mut next, &owner);
+        } else if session.is_some() {
+            world
+                .resource_mut::<SourceDocuments>()
+                .unwrap()
+                .close(document);
             return;
-        };
-        next.owner = owner.clone();
-        next.commands = crate::workshops::commands(world, &owner);
-        (next.models, next.modes) = crate::workshops::catalog(world, &owner);
-        next.selected = (!next.models.is_empty()).then_some(0);
-        next.chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, &owner);
-        next.defaults_pending = crate::workshops::chat_defaults(world, &owner).is_none();
-        if let Some(defaults) = crate::workshops::chat_defaults(world, &owner) {
-            apply_defaults(&mut next, defaults);
         }
     } else {
         next.owner = m.owner.clone();
@@ -610,8 +774,14 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
     world.resource_mut::<Deck>().unwrap().next += 1;
     next.generation = r;
     next.requested_session = session.clone();
-    next.loading = true;
-    next.chat.status = "Loading conversation…".into();
+    let draft = session.is_none() && world.resource::<crate::workshops::Workshops>().is_some();
+    next.loading = !draft;
+    next.chat.status = if draft {
+        "Connected"
+    } else {
+        "Loading conversation…"
+    }
+    .into();
     let model = std::mem::replace(world.resource_mut::<Model>().unwrap(), next);
     let old = model.generation;
     let parent = world.resource::<Deck>().unwrap().bodies[0];
@@ -623,8 +793,101 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
         .parked
         .insert(old, Parked { model, ui });
     world.insert(ui.content, Hidden);
-    dispatch(world, session.map(Command::Open).unwrap_or(Command::New));
+    if draft {
+        register(world);
+    } else {
+        dispatch(world, session.map(Command::Open).unwrap_or(Command::New));
+        if world
+            .resource::<Model>()
+            .unwrap()
+            .requested_session
+            .is_some()
+        {
+            register(world);
+        }
+    }
     world.resource_mut::<Focus>().unwrap().entity = None;
+}
+fn configure_owner(world: &World, m: &mut Model, owner: &str) {
+    m.owner = owner.into();
+    m.commands = crate::workshops::commands(world, owner);
+    (m.models, m.modes) = crate::workshops::catalog(world, owner);
+    m.selected = (!m.models.is_empty()).then_some(0);
+    m.chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, owner);
+    m.defaults = crate::workshops::chat_defaults(world, owner);
+    m.defaults_pending = m.defaults.is_none();
+    m.mode = Some("assistant".into());
+    m.depth = 1;
+    m.model_chosen = false;
+    m.depth_chosen = false;
+    if let Some(defaults) = m.defaults.clone() {
+        apply_defaults(m, defaults);
+    }
+}
+pub(super) fn choose_draft_owner(world: &mut World, owner: &str) {
+    let m = world.resource::<Model>().unwrap();
+    if !draft_owner_editable(m)
+        || m.owner == owner
+        || !crate::workshops::owners(world).iter().any(|o| o == owner)
+    {
+        return;
+    }
+    // Only copy destination-dependent state. Preserve the mounted document,
+    // its revision, and route identity (including callbacks for parked chats).
+    let mut choice = Model::new(m.document);
+    configure_owner(world, &mut choice, owner);
+    let m = world.resource_mut::<Model>().unwrap();
+    m.owner = choice.owner;
+    m.commands = choice.commands;
+    m.models = choice.models;
+    m.modes = choice.modes;
+    m.selected = choice.selected;
+    m.defaults = choice.defaults;
+    m.defaults_pending = choice.defaults_pending;
+    m.chatgpt_catalog_known = choice.chatgpt_catalog_known;
+    m.model_chosen = false;
+    m.depth_chosen = false;
+    m.depth = choice.depth;
+    m.mode = choice.mode;
+    m.chat.status = "Connected".into();
+    crate::workshops::remember_chat_destination(world, owner);
+}
+pub(super) fn reconnect(world: &mut World, owner: &str) {
+    let commands = crate::workshops::commands(world, owner);
+    let m = world.resource_mut::<Model>().unwrap();
+    if m.owner == owner {
+        m.commands = commands.clone();
+    }
+    let routes: Vec<_> = world
+        .resource_mut::<Deck>()
+        .unwrap()
+        .parked
+        .iter_mut()
+        .filter_map(|(&r, p)| {
+            if p.model.owner == owner {
+                p.model.commands = commands.clone();
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let old = current(world);
+    for r in std::iter::once(old).chain(routes) {
+        swap(world, r);
+        let m = world.resource_mut::<Model>().unwrap();
+        if m.owner != owner {
+            continue;
+        }
+        if !m.loading
+            && m.chat.session().is_none()
+            && let Some(session) = m.requested_session.clone()
+        {
+            m.loading = true;
+            dispatch(world, Command::Open(session));
+        }
+    }
+    swap(world, old);
 }
 pub(super) fn defaults(world: &mut World, owner: &str, defaults: medousa_types::TuiDefaults) {
     let m = world.resource_mut::<Model>().unwrap();
@@ -670,35 +933,16 @@ pub(super) fn catalog(
     owner: &str,
     models: Vec<(String, String)>,
     modes: Vec<(String, String, bool)>,
-    rows: Vec<(String, String)>,
-    cursor: Option<String>,
 ) {
-    fn update(
-        m: &mut Model,
-        owner: &str,
-        models: &[(String, String)],
-        modes: &[(String, String, bool)],
-        rows: &[(String, String)],
-        cursor: &Option<String>,
-    ) {
-        m.sessions = rows.into();
-        m.session_cursor = cursor.clone();
-        m.sidebar_key.clear();
-        if m.owner == owner {
-            apply_models(m, models);
-            m.modes = modes.into();
+    let update = |m: &mut Model| {
+        if m.owner == owner && (m.models != models || m.modes != modes) {
+            apply_models(m, &models);
+            m.modes.clone_from(&modes);
         }
-    }
-    update(
-        world.resource_mut::<Model>().unwrap(),
-        owner,
-        &models,
-        &modes,
-        &rows,
-        &cursor,
-    );
+    };
+    update(world.resource_mut::<Model>().unwrap());
     for parked in world.resource_mut::<Deck>().unwrap().parked.values_mut() {
-        update(&mut parked.model, owner, &models, &modes, &rows, &cursor);
+        update(&mut parked.model);
     }
 }
 pub(super) fn remember_bot_session(world: &mut World, session: String) {
@@ -707,12 +951,17 @@ pub(super) fn remember_bot_session(world: &mut World, session: String) {
         .unwrap()
         .bot_sessions
         .insert(session.clone());
+    let routes: Vec<_> = workspace_items(world)
+        .into_iter()
+        .filter(|i| i.session.as_deref() == Some(&session))
+        .map(|i| id(i.route))
+        .collect();
     let tabs: Vec<_> = snapshot(world)
         .layout
         .tabs
         .iter()
         .filter_map(|tab| match tab {
-            ShellTab::Chat { id, session_id, .. } if session_id == &session => Some(id.clone()),
+            ShellTab::Chat { id, .. } if routes.contains(id) => Some(id.clone()),
             _ => None,
         })
         .collect();
@@ -768,23 +1017,35 @@ fn register(world: &mut World) {
     if world
         .resource::<Deck>()
         .unwrap()
+        .in_workspace
+        .contains(&current(world))
+    {
+        return;
+    }
+    if world
+        .resource::<Deck>()
+        .unwrap()
         .closed
         .contains(&current(world))
     {
         return;
     }
     let m = world.resource::<Model>().unwrap();
-    let Some(session) = m.chat.session().map(str::to_owned) else {
-        return;
-    };
+    let r = current(world);
+    let session = m
+        .chat
+        .session()
+        .map(str::to_owned)
+        .or_else(|| m.requested_session.clone());
+    let draft = session.is_none();
+    let session = session.unwrap_or_else(|| format!("pending:{r}"));
     let title = m
         .sessions
         .iter()
         .find(|x| x.0 == session)
         .map(|x| x.1.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "Untitled chat".into());
-    let r = current(world);
+        .unwrap_or_else(|| if draft { "New chat" } else { "Untitled chat" }.into());
     let snap = snapshot(world);
     if !snap.layout.tabs.iter().any(|t| t.id() == id(r)) {
         command(
@@ -842,6 +1103,10 @@ pub(super) fn reply(world: &mut World, reply: Reply) {
         }
         return;
     }
+    let renamed = match &reply.update {
+        Update::Renamed { session, title } => Some((session.clone(), title.clone())),
+        _ => None,
+    };
     let old = current(world);
     let global = matches!(
         &reply.update,
@@ -875,6 +1140,9 @@ pub(super) fn reply(world: &mut World, reply: Reply) {
         register(world);
     }
     swap(world, old);
+    if let Some((session, title)) = renamed {
+        retitle(world, &session, &title);
+    }
     if old != generation
         && snapshot(world)
             .layout
@@ -1897,6 +2165,31 @@ mod tests {
                 .as_deref(),
             Some(id(b).as_str())
         );
+    }
+    #[test]
+    fn renaming_a_background_conversation_retitles_its_tab_at_once() {
+        let mut app = fixture();
+        let a = loaded(&mut app, "a");
+        let b = loaded(&mut app, "b");
+        assert_eq!(current(app.world()), b);
+        reply(
+            app.world_mut(),
+            Reply {
+                generation: b,
+                update: Update::Renamed {
+                    session: "a".into(),
+                    title: "Renamed a".into(),
+                },
+            },
+        );
+        let snap = snapshot(app.world());
+        let tab = snap.layout.tabs.iter().find(|t| t.id() == id(a)).unwrap();
+        assert_eq!(tab.title(), "Renamed a");
+        let item = workspace_items(app.world())
+            .into_iter()
+            .find(|i| i.session.as_deref() == Some("a"))
+            .unwrap();
+        assert_eq!(item.title, "Renamed a");
     }
     #[test]
     fn reorder_preserves_every_tab_for_self_stale_and_foreign_targets() {

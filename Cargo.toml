@@ -23,6 +23,8 @@ native-browser = ["dep:rndr_browser", "dep:raw-window-handle", "dep:webview2-com
 macos-private-webkit-artifacts = ["native-browser", "rndr_browser/macos-private-webkit-artifacts"]
 
 [dependencies]
+tempfile = "3"
+toml_edit = "0.20.2"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -56,12 +58,24 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 bytes = "1"
 sha2 = "0.10"
+# Already in the locked SDK dependency closure; no-follow selected file reads.
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+
 # Not used directly. Compile out trace/debug/info from dependencies (wgpu, naga,
 # alacritty, hyper, iroh) in release; warnings and errors remain.
 log = { version = "0.4", features = ["release_max_level_warn"] }
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_warn"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "block2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSError", "NSString", "NSURL"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 rndr_browser = { version = "=0.9.0", default-features = false, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -82,7 +96,6 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tempfile = "3"
 
 # Interactive builds must optimize the renderer/text stack too. Debug assertions
 # remain on; this is not a substitute for application hot-path fixes.

@@ -49,6 +49,8 @@ mod command_preview;
 pub(crate) mod conversations;
 #[path = "model_picker.rs"]
 mod model_picker;
+#[path = "screenshot.rs"]
+mod screenshot;
 #[path = "workshop_activity.rs"]
 mod workshop_activity;
 #[path = "workshop_status.rs"]
@@ -69,6 +71,10 @@ const RELOAD: u64 = 3;
 const SEND: u64 = 4;
 const STOP: u64 = 5;
 const MODEL_PICKER: u64 = 10;
+const CHAT_SOURCE: u64 = 206;
+const CHAT_OWNER: u64 = 207;
+const CHAT_HISTORY_RETRY: u64 = 208;
+const CHAT_OWNER_RETRY: u64 = 209;
 const SESSION: u64 = 1000;
 const MORE: u64 = 8;
 const PIN: u64 = 22;
@@ -82,6 +88,7 @@ pub struct Model {
     generation: u64,
     requested_session: Option<String>,
     loading: bool,
+    creation_uncertain: bool,
     models: Vec<(String, String)>,
     selected: Option<usize>,
     defaults: Option<medousa_types::TuiDefaults>,
@@ -135,6 +142,7 @@ impl Model {
             generation: 0,
             requested_session: None,
             loading: false,
+            creation_uncertain: false,
             models: vec![],
             selected: None,
             defaults: None,
@@ -174,7 +182,7 @@ impl Model {
 #[derive(Clone, Copy)]
 struct Ui {
     content: Entity,
-    /// The line under this view's composer: its project and workshop.
+    /// The line under this view's composer: project, worker target, and chat owner.
     context_line: Entity,
     sidebar: Entity,
     details: Entity,
@@ -270,12 +278,12 @@ pub fn app() -> App {
     app.add_system(Schedule::Update, visual::sync_appearance);
     app.add_system(Schedule::Update, update);
     app.add_system(Schedule::Update, workshop_status::update);
+    app.add_system(Schedule::Update, screenshot::update);
     app.add_system(Schedule::Update, command_palette::update);
     app.add_system(Schedule::Update, crate::settings::update);
     app.add_system(Schedule::Update, crate::browser::update);
     app.add_system(Schedule::Layout, workspace::chrome);
     app.add_system(Schedule::Layout, crate::surfaces::chrome);
-    app.add_system(Schedule::Layout, crate::artifacts::chrome);
     app.add_system(Schedule::Layout, timeline::chrome);
     app.add_system(Schedule::Layout, visual::document_layouts);
     app.add_system(Schedule::Layout, bound_composer_triggers);
@@ -286,6 +294,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Layout, chrome::polish);
     app.add_system(Schedule::Layout, crate::terminal::fit_headings);
     app.add_system(Schedule::Layout, visual::action_icons);
+    app.add_system(Schedule::Layout, crate::sidebar_sources::chrome);
     app.add_system(Schedule::Layout, crate::browser::layout);
     app.add_system(Schedule::Layout, visual::borders);
     app.add_system(Schedule::Layout, visual::quiet_chrome);
@@ -316,6 +325,7 @@ fn button(
         DETAILS => Some("Context and sticky notes".into()),
         RUNTIME => Some("Choose runtime".into()),
         MODEL_PICKER => Some("Choose provider and model".into()),
+        CHAT_OWNER => Some(format!("Chat workshop: {title}")),
         _ => None,
     };
     props.variant = if id == SEND || id == STOP {
@@ -393,6 +403,7 @@ fn setup(world: &mut World) {
     crate::bots::mount(world, root);
     crate::profile::mount(world);
     command_palette::mount(world, root);
+    crate::onboarding::mount(world, root);
     let (navigation_split, details_split) = workspace::mount(world, chat_root);
     let prefs = world.resource::<workspace::Workspace>().unwrap().prefs;
     let model = world.resource_mut::<Model>().unwrap();
@@ -1303,7 +1314,15 @@ fn dispatch(world: &mut World, command: Command) {
         let target = command
             .session_owner()
             .unwrap_or_else(|| world.resource::<Model>().unwrap().owner.clone());
-        let tx = crate::workshops::commands(world, &target);
+        let tx = if matches!(
+            command,
+            Command::New | Command::NewWithMode(_) | Command::Open(_) | Command::Send(_)
+        ) && !crate::workshops::chat_available(world, &target)
+        {
+            None
+        } else {
+            crate::workshops::commands(world, &target)
+        };
         let m = world.resource_mut::<Model>().unwrap();
         if tx.is_none_or(|tx| {
             tx.send(Request {
@@ -1389,11 +1408,21 @@ fn switch_document(world: &mut World, session: &str) -> Result<(), String> {
 // The SDK has turn streams but no session-ledger notification stream. Poll only
 // a selected, settled conversation, with one bounded read outstanding. A revision
 // fence prevents an older read from overwriting subsequent admission/live text.
+/// The workshop holds more of the user's own messages than this chat shows,
+/// so the conversation went on from another device or window.
+fn sent_elsewhere(chat: &Chat, turns: &[serde_json::Value]) -> bool {
+    let shown = chat.snapshot().map_or(0, |s| {
+        s.items
+            .iter()
+            .filter(|i| i.role == medousa_app_core::ChatItemRole::User)
+            .count()
+    });
+    turns.iter().filter(|t| t["role"] == "user").count() > shown
+}
 fn refresh_idle_chat(world: &mut World) {
     let m = world.resource_mut::<Model>().unwrap();
     if m.loading
         || m.chat.busy()
-        || m.chat.uncertain
         || (m.idle_refresh_pending && m.idle_refresh.elapsed() < std::time::Duration::from_secs(15))
         || m.idle_refresh.elapsed() < m.idle_refresh_delay
     {
@@ -1410,6 +1439,7 @@ fn refresh_idle_chat(world: &mut World) {
 
 fn update(world: &mut World) {
     crate::workshops::tick(world);
+    crate::notifications::tick(world);
     auxiliary::tick(world);
     crate::data::tick(world);
     for reply in events::<Reply>(world).to_vec() {
@@ -1429,6 +1459,9 @@ fn update(world: &mut World) {
         conversations::focus_from_input(world);
     }
     let ui = *world.resource::<Ui>().unwrap();
+    if chat_active && crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat {
+        chat_sidebar::source_input(world);
+    }
     if !chat_active {
         close_popup(world, ui.behavior, false);
     }
@@ -1496,7 +1529,8 @@ fn update(world: &mut World) {
         crate::multiplexer::focus_entity(world, intent.entity);
         let host = controls::host_intent(world, &intent);
         if host.as_ref().is_some_and(|h| {
-            crate::bots::action(world, h)
+            crate::onboarding::action(world, h)
+                || crate::bots::action(world, h)
                 || crate::workshops::action(world, h)
                 || crate::surfaces::action(world, h)
                 || workshop_status::action(world, h)
@@ -1644,6 +1678,7 @@ fn update(world: &mut World) {
     crate::peers::sync(world);
     crate::bots::sync(world);
     crate::multiplexer::sync(world);
+    crate::onboarding::sync(world);
     auxiliary::dispatch(world);
     // Every adapter above reads canonical SourceSession text/revision, not its
     // notification queue. Acknowledge after capture, including parked drafts:
@@ -1661,6 +1696,19 @@ fn action(world: &mut World, id: u64) {
     }
     let ui = *world.resource::<Ui>().unwrap();
     match id {
+        CHAT_SOURCE | CHAT_OWNER => chat_sidebar::open_sources(world, id == CHAT_OWNER),
+        CHAT_HISTORY_RETRY => {
+            let source = chat_history_source(world);
+            crate::workshops::retry_chat_sources(world, source.as_deref());
+        }
+        CHAT_OWNER_RETRY => {
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            if !chat_transport_available(world) {
+                crate::workshops::retry_chat_sources(world, Some(&owner));
+            } else if world.resource::<Model>().unwrap().creation_uncertain {
+                crate::workshops::refresh_chat_history(world, &owner);
+            }
+        }
         BEHAVIOR => {
             if world.has::<Hidden>(ui.behavior) {
                 if open_popup(world, ui.behavior) {
@@ -1684,7 +1732,7 @@ fn action(world: &mut World, id: u64) {
         }
         RUNTIME => {
             let m = world.resource::<Model>().unwrap();
-            if m.loading || m.chat.busy() || m.chat.uncertain {
+            if m.loading || m.creation_uncertain || m.chat.busy() || m.chat.uncertain {
                 return;
             }
             let session = world
@@ -1751,7 +1799,7 @@ fn action(world: &mut World, id: u64) {
             m.folder_refs.remove(&m.document);
         }
         SEND => {
-            if world.has::<Hidden>(ui.exchange.main) {
+            if world.has::<Hidden>(ui.exchange.main) || !chat_transport_available(world) {
                 return;
             }
             let session = world
@@ -1848,7 +1896,7 @@ fn composer_file_drops(world: &mut World) {
 }
 fn admit_composer_files(world: &mut World, files: Vec<std::path::PathBuf>) {
     let m = world.resource::<Model>().unwrap();
-    if m.loading || m.chat.uncertain {
+    if m.loading || m.chat.uncertain || m.creation_uncertain || !chat_transport_available(world) {
         world.resource_mut::<Model>().unwrap().chat.status =
             "Wait for the conversation to finish connecting, then drop the files again.".into();
         return;
@@ -1896,8 +1944,11 @@ fn open_pending_runtime_picker(world: &mut World) {
 // Runtime choice also needs a server session, but never implies sending a draft.
 // Reuse the initial route, editor and selected mode rather than opening a new tab.
 fn create_initial_conversation(world: &mut World, runtime_picker: bool) {
+    if !chat_transport_available(world) {
+        return;
+    }
     let m = world.resource_mut::<Model>().unwrap();
-    if m.loading || m.commands.is_none() || m.requested_session.is_some() {
+    if m.loading || m.creation_uncertain || m.commands.is_none() || m.requested_session.is_some() {
         return;
     }
     m.pending_runtime_picker = runtime_picker;
@@ -1942,11 +1993,8 @@ pub(crate) fn ask_about(
     reference: Option<medousa_types::TurnResourceReference>,
 ) -> bool {
     use crate::surfaces::SurfaceId;
-    if let Some(owner) = crate::workshops::binding(world, surface)
-        && !crate::workshops::navigate_binding(world, SurfaceId::Chat, &owner.authority)
-    {
-        return false;
-    }
+    let project_owner = crate::workshops::binding(world, surface).map(|b| b.authority);
+    let previous = conversations::current(world);
     crate::surfaces::select(world, SurfaceId::Chat);
     if crate::surfaces::active(world) != SurfaceId::Chat {
         return false;
@@ -1959,9 +2007,9 @@ pub(crate) fn ask_about(
                 .and_then(|d| d.get(m.document))
                 .is_some_and(|d| d.text().trim().is_empty())
     };
-    if !fresh(world) {
-        conversations::workspace_new(world);
-        if !fresh(world) {
+    if project_owner.is_some() || !fresh(world) {
+        conversations::open_on(world, None, project_owner);
+        if conversations::current(world) == previous || !fresh(world) {
             return false;
         }
     }
@@ -2008,12 +2056,30 @@ pub(crate) fn composer_draft(world: &World) -> (String, Vec<medousa_types::TurnR
         .and_then(|d| d.get(m.document))
         .map(|d| d.text().to_owned())
         .unwrap_or_default();
-    (text, m.folder_refs.get(&m.document).cloned().unwrap_or_default())
+    (
+        text,
+        m.folder_refs.get(&m.document).cloned().unwrap_or_default(),
+    )
 }
 
+fn chat_transport_available(world: &World) -> bool {
+    world.resource::<crate::workshops::Workshops>().is_none()
+        || crate::workshops::chat_available(world, &world.resource::<Model>().unwrap().owner)
+}
+fn draft_owner_editable(m: &Model) -> bool {
+    !m.loading
+        && !m.chat.busy()
+        && !m.chat.uncertain
+        && !m.creation_uncertain
+        && m.chat.session().is_none()
+        && m.requested_session.is_none()
+}
 fn send_native(world: &mut World) {
+    if !chat_transport_available(world) {
+        return;
+    }
     let m = world.resource::<Model>().unwrap();
-    if m.defaults_pending {
+    if m.defaults_pending || m.creation_uncertain {
         return;
     }
     if m.loading || m.chat.busy() || m.chat.uncertain {
@@ -2109,6 +2175,7 @@ pub(crate) fn workshop_unavailable(world: &mut World) {
 }
 /// Called only when an exact saved connection has advertised its authority.
 pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
+    conversations::reconnect(world, owner);
     if crate::workshops::owner(world, None).as_deref() != Some(owner) {
         return;
     }
@@ -2117,7 +2184,8 @@ pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
     let defaults_pending = crate::workshops::chat_defaults(world, owner).is_none();
     let chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, owner);
     let model = world.resource_mut::<Model>().unwrap();
-    if model.owner.is_empty() && model.chat.session().is_none() {
+    if model.owner.is_empty() && model.chat.session().is_none() && model.requested_session.is_none()
+    {
         model.owner = owner.into();
         model.commands = commands;
         model.models = models;
@@ -2144,12 +2212,22 @@ pub(crate) fn workshop_catalog(
     owner: &str,
     models: Vec<(String, String)>,
     modes: Vec<(String, String, bool)>,
+) {
+    conversations::catalog(world, owner, models, modes);
+}
+pub(crate) fn workshop_history(
+    world: &mut World,
     rows: Vec<(String, String)>,
     summaries: Vec<medousa_types::SessionHistorySummary>,
     cursor: Option<String>,
 ) {
-    conversations::catalog(world, owner, models, modes, rows, cursor);
+    let m = world.resource_mut::<Model>().unwrap();
+    m.sessions = rows;
+    m.session_cursor = cursor;
     chat_sidebar::receive(world, summaries, false);
+}
+pub(crate) fn chat_history_source(world: &World) -> Option<String> {
+    chat_sidebar::source(world).map(str::to_owned)
 }
 pub(crate) fn chat_list_visible(world: &World) -> bool {
     world.resource::<Model>().is_some_and(|m| m.sidebar_open)
@@ -2197,10 +2275,22 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             if revision != m.transcript_revision
                 || m.loading
                 || m.chat.busy()
-                || m.chat.uncertain
                 || m.chat.session() != Some(session.as_str())
             {
                 return;
+            }
+            // Unconfirmed live text stays until the workshop's history has
+            // moved past it: a message sent from another device settles it.
+            let superseded = m.chat.uncertain
+                && snapshot
+                    .as_ref()
+                    .is_some_and(|(_, turns, _)| sent_elsewhere(&m.chat, turns));
+            if m.chat.uncertain && !superseded {
+                m.idle_refresh_delay = std::time::Duration::from_secs(10);
+                return;
+            }
+            if superseded {
+                m.chat = Chat::default();
             }
             if let Some((authority, turns, active)) = snapshot {
                 let attach = active.clone();
@@ -2246,6 +2336,10 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         }
         Update::Collaboration { session, result } => {
             collaboration::receive(world, &session, result);
+        }
+        Update::ChatListFailed { .. } => {
+            world.resource_mut::<Model>().unwrap().chat.status =
+                "Chat history unavailable. Retry the connection.".into();
         }
         Update::SessionFamily(_) | Update::SidebarSnapshot { .. } => {} // Applied only on the owning workshop catalog route.
         Update::SessionsPage {
@@ -2315,6 +2409,23 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
                 budget_request_id: None,
                 requested_rounds: None,
             });
+            // Name an old placeholder-named chat the way the workshop names a
+            // new one: from its first message. Saved, so every device sees it.
+            if chat_sidebar::legacy_named(world, &session)
+                && let Some(title) = turns
+                    .iter()
+                    .find(|t| t["role"] == "user")
+                    .and_then(|t| t["content"].as_str())
+                    .and_then(crate::backend::short_title)
+            {
+                dispatch(
+                    world,
+                    Command::Rename {
+                        session: session.clone(),
+                        title,
+                    },
+                );
+            }
             let m = world.resource_mut::<Model>().unwrap();
             if let Err(e) = m.chat.hydrate(session, authority, turns, active) {
                 m.chat.fail(e);
@@ -2341,6 +2452,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             }
         }
         Update::SettledHistory(session, authority, turns, settled_turn, active) => {
+            // A sent message names a new chat and moves it to the top.
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            crate::workshops::refresh_list_soon(world, &owner);
             let m = world.resource_mut::<Model>().unwrap();
             // A delayed reconciliation must not settle a newer attached turn.
             let current = m.chat.snapshot().and_then(|s| s.active_turn_id.as_deref());
@@ -2365,6 +2479,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             m.loading = false;
         }
         Update::Admitted(turn, prompt) => {
+            // A sent message names a new chat and moves it to the top.
+            let owner = world.resource::<Model>().unwrap().owner.clone();
+            crate::workshops::refresh_list_soon(world, &owner);
             let m = world.resource_mut::<Model>().unwrap();
             if let Err(e) = m.chat.admitted(turn, prompt) {
                 m.chat.fail(e);
@@ -2455,6 +2572,16 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         }
         Update::Failure(message) => {
             let m = world.resource_mut::<Model>().unwrap();
+            if m.loading
+                && m.chat.session().is_none()
+                && m.requested_session.is_none()
+                && !m.owner.is_empty()
+            {
+                // The SDK error does not establish that creation was rejected:
+                // mode setup or history can fail after the session exists. A
+                // local channel rejection is handled in dispatch, not here.
+                m.creation_uncertain = true;
+            }
             m.chat.fail(message);
             m.loading = false;
             m.pending_draft = None;
@@ -2559,6 +2686,7 @@ fn sync(world: &mut World) {
     }
     // Borrow presentation data, temporarily moving only the core adapter. RNDR
     // World deliberately has no resource removal API. No parallel state owner.
+    let workshop_available = chat_transport_available(world);
     let (chat, loading, models, selected, sessions, modes, mode, depth, document, connected) = {
         let m = world.resource_mut::<Model>().unwrap();
         (
@@ -2617,12 +2745,42 @@ fn sync(world: &mut World) {
                 .collect::<Vec<_>>()
                 .join(", ")
         });
-    world.get_mut::<Label>(ui.status).unwrap().text =
-        if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
-            format!("{} · Attached: {refs}", m.chat.status)
+    let owner = world.resource::<Model>().unwrap().owner.clone();
+    let owner_label = crate::workshops::source_label(world, &owner);
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let creation_uncertain = world.resource::<Model>().unwrap().creation_uncertain;
+    let status = if creation_uncertain {
+        let first_step = if workshop_available {
+            "Refresh history"
         } else {
-            m.chat.status.clone()
+            "Reconnect, then refresh history"
         };
+        let find_owner = if crate::workshops::chat_source_count(world) > 1 {
+            format!("Select {owner_label} in the sidebar and clear any search.")
+        } else {
+            "Check the sidebar and clear any search.".into()
+        };
+        format!(
+            "Couldn’t confirm creation on {owner_label}. {first_step}. {find_owner} Inspect or copy your draft below; it won’t be sent automatically."
+        )
+    } else if is_chat && !workshop_available && !owner.is_empty() {
+        format!("{owner_label} unavailable · sending paused")
+    } else if is_chat && !workshop_available && crate::workshops::chat_source_count(world) > 1 {
+        "Select a chat destination to send".into()
+    } else {
+        m.chat.status.clone()
+    };
+    let status_label = world.get_mut::<Label>(ui.status).unwrap();
+    status_label.overflow = if creation_uncertain {
+        TextOverflow::Wrap
+    } else {
+        TextOverflow::Ellipsis
+    };
+    status_label.text = if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
+        format!("{status} · Attached: {refs}")
+    } else {
+        status
+    };
     // A healthy connection needs no standing announcement; problems and
     // transient outcomes still appear in the footer.
     let has_folder_refs = world
@@ -2640,7 +2798,8 @@ fn sync(world: &mut World) {
             !m.loading && !m.chat.busy(),
         );
     }
-    if m.chat.status == "Connected" && !has_folder_refs {
+    if !creation_uncertain && m.chat.status == "Connected" && workshop_available && !has_folder_refs
+    {
         world.insert(ui.status, Hidden);
     } else {
         world.remove::<Hidden>(ui.status);
@@ -2748,6 +2907,8 @@ fn sync(world: &mut World) {
         .get(m.document)
         .unwrap();
     let send_enabled = available
+        && workshop_available
+        && !world.resource::<Model>().unwrap().creation_uncertain
         && !m.chat.uncertain
         && m.connected
         && (external || m.selected.is_some())
@@ -2834,15 +2995,48 @@ fn sync(world: &mut World) {
     } else {
         world.insert(stop.root, Hidden);
     }
+    let is_chat = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat;
+    let multi = crate::workshops::chat_source_count(world) > 1;
+    let chosen_label = if owner.is_empty() {
+        "Choose workshop"
+    } else {
+        &owner_label
+    };
+    let editable = multi
+        && m.chat.session().is_none()
+        && draft_owner_editable(world.resource::<Model>().unwrap());
+    let show_owner = is_chat && (multi || (m.chat.session().is_some() && !owner.is_empty()));
+    chat_context::show_owner(world, ui.context_line, chosen_label, editable, show_owner);
+    let retry = button(
+        world,
+        ui.footer,
+        CHAT_OWNER_RETRY,
+        if creation_uncertain && workshop_available {
+            "Refresh owner history"
+        } else {
+            "Retry workshop"
+        },
+        true,
+    );
+    if is_chat && (creation_uncertain || !workshop_available) && !owner.is_empty() {
+        world.remove::<Hidden>(retry.root);
+    } else {
+        world.insert(retry.root, Hidden);
+    }
     let selected_session = m.chat.session();
+    let can_page = if world.resource::<crate::workshops::Workshops>().is_some() {
+        crate::workshops::can_page(world, chat_sidebar::source(world))
+    } else {
+        world.resource::<Model>().unwrap().session_cursor.is_some()
+    };
     let more = button(
         world,
         world.get::<Parent>(ui.sessions).unwrap().entity,
         MORE,
         "Load more chats",
-        world.resource::<Model>().unwrap().session_cursor.is_some(),
+        can_page,
     );
-    if world.resource::<Model>().unwrap().session_cursor.is_some() {
+    if can_page {
         world.remove::<Hidden>(more.root);
     } else {
         world.insert(more.root, Hidden);
@@ -2987,8 +3181,72 @@ mod tests {
         m.idle_refresh_pending = false;
         m.idle_refresh = std::time::Instant::now() - std::time::Duration::from_secs(3);
         m.chat.fail("retained fatal prose".into());
+        // Still polls, so a reply sent from another device can arrive.
         refresh_idle_chat(app.world_mut());
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(rx.try_recv().unwrap().command, Command::Refresh(..)));
+    }
+
+    #[test]
+    fn opening_a_chat_named_today_names_it_from_its_first_message() {
+        let (mut app, mut rx) = idle_fixture();
+        while rx.try_recv().is_ok() {}
+        let summary = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "display_name": "Today", "preview": "**Done.** Anything else?",
+            "turns": 2, "verification_runs": 0, "last_timestamp": "2026-11-07T00:00:01Z"
+        }))
+        .unwrap();
+        chat_sidebar::receive(app.world_mut(), vec![summary], false);
+        let generation = app.world().resource::<Model>().unwrap().generation;
+        let user = serde_json::json!({
+            "entry_id": "u1", "entry_seq": 1, "role": "user",
+            "content": "## Fix the **login** redirect after sign-in\nDetails follow",
+            "timestamp": "2026-11-07T00:00:01Z",
+            "caused_by": {"authority_id":"a", "session_id":"s", "execution_id":"t1"},
+            "content_digest": "sha256:u1", "tool_names": []
+        });
+        apply_current_reply(app.world_mut(), Reply {
+            generation,
+            update: Update::History("s".into(), "a".into(), vec![user], None),
+        });
+        let renamed = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|r| match r.command {
+            Command::Rename { session, title } => Some((session, title)),
+            _ => None,
+        });
+        assert_eq!(
+            renamed,
+            Some(("s".into(), "Fix the login redirect after sign-in".into()))
+        );
+    }
+
+    #[test]
+    fn uncertain_text_stays_until_another_device_continues_the_chat() {
+        let (mut app, _rx) = idle_fixture();
+        let generation = app.world().resource::<Model>().unwrap().generation;
+        let entry = |seq: u64, role: &str, content: &str| serde_json::json!({
+            "entry_id": format!("entry-{seq}"), "entry_seq": seq, "role": role,
+            "content": content, "timestamp": "2026-11-07T00:00:01Z",
+            "caused_by": {"authority_id":"a", "session_id":"s", "execution_id": format!("t{seq}")},
+            "content_digest": format!("sha256:{seq}"), "tool_names": []
+        });
+        let idle = |app: &mut App, turns: Vec<serde_json::Value>| {
+            let revision = app.world().resource::<Model>().unwrap().transcript_revision;
+            apply_current_reply(app.world_mut(), Reply { generation, update: Update::IdleHistory {
+                session: "s".into(), revision, snapshot: Some(("a".into(), turns, None)),
+            }});
+        };
+        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
+        app.world_mut().resource_mut::<Model>().unwrap().chat.fail("retained live prose".into());
+        // The same history doesn't replace unconfirmed text.
+        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
+        assert!(app.world().resource::<Model>().unwrap().chat.uncertain);
+        // A message sent from the phone does.
+        idle(&mut app, vec![
+            entry(1, "user", "first"), entry(2, "assistant", "first reply"),
+            entry(3, "user", "from my phone"), entry(4, "assistant", "phone reply"),
+        ]);
+        let chat = &app.world().resource::<Model>().unwrap().chat;
+        assert!(!chat.uncertain);
+        assert!(chat.snapshot().unwrap().items.iter().any(|i| i.content == "phone reply"));
     }
 
     #[test]
@@ -4342,6 +4600,19 @@ pub(crate) fn remember_bot_session(world: &mut World, session: String) {
 }
 pub(crate) fn is_known_bot_session(world: &World, session: &str) -> bool {
     conversations::known_bot_session(world, session)
+}
+/// Open a conversation by its qualified key, loading it if need be.
+pub(crate) fn open_chat(world: &mut World, session: String) {
+    conversations::open(world, Some(session));
+}
+/// Whether the person has this conversation in front of them.
+pub(crate) fn chat_on_screen(world: &World, session: &str) -> bool {
+    matches!(
+        crate::surfaces::effective(world),
+        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots
+    ) && world
+        .resource::<Model>()
+        .is_some_and(|m| m.chat.session() == Some(session))
 }
 pub(crate) fn activate_normal_chat(world: &mut World) {
     conversations::activate_normal(world);

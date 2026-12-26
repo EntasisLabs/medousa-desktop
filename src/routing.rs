@@ -54,7 +54,7 @@ pub fn checked_wire(authority: &str, handle: &str) -> Result<String, String> {
         Some(key) if key.authority == authority => Ok(key.session),
         Some(_) => Err("Conversation belongs to a different workshop".into()),
         None if authority.is_empty() => Ok(handle.into()),
-        None => Err("Conversation has no owning workshop".into()),
+        None => Err("This conversation has no workshop".into()),
     }
 }
 

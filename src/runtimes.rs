@@ -774,6 +774,27 @@ fn apply_conversations(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn complete_fixture_refreshes(world: &mut World) {
+    for command in drain_commands(world) {
+        assert!(matches!(
+            command.operation,
+            Operation::Refresh | Operation::RefreshConversations
+        ));
+        apply(
+            world,
+            RuntimeUpdate {
+                command,
+                result: Ok(Payload::Catalog {
+                    runtimes: Ok(vec![]),
+                    conversations: Ok(vec![]),
+                }),
+                may_have_mutated: false,
+            },
+        );
+    }
+}
+
 pub fn apply(world: &mut World, update: RuntimeUpdate) {
     let reopen = world.resource::<Runtimes>().and_then(|state| {
         let menu = state.menu.as_ref()?;

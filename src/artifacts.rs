@@ -1,6 +1,11 @@
 //! Workshop-owned HTML library. Only metadata lives in this retained surface;
 //! guest HTML goes through the isolated preview and bounded fetch contract.
-use crate::{menus::Menu, native_style as visual, surfaces::SurfaceId};
+use crate::{
+    menus::Menu,
+    native_style as visual, sidebar_sources as sidebar,
+    surfaces::SurfaceId,
+    workshops::{self, BrowseSource},
+};
 use medousa_sdk::MedousaClient;
 use medousa_types::{ArtifactListUiResponse, ArtifactSummary};
 use rndr_core::*;
@@ -22,7 +27,52 @@ fn next() -> u64 {
 #[derive(Clone, Debug)]
 pub struct Command {
     serial: u64,
+    owner: String,
+    route: u64,
     kind: Kind,
+}
+impl Command {
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub(crate) fn route(&self) -> u64 {
+        self.route
+    }
+}
+#[derive(Clone)]
+struct OwnedArtifact {
+    owner: String,
+    summary: ArtifactSummary,
+}
+impl OwnedArtifact {
+    fn session(&self) -> String {
+        crate::routing::qualify(&self.owner, &self.summary.session_id)
+    }
+    fn key(&self) -> (String, String) {
+        (self.session(), self.summary.artifact_id.clone())
+    }
+    fn action(&self) -> Action {
+        let (session, id) = self.key();
+        Action::Select(session, id)
+    }
+}
+#[derive(Clone, Default)]
+struct Library {
+    route: Option<u64>,
+    loading: Option<u64>,
+    searching: Option<u64>,
+    search_error: Option<(String, String)>,
+    // Search never replaces the ordinary recent snapshot.
+    recent: Vec<ArtifactSummary>,
+    recent_serial: u64,
+    results: Option<SearchSnapshot>,
+    error: Option<String>,
+}
+#[derive(Clone)]
+struct SearchSnapshot {
+    query: String,
+    serial: u64,
+    rows: Vec<ArtifactSummary>,
 }
 #[derive(Clone, Debug)]
 enum Kind {
@@ -40,8 +90,9 @@ enum Response {
 #[derive(Clone)]
 enum Action {
     Refresh,
+    Scope,
+    Warning,
     Search,
-    Clear,
     Select(String, String),
     Preview,
     Source,
@@ -61,18 +112,18 @@ struct State {
     list: Entity,
     detail: Entity,
     viewport: Option<Entity>,
-    status: Entity,
+    header: Entity,
+    scope: Option<String>,
+    sources: Vec<BrowseSource>,
+    titles: HashMap<String, String>,
     search: Entity,
     narrow: bool,
-    connected: bool,
-    rows: Vec<ArtifactSummary>,
-    selected: Option<(String, String)>,
+    libraries: HashMap<String, Library>,
+    selected: Option<OwnedArtifact>,
     query: String,
-    server_query: String,
     started: bool,
-    loading: Option<u64>,
-    exporting: Option<u64>,
-    error: Option<String>,
+    exporting: Option<Command>,
+    preview_route: Option<u64>,
     notice: String,
     dirty: bool,
     actions: HashMap<u64, Action>,
@@ -157,7 +208,7 @@ pub fn mount(w: &mut World, root: Entity) {
         Layout {
             width: Size::Px(288.),
             height: Size::Fill,
-            gap: 12.,
+            gap: 6.,
             ..Layout::column()
         },
     );
@@ -167,58 +218,18 @@ pub fn mount(w: &mut World, root: Entity) {
         sidebar,
         Layout {
             width: Size::Fill,
-            height: Size::Px(40.),
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
-    let refresh_id = next();
-    visual::icon_action(
-        w,
-        header,
-        refresh_id,
-        Icon::RefreshCw,
-        "Refresh artifacts",
-        true,
-    );
-    let search = w.spawn((
-        Layout {
-            width: Size::Fill,
             height: Size::Px(36.),
+            gap: 2.,
             ..Layout::row()
         },
-        Label::new(""),
-        Focusable,
-        TextField,
-        Placeholder::new("Search artifacts…"),
-        Semantics {
-            name: Some("Search workshop artifacts; Enter to search all".into()),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, search, sidebar);
-    visual::plane(w, search, visual::canvas());
-    w.insert(search, visual::SemanticBorder(visual::stroke()));
-    w.insert(search, Radius(visual::CONTROL_RADIUS));
-    w.insert(
-        search,
-        LabelBox {
-            inset_x: 10.,
-            inset_y: 8.,
-            min_height: 36.,
-        },
     );
-    let search_actions = panel(
+    let search = sidebar::search_field(
         w,
         sidebar,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(32.),
-            gap: 4.,
-            ..Layout::row()
-        },
+        "Search artifacts…",
+        "Search artifacts; Enter to include older saved artifacts",
     );
-    let count = caption(w, sidebar, "HTML · All conversations", Typography::Overline);
+    w.insert(search, Hidden);
     let list = column(w, sidebar, true);
     w.insert(list, Scroll::default());
     let main = column(w, root, true);
@@ -238,37 +249,27 @@ pub fn mount(w: &mut World, root: Entity) {
     );
     w.get_mut::<Layout>(detail).unwrap().gap = 8.;
 
-    let mut s = State {
+    let s = State {
         list,
         detail,
         viewport: None,
-        status: count,
+        header,
+        scope: None,
+        sources: vec![],
+        titles: HashMap::new(),
         search,
         narrow: false,
-        connected: true,
-        rows: vec![],
+        libraries: HashMap::new(),
         selected: None,
         query: String::new(),
-        server_query: String::new(),
         started: false,
-        loading: None,
         exporting: None,
-        error: None,
+        preview_route: None,
         notice: String::new(),
         dirty: true,
         actions: HashMap::new(),
         commands: vec![],
     };
-    s.actions.insert(refresh_id, Action::Refresh);
-    button(
-        w,
-        &mut s,
-        search_actions,
-        "Search workshop",
-        Action::Search,
-        true,
-    );
-    button(w, &mut s, search_actions, "Clear", Action::Clear, true);
     w.insert_resource(s);
 }
 pub fn composing(w: &World) -> bool {
@@ -281,26 +282,105 @@ pub fn composing(w: &World) -> bool {
                     .is_some_and(|i| !i.ime_preedit.is_empty() || !i.ime_commit.is_empty()))
     })
 }
-pub fn can_rebind(w: &World) -> bool {
-    !composing(w) && w.resource::<State>().is_none_or(|s| s.exporting.is_none())
-}
-fn request(s: &mut State) {
+fn queue(s: &mut State, owner: String, query: String) {
+    let lib = s.libraries.entry(owner.clone()).or_default();
+    let Some(route) = lib.route else { return };
     let serial = next();
-    s.loading = Some(serial);
-    s.started = true;
-    s.error = None;
-    s.server_query = s.query.trim().into();
+    if query.is_empty() {
+        lib.loading = Some(serial);
+    } else {
+        lib.searching = Some(serial);
+    }
     s.commands.push(Command {
         serial,
-        kind: Kind::List(s.server_query.clone()),
+        owner,
+        route,
+        kind: Kind::List(query),
     });
     s.dirty = true;
 }
-pub fn activate(w: &mut World) {
-    if let Some(s) = w.resource_mut::<State>()
-        && !s.started
+fn update_sources(w: &mut World) {
+    let sources = workshops::browse_sources(w);
+    let search = w.resource::<State>().unwrap().search;
+    let query = w
+        .get::<Label>(search)
+        .map(|field| field.text.clone())
+        .unwrap_or_default();
+    let s = w.resource_mut::<State>().unwrap();
+    if s.query != query {
+        s.query = query;
+        s.dirty = true;
+    }
+    if s.sources == sources {
+        return;
+    }
+    // Scope follows saved authority membership, not label or connectivity.
+    // The open artifact has its own owner and must not follow browse scope.
+    let scope_lost = s.scope.as_ref().is_some_and(|owner| {
+        !sources
+            .iter()
+            .any(|source| source.owner.as_ref() == Some(owner))
+    });
+    if scope_lost {
+        s.scope = None;
+    }
+    let query = s.query.trim().to_owned();
+    s.libraries.retain(|owner, _| {
+        sources
+            .iter()
+            .any(|source| source.owner.as_ref() == Some(owner))
+    });
+    for source in &sources {
+        let Some(owner) = &source.owner else { continue };
+        let lib = s.libraries.entry(owner.clone()).or_default();
+        if lib.route != source.route {
+            lib.route = source.route;
+            // Fence replies from a retired connection.
+            lib.loading = None;
+            lib.searching = None;
+            if s.started && source.route.is_some() {
+                queue(s, owner.clone(), String::new());
+                if !scope_lost
+                    && !query.is_empty()
+                    && sidebar::scope_contains(s.scope.as_deref(), source)
+                {
+                    queue(s, owner.clone(), query.clone());
+                }
+            }
+        }
+    }
+    if let Some(export) = &s.exporting
+        && !sources.iter().any(|source| {
+            source.owner.as_ref() == Some(&export.owner)
+                && (source.route == Some(export.route) || source.route.is_none())
+        })
     {
-        request(s);
+        s.exporting = None;
+        s.notice = "The workshop connection changed. Check whether the copy was saved.".into();
+    }
+    s.sources = sources;
+    if scope_lost && s.started && !query.is_empty() {
+        request(s, &query);
+    }
+    s.dirty = true;
+}
+fn request(s: &mut State, query: &str) {
+    let owners: Vec<_> = s
+        .sources
+        .iter()
+        .filter(|source| sidebar::scope_contains(s.scope.as_deref(), source))
+        .filter_map(|source| source.owner.clone())
+        .collect();
+    for owner in owners {
+        queue(s, owner, query.into());
+    }
+}
+pub fn activate(w: &mut World) {
+    update_sources(w);
+    let s = w.resource_mut::<State>().unwrap();
+    if !s.started {
+        s.started = true;
+        request(s, "");
     }
 }
 pub fn take_commands(w: &mut World) -> Vec<Command> {
@@ -308,18 +388,118 @@ pub fn take_commands(w: &mut World) -> Vec<Command> {
         .map(|s| std::mem::take(&mut s.commands))
         .unwrap_or_default()
 }
-fn selected(s: &State) -> Option<&ArtifactSummary> {
-    s.rows.iter().find(|r| {
-        s.selected
-            .as_ref()
-            .is_some_and(|k| k.0 == r.session_id && k.1 == r.artifact_id)
-    })
+fn set_scope(w: &mut World, owner: Option<String>) {
+    update_sources(w);
+    let s = w.resource_mut::<State>().unwrap();
+    // A menu opened before an inventory change can still offer a removed source.
+    if owner.as_ref().is_some_and(|owner| {
+        !s.sources
+            .iter()
+            .any(|source| source.owner.as_ref() == Some(owner))
+    }) {
+        return;
+    }
+    s.scope = owner;
+    let q = s.query.trim().to_owned();
+    if !q.is_empty() {
+        request(s, &q);
+    }
+    s.dirty = true;
 }
-fn session(w: &World, raw: &str) -> String {
-    let owner = crate::workshops::binding(w, SurfaceId::Artifacts)
-        .map(|b| b.authority)
-        .unwrap_or_default();
-    crate::routing::qualify(&owner, raw)
+fn missing(s: &State) -> Vec<String> {
+    s.sources
+        .iter()
+        .filter(|source| sidebar::scope_contains(s.scope.as_deref(), source))
+        .filter_map(|source| {
+            if source.route.is_none() {
+                return Some(format!(
+                    "{} · {}",
+                    source.label,
+                    if source.connecting {
+                        "Connecting…"
+                    } else {
+                        "Offline"
+                    }
+                ));
+            }
+            let lib = s.libraries.get(source.owner.as_ref()?)?;
+            let search = lib
+                .search_error
+                .as_ref()
+                .filter(|(q, _)| q == s.query.trim());
+            let (error, pending) = if let Some(error) = &lib.error {
+                (error, lib.loading.is_some())
+            } else {
+                (&search?.1, lib.searching.is_some())
+            };
+            Some(format!(
+                "{} · {}",
+                source.label,
+                if pending { "Retrying…" } else { error }
+            ))
+        })
+        .collect()
+}
+fn retry(w: &mut World) {
+    refresh(w, true);
+}
+fn refresh_all(w: &mut World) {
+    refresh(w, false);
+}
+fn refresh(w: &mut World, failed_only: bool) {
+    update_sources(w);
+    let s = w.resource_mut::<State>().unwrap();
+    let scope = s.scope.clone();
+    if failed_only {
+        // Each failed source retries the actual failed request, not the current filter text.
+        let failed: Vec<_> = s
+            .sources
+            .iter()
+            .filter(|source| sidebar::scope_contains(scope.as_deref(), source))
+            .filter_map(|source| source.owner.as_ref())
+            .flat_map(|owner| {
+                let lib = &s.libraries[owner];
+                let recent = (lib.loading.is_none() && lib.error.is_some())
+                    .then(|| (owner.clone(), String::new()));
+                let search = lib
+                    .search_error
+                    .as_ref()
+                    .filter(|(q, _)| q == s.query.trim() && lib.searching.is_none())
+                    .map(|(q, _)| (owner.clone(), q.clone()));
+                recent.into_iter().chain(search)
+            })
+            .collect();
+        for (owner, query) in failed {
+            queue(s, owner, query);
+        }
+    } else {
+        request(s, "");
+        let query = s.query.trim().to_owned();
+        if !query.is_empty() {
+            request(s, &query);
+        }
+    }
+    workshops::retry_browse_connections(w, scope.as_deref());
+}
+fn at(w: &World, action: &Action) -> Option<Entity> {
+    w.query::<ActionTarget>()
+        .iter()
+        .find(|(_, a)| same_action(&a.0, action))
+        .map(|(e, _)| *e)
+}
+fn toggle_search(w: &mut World) {
+    let search = w.resource::<State>().unwrap().search;
+    if w.has::<Hidden>(search) {
+        w.remove::<Hidden>(search);
+        request_focus(w, search);
+    } else if !composing(w) {
+        replace_field_text(w, search, "");
+        w.insert(search, Hidden);
+        if let Some(button) = at(w, &Action::Search) {
+            request_focus(w, button);
+        }
+    }
+    w.resource_mut::<State>().unwrap().dirty = true;
 }
 pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     let HostIntent::Command(id) = intent else {
@@ -332,29 +512,33 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     else {
         return false;
     };
-    let row = w.resource::<State>().and_then(selected).cloned();
+    let s = w.resource::<State>().unwrap();
+    let row = s.selected.clone();
     match a {
-        Action::Refresh | Action::Search => {
-            if composing(w) {
-                return true;
+        Action::Scope => {
+            if let Some(anchor) = at(w, &a) {
+                let menu = sidebar::scope_menu(&s.sources, s.scope.as_deref(), set_scope)
+                    .separator()
+                    .item("Refresh artifacts", refresh_all);
+                crate::menus::open_below(w, anchor, menu);
             }
-            let search = w.resource::<State>().unwrap().search;
-            let query = w.get::<Label>(search).unwrap().text.clone();
-            let s = w.resource_mut::<State>().unwrap();
-            s.query = query;
-            request(s);
         }
-        Action::Clear => {
-            let search = w.resource::<State>().unwrap().search;
-            if composing(w) {
-                return true;
+        Action::Warning => {
+            if let Some(anchor) = at(w, &a) {
+                let menu = sidebar::warning_menu(&missing(s), retry);
+                crate::menus::open_below(w, anchor, menu);
             }
-            replace_field_text(w, search, "");
-            let s = w.resource_mut::<State>().unwrap();
-            s.query.clear();
-            request(s);
         }
-        Action::Select(sid, id) => select(w, sid, id),
+        Action::Refresh => refresh_all(w),
+        Action::Search => toggle_search(w),
+        Action::Select(sid, id) => {
+            if let Some(row) = visible_rows(s)
+                .into_iter()
+                .find(|r| r.key() == (sid.clone(), id.clone()))
+            {
+                select(w, row);
+            }
+        }
         Action::Preview => {
             crate::artifact_preview::close_inline(w);
             w.resource_mut::<State>().unwrap().dirty = true;
@@ -372,47 +556,118 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     }
     true
 }
-fn select(w: &mut World, session: String, artifact: String) {
+fn select(w: &mut World, row: OwnedArtifact) {
     let s = w.resource_mut::<State>().unwrap();
-    s.selected = Some((session, artifact));
+    s.selected = Some(row);
     s.notice.clear();
     s.dirty = true;
 }
-fn open_source(w: &mut World, row: &ArtifactSummary) {
-    let sid = session(w, &row.session_id);
-    crate::ui::open_conversation(w, sid);
+fn open_source(w: &mut World, row: &OwnedArtifact) {
+    crate::ui::open_conversation(w, row.session());
 }
-fn save_copy(w: &mut World, row: ArtifactSummary) {
+fn route(s: &State, row: &OwnedArtifact) -> Option<u64> {
+    s.libraries.get(&row.owner)?.route
+}
+fn save_copy(w: &mut World, row: OwnedArtifact) {
     let s = w.resource_mut::<State>().unwrap();
-    if s.exporting.is_none() {
-        let serial = next();
-        s.exporting = Some(serial);
+    if s.exporting.is_none()
+        && let Some(route) = route(s, &row)
+    {
+        let command = Command {
+            serial: next(),
+            owner: row.owner,
+            route,
+            kind: Kind::Export(row.summary),
+        };
         s.notice = "Preparing HTML for Save As…".into();
-        s.commands.push(Command {
-            serial,
-            kind: Kind::Export(row),
-        });
+        s.exporting = Some(command.clone());
+        s.commands.push(command);
         s.dirty = true;
     }
 }
-fn attach_menu(w: &mut World, e: Entity, row: &ArtifactSummary) {
+fn attach_menu(w: &mut World, e: Entity, row: &OwnedArtifact) {
     let row = row.clone();
     crate::menus::attach(w, e, move |w| {
         let s = w.resource::<State>().unwrap();
+        let enabled = route(s, &row).is_some() && s.exporting.is_none();
         let (open, source, copy) = (row.clone(), row.clone(), row.clone());
         Menu::default()
-            .item("Open", move |w| {
-                select(w, open.session_id, open.artifact_id)
-            })
-            .item("Open chat", move |w| open_source(w, &source))
+            .item("Open", move |w| select(w, open))
+            .item("Open source chat", move |w| open_source(w, &source))
             .separator()
-            .item("Export HTML…", move |w| save_copy(w, copy))
-            .enabled(s.connected && s.exporting.is_none())
+            .item("Save a copy…", move |w| save_copy(w, copy))
+            .enabled(enabled)
     });
 }
-fn matches(row: &ArtifactSummary, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    row.label.to_lowercase().contains(&q) || row.artifact_id.to_lowercase().contains(&q)
+fn context(s: &State, row: &OwnedArtifact) -> String {
+    let title = s
+        .titles
+        .get(&row.session())
+        .filter(|t| !t.trim().is_empty());
+    let workshop = s
+        .sources
+        .iter()
+        .find(|source| source.owner.as_ref() == Some(&row.owner))
+        .map(|source| source.label.as_str())
+        .unwrap_or(&row.owner);
+    match title {
+        Some(title) if !workshop.is_empty() => format!("{title} · {workshop}"),
+        Some(title) => title.clone(),
+        None => workshop.into(),
+    }
+}
+fn visible_rows(s: &State) -> Vec<OwnedArtifact> {
+    let query = s.query.trim().to_lowercase();
+    let mut visible = vec![];
+    for source in s
+        .sources
+        .iter()
+        .filter(|source| sidebar::scope_contains(s.scope.as_deref(), source))
+    {
+        let Some(owner) = &source.owner else { continue };
+        let Some(lib) = s.libraries.get(owner) else {
+            continue;
+        };
+        let results = lib
+            .results
+            .as_ref()
+            .filter(|result| result.query.to_lowercase() == query);
+        let mut snapshots = [
+            &lib.recent[..],
+            results.map_or(&[], |result| &result.rows[..]),
+        ];
+        // Prefer the newer requested snapshot for duplicate metadata, regardless
+        // of reply order. A cached snapshot can still supply non-overlapping rows.
+        if results.is_some_and(|result| result.serial > lib.recent_serial) {
+            snapshots.swap(0, 1);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for row in snapshots.into_iter().flatten() {
+            if !seen.insert((&row.session_id, &row.artifact_id)) {
+                continue;
+            }
+            let r = OwnedArtifact {
+                owner: owner.clone(),
+                summary: row.clone(),
+            };
+            if query.is_empty()
+                || title(row).to_lowercase().contains(&query)
+                || row.artifact_id.to_lowercase().contains(&query)
+                || context(s, &r).to_lowercase().contains(&query)
+            {
+                visible.push(r);
+            }
+        }
+    }
+    visible.sort_by(|a, b| {
+        b.summary
+            .stored_at_utc
+            .cmp(&a.summary.stored_at_utc)
+            .then_with(|| a.owner.cmp(&b.owner))
+            .then_with(|| a.summary.session_id.cmp(&b.summary.session_id))
+            .then_with(|| a.summary.artifact_id.cmp(&b.summary.artifact_id))
+    });
+    visible
 }
 fn size(bytes: usize) -> String {
     if bytes < 1024 {
@@ -422,51 +677,63 @@ fn size(bytes: usize) -> String {
     }
 }
 pub fn sync(w: &mut World) {
-    let Some(s) = w.resource::<State>() else {
+    if !w.has_resource::<State>() {
         return;
+    }
+    update_sources(w);
+    let active = crate::surfaces::active(w) == SurfaceId::Artifacts;
+    let titles = if active {
+        Some(workshops::browse_chat_titles(w))
+    } else {
+        None
     };
+    let s = w.resource::<State>().unwrap();
     let search = s.search;
-    let query = w
-        .get::<Label>(search)
-        .map(|p| p.text.clone())
-        .unwrap_or_default();
-    let submitted = crate::surfaces::active(w) == SurfaceId::Artifacts
-        && events::<Submitted>(w).iter().any(|s| s.entity == search);
+    let submitted =
+        active && !composing(w) && events::<Submitted>(w).iter().any(|s| s.entity == search);
     let narrow = w.get::<Rect>(s.detail).is_some_and(|r| r.w < 540.);
-    let connected = w
-        .resource::<crate::workshops::Workshops>()
-        .is_none_or(|ws| {
-            ws.bindings
-                .get(&SurfaceId::Artifacts)
-                .is_some_and(|b| ws.auxiliaries.contains_key(&b.authority))
-        });
     let s = w.resource_mut::<State>().unwrap();
-    if s.connected != connected {
-        s.connected = connected;
-        s.dirty = true;
-    }
-    if s.narrow != narrow {
+    if s.narrow != narrow || titles.as_ref().is_some_and(|t| t != &s.titles) {
         s.narrow = narrow;
-        s.dirty = true;
-    }
-    if query != s.query {
-        s.query = query;
+        if let Some(titles) = titles {
+            s.titles = titles;
+        }
         s.dirty = true;
     }
     if submitted {
-        request(s);
+        let q = s.query.trim().to_owned();
+        request(s, &q);
     }
     let s = w.resource::<State>().unwrap();
-    if crate::surfaces::active(w) == SurfaceId::Artifacts && s.connected {
-        if let (Some(viewport), Some(row)) = (s.viewport, selected(s).cloned()) {
-            let sid = session(w, &row.session_id);
-            crate::artifact_preview::inline(w, viewport, &sid, &row.artifact_id, &row.label);
-        }
-    } else {
+    let preview_route = s
+        .selected
+        .as_ref()
+        .and_then(|row| route(s, row))
+        .filter(|_| active);
+    if preview_route != s.preview_route {
+        crate::artifact_preview::close_inline(w);
+        w.resource_mut::<State>().unwrap().preview_route = preview_route;
+    }
+    if !active {
         crate::artifact_preview::close_inline(w);
     }
+    // A toolbar retry clears the guest and marks the document dirty. Let the
+    // normal rebuild remount it; do not issue requests against a stale card.
+
     let s = w.resource::<State>().unwrap();
     if !s.dirty || !w.entities_with::<Modal>().is_empty() || crate::menus::is_open(w) {
+        if let (Some(viewport), Some(row), Some(_)) =
+            (s.viewport, s.selected.clone(), preview_route)
+            && !s.dirty
+        {
+            crate::artifact_preview::inline(
+                w,
+                viewport,
+                &row.session(),
+                &row.summary.artifact_id,
+                title(&row.summary),
+            );
+        }
         return;
     }
     let mut s = w.resource::<State>().unwrap().clone();
@@ -491,128 +758,114 @@ pub fn sync(w: &mut World) {
             despawn(w, child);
         }
     }
-    for root in [s.list, s.detail] {
+    for root in [s.header, s.list, s.detail] {
         for c in children_of(w, root) {
             despawn(w, c);
         }
     }
-    s.actions
-        .retain(|_, a| matches!(a, Action::Refresh | Action::Search | Action::Clear));
-    let visible = s
-        .rows
-        .iter()
-        .filter(|r| matches(r, &s.query))
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(label) = w.get_mut::<Label>(s.status) {
-        label.text = if s.error.is_some() && s.rows.is_empty() {
-            "Library unavailable".into()
-        } else if !s.connected {
-            "Workshop offline".into()
-        } else if s.loading.is_some() {
-            "Updating artifacts…".into()
-        } else {
-            format!("{} HTML artifacts · recent first", visible.len())
-        };
-    }
+    s.actions.clear();
     let list = s.list;
-    w.get_mut::<Layout>(list).unwrap().gap = 4.;
-    if let Some(error) = &s.error {
-        caption(w, list, "Couldn’t update the library", Typography::Emphasis);
-        paragraph(w, list, error, Typography::Secondary);
-        button(w, &mut s, list, "Try again", Action::Refresh, true);
+    let header = s.header;
+    let scope = s.scope.as_ref().and_then(|owner| {
+        s.sources
+            .iter()
+            .find(|source| source.owner.as_ref() == Some(owner))
+    });
+    let label = scope.map_or("All workshops", |source| source.label.as_str());
+    let id = next();
+    let scope_button = sidebar::scope_button(w, header, id, label);
+    w.insert(scope_button, ActionTarget(Action::Scope));
+    s.actions.insert(id, Action::Scope);
+    panel(
+        w,
+        header,
+        Layout {
+            width: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    let search_label = if w.has::<Hidden>(s.search) {
+        "Search artifacts"
+    } else {
+        "Close artifact search"
+    };
+    icon_button(
+        w,
+        &mut s,
+        header,
+        Icon::Search,
+        search_label,
+        Action::Search,
+        true,
+    );
+    let missing = missing(&s);
+    if !missing.is_empty() {
+        let id = next();
+        let button = sidebar::warning_button(
+            w,
+            header,
+            id,
+            "Artifact availability: show workshops and retry",
+        );
+        w.insert(button, ActionTarget(Action::Warning));
+        s.actions.insert(id, Action::Warning);
     }
-    if visible.is_empty() && s.error.is_none() {
-        let message = if !s.connected {
-            "Connect this workshop to browse artifacts."
-        } else if s.loading.is_some() {
-            "Loading workshop artifacts…"
-        } else if !s.query.is_empty() {
+    let visible = visible_rows(&s);
+    w.get_mut::<Layout>(list).unwrap().gap = 2.;
+    if visible.is_empty() {
+        let loading = s
+            .sources
+            .iter()
+            .filter(|source| sidebar::scope_contains(s.scope.as_deref(), source))
+            .filter_map(|source| s.libraries.get(source.owner.as_ref()?))
+            .any(|lib| {
+                lib.loading.is_some() || (!s.query.trim().is_empty() && lib.searching.is_some())
+            });
+        let message = if !missing.is_empty()
+            || !s
+                .sources
+                .iter()
+                .any(|source| sidebar::scope_contains(s.scope.as_deref(), source))
+        {
+            "Artifact results unavailable"
+        } else if loading || !s.started {
+            "Loading artifacts…"
+        } else if !s.query.trim().is_empty() {
             "No matching artifacts"
         } else {
-            "No HTML artifacts yet"
+            "No saved artifacts yet"
         };
         caption(w, list, message, Typography::Secondary);
     }
+    let selected_key = s.selected.as_ref().map(OwnedArtifact::key);
     for r in &visible {
         let id = next();
-        let mut props = ButtonProps::new(&r.label, HostIntent::Command(id));
-        props.variant = controls::ButtonVariant::Quiet;
-        props.description = format!(
-            "HTML · {} · {}",
-            size(r.byte_size),
-            r.stored_at_utc.format("%b %-d, %Y")
-        );
-        let h = controls::Button::mount(w, list, UiId(id), props).unwrap();
-        *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-            width: Size::Fill,
-            height: Size::Px(64.),
-            padding: 1.,
-            ..Layout::column()
-        };
-        // Keep RNDR's focus-ring layers, but use a two-line, full-row hit target.
-        let face = w.get::<Parent>(h.label).unwrap().entity;
-        let mut node = face;
-        while node != h.root {
-            w.get_mut::<Layout>(node).unwrap().height = Size::Fill;
-            node = w.get::<Parent>(node).unwrap().entity;
-        }
-        w.get_mut::<Layout>(face).unwrap().padding = 6.;
-        w.get_mut::<Layout>(face).unwrap().gap = 3.;
-        w.get_mut::<Layout>(h.label).unwrap().width = Size::Fill;
-        w.get_mut::<Layout>(h.label).unwrap().height = Size::Px(20.);
-        w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-        let chosen = s
-            .selected
-            .as_ref()
-            .is_some_and(|k| k.0 == r.session_id && k.1 == r.artifact_id);
-        w.insert(
-            h.root,
-            RowChrome {
-                label: h.label,
-                selected: chosen,
+        let label = title(&r.summary);
+        let meta = context(&s, r);
+        let mut props = ButtonProps::new(label, HostIntent::Command(id));
+        props.description = meta.clone();
+        let h = controls::NavigationRow::mount(
+            w,
+            list,
+            UiId(id),
+            props,
+            controls::NavigationMeta {
+                selected: selected_key.as_ref().is_some_and(|key| *key == r.key()),
+                secondary: (!meta.is_empty()).then_some(meta),
+                ..Default::default()
             },
-        );
-        let action = Action::Select(r.session_id.clone(), r.artifact_id.clone());
+        )
+        .unwrap();
+        w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(44.);
+        w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        let action = r.action();
         w.insert(h.root, ActionTarget(action.clone()));
         attach_menu(w, h.root, r);
         s.actions.insert(id, action);
-        let meta = caption(
-            w,
-            face,
-            &format!(
-                "HTML  ·  {}  ·  {}",
-                size(r.byte_size),
-                r.stored_at_utc.format("%b %-d")
-            ),
-            Typography::Caption,
-        );
-        w.insert(
-            meta,
-            LabelBox {
-                inset_x: 6.,
-                inset_y: 0.,
-                min_height: 16.,
-            },
-        );
-    }
-    if s.rows.len() >= LIMIT {
-        caption(
-            w,
-            list,
-            "Showing the latest 500. Search workshop to find older artifacts.",
-            Typography::Caption,
-        );
-    } else if s.query.trim() != s.server_query {
-        caption(
-            w,
-            list,
-            "Enter searches the entire workshop.",
-            Typography::Caption,
-        );
     }
     let detail = s.detail;
-    if let Some(row) = selected(&s).cloned() {
+    if let Some(item) = s.selected.clone() {
+        let row = &item.summary;
         let toolbar = panel(
             w,
             toolbar_host.unwrap_or(detail),
@@ -637,13 +890,29 @@ pub fn sync(w: &mut World) {
         w.insert(toolbar, WindowDrag);
         let identity = column(w, toolbar, false);
         w.get_mut::<Layout>(identity).unwrap().gap = 2.;
-        let title = caption(w, identity, &row.label, Typography::Emphasis);
+        let title = caption(w, identity, title(row), Typography::Emphasis);
         visual::action_hint(w, title, &row.label);
+        let workshop = s.sources.iter().find_map(|source| {
+            (source.owner.as_ref() == Some(&item.owner)).then(|| source.label.as_str())
+        });
+        let retained_label;
+        let workshop = match workshop {
+            Some(label) => label,
+            None => {
+                retained_label = workshops::source_label(w, &item.owner);
+                &retained_label
+            }
+        };
         caption(
             w,
             identity,
             &format!(
-                "HTML  ·  {}  ·  {}",
+                "{}  ·  {}  ·  {}",
+                if workshop.is_empty() {
+                    "HTML"
+                } else {
+                    workshop
+                },
                 size(row.byte_size),
                 row.stored_at_utc.format("%b %-d, %Y")
             ),
@@ -659,7 +928,7 @@ pub fn sync(w: &mut World) {
                 ..Layout::row()
             },
         );
-        let connected = s.connected;
+        let connected = route(&s, &item).is_some();
         icon_button(
             w,
             &mut s,
@@ -680,7 +949,7 @@ pub fn sync(w: &mut World) {
                 true,
             );
         } else {
-            button(w, &mut s, actions, "Open chat", Action::Source, true);
+            button(w, &mut s, actions, "Open source chat", Action::Source, true);
         }
         let enabled = s.exporting.is_none() && connected;
         if s.narrow {
@@ -689,12 +958,12 @@ pub fn sync(w: &mut World) {
                 &mut s,
                 actions,
                 Icon::Download,
-                "Export HTML to this device…",
+                "Save a copy to this device…",
                 Action::Export,
                 enabled,
             );
         } else {
-            let export = button(w, &mut s, actions, "Export HTML…", Action::Export, enabled);
+            let export = button(w, &mut s, actions, "Save a copy…", Action::Export, enabled);
             visual::action_hint(
                 w,
                 export,
@@ -703,12 +972,11 @@ pub fn sync(w: &mut World) {
         }
         let card = column(w, detail, true);
         s.viewport = Some(card);
-        if s.connected && crate::surfaces::active(w) == SurfaceId::Artifacts {
-            let sid = session(w, &row.session_id);
-            crate::artifact_preview::inline(w, card, &sid, &row.artifact_id, &row.label);
+        if connected && active {
+            crate::artifact_preview::inline(w, card, &item.session(), &row.artifact_id, &row.label);
         } else {
             crate::artifact_preview::close_inline(w);
-            if !s.connected {
+            if !connected {
                 paragraph(
                     w,
                     card,
@@ -724,31 +992,20 @@ pub fn sync(w: &mut World) {
             detail,
             Icon::Layers,
             "Artifacts",
-            "Every page Medousa has made for you, across this workshop's conversations.",
+            "Browse saved HTML from your workshops and preview it here.",
         );
         let id = next();
-        visual::landing_tile(w, l.actions, id, Icon::RefreshCw, "Refresh", s.connected);
+        visual::landing_tile(w, l.actions, id, Icon::RefreshCw, "Refresh", true);
         s.actions.insert(id, Action::Refresh);
-        // While searching, results belong to the sidebar list alone.
-        let browsing = s.query.trim().is_empty();
-        let mut recent: Vec<_> = s.rows.iter().filter(|_| browsing).collect();
-        recent.sort_by_key(|r| std::cmp::Reverse(r.stored_at_utc));
-        let recent: Vec<_> = recent.into_iter().take(6).cloned().collect();
-        if !recent.is_empty() {
+        if s.query.trim().is_empty() && !visible.is_empty() {
             visual::landing_section(w, l.list, "Recent");
-        }
-        for r in recent {
-            let id = next();
-            let title = if r.label.trim().is_empty() {
-                "Untitled artifact"
-            } else {
-                &r.label
-            };
-            let when = visual::relative_day(r.stored_at_utc);
-            let h = visual::landing_row(w, l.list, id, title, Some(when));
-            attach_menu(w, h.root, &r);
-            s.actions
-                .insert(id, Action::Select(r.session_id, r.artifact_id));
+            for r in visible.iter().take(6) {
+                let id = next();
+                let when = visual::relative_day(r.summary.stored_at_utc);
+                let h = visual::landing_row(w, l.list, id, title(&r.summary), Some(when));
+                attach_menu(w, h.root, r);
+                s.actions.insert(id, r.action());
+            }
         }
     }
     if !s.notice.is_empty() {
@@ -763,31 +1020,87 @@ pub fn sync(w: &mut World) {
         if let Some(target) = target {
             let _ = request_focus(w, target);
         } else {
-            let _ = request_focus(w, s.search);
+            let fallback = if w.has::<Hidden>(s.search) {
+                scope_button
+            } else {
+                s.search
+            };
+            let _ = request_focus(w, fallback);
         }
     }
     w.insert_resource(s);
 }
+fn title(row: &ArtifactSummary) -> &str {
+    if row.label.trim().is_empty() {
+        "Untitled artifact"
+    } else {
+        &row.label
+    }
+}
+pub(crate) fn undelivered(w: &mut World, command: Command) {
+    apply(
+        w,
+        Update {
+            command,
+            result: Err("Workshop connection unavailable".into()),
+        },
+    );
+}
 pub fn apply(w: &mut World, u: Update) {
-    let Some(s) = w.resource_mut::<State>() else {
+    if !w.has_resource::<State>() {
         return;
-    };
-    match u.command.kind {
-        Kind::List(_) if s.loading == Some(u.command.serial) => {
-            s.loading = None;
+    }
+    update_sources(w);
+    let s = w.resource_mut::<State>().unwrap();
+    let Command {
+        serial,
+        owner,
+        route,
+        kind,
+    } = u.command;
+    match kind {
+        Kind::List(query) => {
+            let Some(lib) = s.libraries.get_mut(&owner) else {
+                return;
+            };
+            let pending = if query.is_empty() {
+                &mut lib.loading
+            } else {
+                &mut lib.searching
+            };
+            if lib.route != Some(route) || *pending != Some(serial) {
+                return;
+            }
+            *pending = None;
             match u.result {
-                Ok(Response::Listed(rows)) => {
-                    s.rows = rows;
-                    if selected(s).is_none() {
-                        s.selected = None;
+                Ok(Response::Listed(rows)) if query.is_empty() => {
+                    if let Some(item) = &mut s.selected
+                        && item.owner == owner
+                        && let Some(row) = rows.iter().find(|r| {
+                            r.session_id == item.summary.session_id
+                                && r.artifact_id == item.summary.artifact_id
+                        })
+                    {
+                        item.summary = row.clone();
                     }
-                    s.error = None;
+                    lib.recent = rows;
+                    lib.recent_serial = serial;
+                    lib.error = None;
                 }
-                Err(e) => s.error = Some(e),
+                Ok(Response::Listed(rows)) => {
+                    lib.results = Some(SearchSnapshot {
+                        query,
+                        serial,
+                        rows,
+                    });
+                    lib.search_error = None;
+                }
+                Err(e) if query.is_empty() => lib.error = Some(e),
+                Err(e) => lib.search_error = Some((query, e)),
                 _ => return,
             }
         }
-        Kind::Export(_) if s.exporting == Some(u.command.serial) => {
+        Kind::Export(_) if s.exporting.as_ref().is_some_and(|c| c.serial == serial) => {
             s.exporting = None;
             s.notice = match u.result {
                 Ok(Response::Exported(true)) => "HTML saved to this device.".into(),
@@ -865,40 +1178,6 @@ async fn write_device_html(path: std::path::PathBuf, html: String) -> Result<(),
             "The selected file could not be written. Choose a writable location.".to_owned()
         })?;
     Ok(())
-}
-
-struct RowChrome {
-    label: Entity,
-    selected: bool,
-}
-impl Component for RowChrome {}
-pub fn chrome(w: &mut World) {
-    let rows: Vec<_> = w
-        .query::<RowChrome>()
-        .iter()
-        .map(|(e, r)| (*e, r.label, r.selected))
-        .collect();
-    let hover = w
-        .resource::<Input>()
-        .and_then(|i| hit_test(w, i.pointer.position[0], i.pointer.position[1]));
-    for (root, label, selected) in rows {
-        let pressed = interaction_pressed(w, root);
-        let hovered = hover.is_some_and(|e| crate::surfaces::descendant(w, e, root));
-        let fill = if pressed {
-            rndr_ui::Token::ControlPressed
-        } else if hovered {
-            rndr_ui::Token::ControlHover
-        } else if selected {
-            rndr_ui::Token::Selected
-        } else {
-            visual::navigation()
-        };
-        let face = w.get::<Parent>(label).unwrap().entity;
-        let border = w.get::<Parent>(face).unwrap().entity;
-        for e in [face, border] {
-            visual::plane(w, e, fill);
-        }
-    }
 }
 
 #[cfg(test)]

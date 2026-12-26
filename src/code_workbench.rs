@@ -327,7 +327,7 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     }
     match action {
         Action::QuickOpen => {
-            if let Some(p) = panel(w, c, &work, "Open project file · bounded daemon tree") {
+            if let Some(p) = panel(w, c, &work, "Open project file") {
                 let input = w.spawn((
                     Layout {
                         width: Size::Fill,
@@ -919,7 +919,7 @@ pub(super) fn apply(
             return;
         }
     };
-    let Some(p) = panel(w, c, &work, "Project results · saved daemon state") else {
+    let Some(p) = panel(w, c, &work, "Project results") else {
         return;
     };
     match command.kind {
@@ -1237,3 +1237,7 @@ pub(super) fn apply(
 #[cfg(test)]
 #[path = "code_workbench_tests.rs"]
 mod tests;
+
+pub(super) fn has_uncertain_run(c: &Code) -> bool {
+    !c.workbench.run_uncertain.is_empty()
+}

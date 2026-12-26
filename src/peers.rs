@@ -53,7 +53,7 @@ fn involves(m: &Value, p: &Peer) -> bool {
     }
     m["fromDeviceId"].as_str() == Some(&p.device) || m["toDeviceId"].as_str() == Some(&p.device)
 }
-fn unread(m: &Value) -> bool {
+pub(crate) fn unread(m: &Value) -> bool {
     m["direction"].as_str() != Some("out") && m["readAt"].is_null()
 }
 #[derive(Clone, Debug)]

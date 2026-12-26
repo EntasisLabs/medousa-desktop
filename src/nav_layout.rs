@@ -39,6 +39,12 @@ pub enum Operation {
         surface_id: String,
         before_surface_id: Option<String>,
     },
+    /// First run: show exactly these destinations, in this order, as
+    /// medousa-home's onboarding writes the active preset. Home and the
+    /// safety doors always stay.
+    Onboard {
+        surfaces: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +228,7 @@ impl Snapshot {
 /// Modify the active preset or explicit navigation metadata. Return false for a no-op.
 pub fn mutate(spec: &mut Value, operation: &Operation) -> Result<bool, String> {
     match operation {
+        Operation::Onboard { surfaces } => return mutate_onboard(spec, surfaces),
         Operation::SetVisibility {
             surface_id,
             visible,
@@ -263,7 +270,9 @@ fn mutate_shared(spec: &mut Value, operation: &Operation) -> Result<bool, String
     }
     let (id, before) = match operation {
         Operation::Read => return Ok(false),
-        Operation::SetBotPinned { .. } | Operation::SetBotAccent { .. } => unreachable!(),
+        Operation::SetBotPinned { .. }
+        | Operation::SetBotAccent { .. }
+        | Operation::Onboard { .. } => unreachable!(),
         Operation::SetVisibility { surface_id, .. } => (surface_id.as_str(), None),
         Operation::Reorder {
             surface_id,
@@ -290,9 +299,10 @@ fn mutate_shared(spec: &mut Value, operation: &Operation) -> Result<bool, String
     let original = ids(value);
     let mut next = original.clone();
     match operation {
-        Operation::Read | Operation::SetBotPinned { .. } | Operation::SetBotAccent { .. } => {
-            unreachable!()
-        }
+        Operation::Read
+        | Operation::SetBotPinned { .. }
+        | Operation::SetBotAccent { .. }
+        | Operation::Onboard { .. } => unreachable!(),
         Operation::SetVisibility { visible: false, .. } => next.retain(|s| s != id),
         Operation::SetVisibility { visible: true, .. } => {
             if !next.iter().any(|s| s == id) {
@@ -320,6 +330,32 @@ fn mutate_shared(spec: &mut Value, operation: &Operation) -> Result<bool, String
     }
     spec["layoutPresets"][index]["surfaces"] = json!(next);
     Ok(true)
+}
+fn mutate_onboard(spec: &mut Value, chosen: &[String]) -> Result<bool, String> {
+    let index = active_index(spec).ok_or("No active layout preset.")?;
+    let original = spec.clone();
+    let mut shared = vec![];
+    for id in std::iter::once("home")
+        .chain(chosen.iter().map(String::as_str))
+        .chain(["settings", "runtime"])
+    {
+        if has_surface(spec, id) && !shared.iter().any(|s| s == id) {
+            shared.push(id.to_string());
+        }
+    }
+    spec["layoutPresets"][index]["surfaces"] = json!(shared);
+    let hidden: Vec<_> = NATIVE_ONLY
+        .iter()
+        .map(|(id, _, _)| *id)
+        .filter(|id| !has_surface(spec, id) && !chosen.iter().any(|c| c == id))
+        .collect();
+    ensure_nav(spec)?;
+    spec["nav"]["nativeHidden"] = json!(hidden);
+    // The chosen order wins over an earlier native-only arrangement.
+    if let Some(nav) = spec["nav"].as_object_mut() {
+        nav.remove("nativeOrder");
+    }
+    Ok(*spec != original)
 }
 fn ensure_nav(spec: &mut Value) -> Result<(), String> {
     if spec["nav"].is_null() {
@@ -493,7 +529,7 @@ async fn execute_inner(client: &MedousaClient, command: &Command) -> Result<Snap
     // Acknowledgement is not proof that the requested preference survived.
     let mut verification = saved.spec.clone();
     if mutate(&mut verification, &command.operation)? {
-        return Err("The daemon did not retain this navigation change. Update/restart the workshop daemon, then refresh navigation before retrying.".into());
+        return Err("Your workshop didn't keep this navigation change. Update or restart the workshop, then try again.".into());
     }
     Ok(saved)
 }
@@ -527,6 +563,28 @@ mod tests {
         );
         v["layoutPresets"][1]["surfaces"] = original["layoutPresets"][1]["surfaces"].clone();
         assert_eq!(v, original);
+    }
+    #[test]
+    fn onboarding_shows_only_the_chosen_destinations_around_home_and_safety() {
+        let mut v = spec();
+        v["nav"] = json!({"botPins":["b"],"nativeOrder":["terminal","notes"]});
+        let chosen = ["notes", "absent", "terminal", "notes"].map(String::from).to_vec();
+        assert!(mutate(&mut v, &Operation::Onboard { surfaces: chosen.clone() }).unwrap());
+        assert_eq!(
+            v["layoutPresets"][1]["surfaces"],
+            json!(["home", "notes", "settings", "runtime"])
+        );
+        // Native-only destinations follow the choice too; other nav stays.
+        assert_eq!(v["nav"]["nativeHidden"], json!(["create", "reviews", "data"]));
+        assert_eq!(v["nav"]["botPins"], json!(["b"]));
+        assert!(v["nav"].get("nativeOrder").is_none());
+        assert_eq!(v["layoutPresets"][1]["unknown"], 2);
+        let snapshot = Snapshot { spec: v.clone(), revision: 0 };
+        assert_eq!(
+            snapshot.visible_ids(),
+            ["home", "notes", "terminal", "settings", "runtime"]
+        );
+        assert!(!mutate(&mut v, &Operation::Onboard { surfaces: chosen }).unwrap());
     }
     #[test]
     fn visibility_noop_hide_and_safety_rejection() {

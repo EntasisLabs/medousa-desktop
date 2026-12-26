@@ -1152,6 +1152,7 @@ fn command_center_fixture(w: &mut World) {
         workshop_id: "a".into(),
     };
     let note = |path: &str| Resource::Note {
+        root_id: None,
         path: path.into(),
         workshop_id: "a".into(),
     };

@@ -942,7 +942,7 @@ pub fn apply(w: &mut World, u: Update) {
                     "Refresh"
                 };
                 format!(
-                    "Could not confirm the change: {e}. It may have reached the daemon. {next} to inspect before trying again."
+                    "Could not confirm the change: {e}. It may have reached the workshop. {next} to inspect before trying again."
                 )
             };
             if !reading && s.draft.is_none() {

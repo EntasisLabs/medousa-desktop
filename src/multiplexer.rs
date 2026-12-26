@@ -21,6 +21,8 @@ mod context;
 mod picker;
 #[path = "multiplexer_zoom.rs"]
 mod zoom;
+#[path = "multiplexer_chip.rs"]
+mod chip;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Local {
@@ -110,7 +112,36 @@ pub(crate) struct State {
     /// Desktop and zoomed pane as last drawn.
     drawn: Option<(u64, Option<u64>)>,
     glide: Option<zoom::Glide>,
+    /// Quiet reopen attempts left for panes restored before their workshop,
+    /// folders or vaults had loaded, and when the next one is due.
+    restore_retries: u8,
+    restore_due: Option<std::time::Instant>,
+    /// Where each view stood before Workspace borrowed from it; given back
+    /// the next time that view is shown.
+    places: HashMap<SurfaceId, Place>,
+    /// The tabs last shown in panes, so newly shown ones open themselves.
+    shown: Vec<Resource>,
+    /// The "Open in Workspace" chips of Chat and Code, once mounted.
+    /// What Workspace's desktops held at the last release check, so an item
+    /// goes back to its view only after its tab closes, never while a new
+    /// chat or shell is still taking its real identity.
+    held: std::collections::HashSet<Resource>,
+    /// Each chip and the count it shows.
+    chips: [Option<(Entity, Entity, usize)>; 6],
 }
+/// A view's own place, which Workspace never keeps.
+#[derive(Clone, Debug)]
+enum Place {
+    Chat(u64),
+    Notes(Option<String>),
+    Code(crate::code::Place),
+    Terminal(Option<u64>),
+    Create(Option<(String, String)>),
+    Reviews(Option<String>),
+}
+/// How often, and how many times, Workspace quietly retries restoring panes.
+const RESTORE_RETRY: std::time::Duration = std::time::Duration::from_millis(1500);
+const RESTORE_ATTEMPTS: u8 = 20;
 impl Default for State {
     fn default() -> Self {
         let model = Multiplexer::default();
@@ -128,6 +159,12 @@ impl Default for State {
             rendered: String::new(),
             catalog_key: String::new(),
             saved,
+            restore_retries: 0,
+            restore_due: None,
+            places: HashMap::new(),
+            shown: Vec::new(),
+            held: Default::default(),
+            chips: [None; 6],
             notice: String::new(),
             store: None,
             queued: None,
@@ -154,6 +191,40 @@ pub fn install(w: &mut World, path: PathBuf) {
     }
     state.store = Some(Arc::new(crate::multiplexer_storage::Store::new(path)));
     w.insert_resource(state);
+}
+/// First run's chosen shape as a desktop of empty panes: one, two side by
+/// side, or one beside two stacked. A fresh empty desktop is reused.
+pub(crate) fn seed(w: &mut World, name: &str, panes: usize) {
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    let result = (|| {
+        let fresh = s.model.desktops.len() == 1
+            && s.model.active().groups.iter().all(|g| g.tabs.is_empty());
+        if fresh {
+            for group in s.model.active().root.group_ids().into_iter().skip(1) {
+                s.model.remove_empty_group(group)?;
+            }
+            let id = s.model.active().id;
+            s.model.rename_desktop(id, name)?;
+        } else {
+            let taken = s.model.desktops.iter().any(|d| d.name == name);
+            let name = if taken { s.model.free_name() } else { name.into() };
+            s.model.create_desktop(name)?;
+        }
+        let first = s.model.active().focused_group;
+        if panes > 1 {
+            let second = s.model.split_group(first, Edge::Right)?;
+            if panes > 2 {
+                s.model.split_group(second, Edge::Bottom)?;
+            }
+        }
+        s.model.focus_group(first)
+    })();
+    if let Err(e) = result {
+        s.notice = e;
+    }
+    redraw(w);
 }
 pub(crate) fn storage(w: &World) -> Option<Arc<crate::multiplexer_storage::Store>> {
     w.resource::<State>()?.store.clone()
@@ -290,6 +361,67 @@ pub fn mount(w: &mut World, parent: Entity) {
     });
     w.insert_resource(s);
 }
+/// Saved shell tabs from different launches may share a title. A tab whose
+/// shell is open keeps its title; any other that repeats one takes the lowest
+/// free "Shell N", and keeps it when its shell is attached later.
+fn dedupe_shell_titles(model: &mut Multiplexer, open: &[Item]) {
+    let live = |r: &Resource| open.iter().any(|i| &i.resource == r);
+    let tabs = || {
+        model
+            .desktops
+            .iter()
+            .flat_map(|d| &d.groups)
+            .flat_map(|g| &g.tabs)
+            .filter(|t| matches!(t.resource, Resource::Terminal { .. }))
+    };
+    let mut taken: std::collections::HashSet<String> = tabs()
+        .filter(|t| live(&t.resource))
+        .map(|t| t.title.clone())
+        .collect();
+    let mut renames = vec![];
+    for t in tabs().filter(|t| !live(&t.resource)) {
+        if taken.insert(t.title.clone()) {
+            continue;
+        }
+        let all: std::collections::HashSet<_> = tabs().map(|t| t.title.as_str()).collect();
+        let free = (1..)
+            .map(|n| format!("Shell {n}"))
+            .find(|name| !taken.contains(name) && !all.contains(name.as_str()))
+            .unwrap();
+        taken.insert(free.clone());
+        renames.push((t.id, free));
+    }
+    for (id, title) in renames {
+        for t in model
+            .desktops
+            .iter_mut()
+            .flat_map(|d| &mut d.groups)
+            .flat_map(|g| &mut g.tabs)
+            .filter(|t| t.id == id)
+        {
+            t.title = title.clone();
+        }
+    }
+}
+/// Every shell tab Workspace has saved, on any desktop, as (session, title).
+pub(crate) fn terminal_titles(w: &World) -> Vec<(String, String)> {
+    w.resource::<State>()
+        .map(|s| {
+            s.model
+                .desktops
+                .iter()
+                .flat_map(|d| &d.groups)
+                .flat_map(|g| &g.tabs)
+                .filter_map(|t| match &t.resource {
+                    Resource::Terminal { session_id, .. } => {
+                        Some((session_id.clone(), t.title.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 fn owner(w: &World, surface: SurfaceId) -> Option<String> {
     crate::workshops::binding(w, surface).map(|b| b.authority)
 }
@@ -322,13 +454,12 @@ fn items(w: &World) -> Vec<Item> {
             });
         }
     }
-    if let Some(workshop_id) = owner(w, SurfaceId::Notes) {
-        for n in crate::notes::workspace_items(w) {
+    for n in crate::notes::workspace_items(w) {
+        if let Some(resource) =
+            crate::notes::workspace_resource(&n.path, owner(w, SurfaceId::Notes).as_deref())
+        {
             out.push(Item {
-                resource: Resource::Note {
-                    path: n.path.clone(),
-                    workshop_id: workshop_id.clone(),
-                },
+                resource,
                 title: n.title,
                 entity: n.entity,
                 local: Local::Note(n.path),
@@ -362,10 +493,9 @@ fn items(w: &World) -> Vec<Item> {
             });
         }
     }
-    if let (Some(workshop_id), Some((document_id, entity))) = (
-        owner(w, SurfaceId::Create),
-        crate::create::workspace_item(w),
-    ) {
+    if let Some((workshop_id, document_id, entity)) =
+        crate::create::workspace_item(w).filter(|(owner, ..)| !owner.is_empty())
+    {
         out.push(Item {
             resource: Resource::Create {
                 document_id: document_id.clone(),
@@ -417,7 +547,9 @@ fn pending_promotes(old: &Resource, new: &Resource) -> bool {
                 session_id: b,
                 workshop_id: y,
             },
-        ) => a.starts_with("pending:") && !b.starts_with("pending:") && x == y,
+        ) => {
+            a.starts_with("pending:") && (a == b && x != y || !b.starts_with("pending:") && x == y)
+        }
         (
             Resource::Terminal {
                 session_id: a,
@@ -601,13 +733,116 @@ pub fn leaving(w: &mut World, target: SurfaceId) {
     show(w, &[]);
     crate::terminal::workspace_restore(w);
 }
+/// Note where each view stands before Workspace opens or focuses anything.
+/// A view still owed its place keeps the older one: Workspace moved it since.
+fn save_places(w: &mut World) {
+    let now = [
+        (SurfaceId::Chat, crate::ui::conversations::place(w).map(Place::Chat)),
+        (SurfaceId::Notes, crate::notes::place(w).map(Place::Notes)),
+        (SurfaceId::Code, crate::code::place(w).map(Place::Code)),
+        (SurfaceId::Terminal, crate::terminal::place(w).map(Place::Terminal)),
+        (SurfaceId::Create, crate::create::place(w).map(Place::Create)),
+        (SurfaceId::Reviews, crate::reviews::place(w).map(Place::Reviews)),
+    ];
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    for (surface, place) in now {
+        if let Some(place) = place {
+            s.places.entry(surface).or_insert(place);
+        }
+    }
+}
+/// Showing a view gives it back the place it had before Workspace borrowed
+/// from it, so bouncing through Workspace never moves what it showed.
+pub fn returning(w: &mut World, target: SurfaceId) {
+    return_place(w, target);
+    chip::settle(w, target);
+}
+fn return_place(w: &mut World, target: SurfaceId) {
+    let Some(place) = w
+        .resource_mut::<State>()
+        .and_then(|s| s.places.remove(&target))
+    else {
+        return;
+    };
+    match place {
+        Place::Chat(route) => {
+            crate::ui::conversations::return_to(w, route);
+        }
+        Place::Notes(selected) => {
+            crate::notes::return_to(w, selected);
+        }
+        Place::Code(place) => {
+            crate::code::return_to(w, place);
+        }
+        Place::Terminal(pane) => {
+            crate::terminal::return_to(w, pane);
+        }
+        Place::Create(project) => {
+            crate::create::return_to(w, project);
+        }
+        Place::Reviews(work) => {
+            crate::reviews::return_to(w, work);
+        }
+    }
+}
+/// Panes open what they show as soon as it is shown: on entry, a tab click,
+/// a desktop switch or a new layout, not only when Workspace first opens.
+fn open_shown(w: &mut World) {
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    let shown: Vec<Resource> = s
+        .model
+        .active()
+        .groups
+        .iter()
+        .filter_map(|g| g.active())
+        .map(|t| t.resource.clone())
+        .collect();
+    if shown == s.shown {
+        return;
+    }
+    s.shown = shown;
+    restore_active(w);
+}
 pub fn activate(w: &mut World) {
+    save_places(w);
     if let Some(s) = w.resource_mut::<State>() {
+        s.shown.clear();
         s.rendered.clear();
         s.catalog_key.clear();
+        s.restore_retries = RESTORE_ATTEMPTS;
+        s.restore_due = Some(std::time::Instant::now() + RESTORE_RETRY);
     }
-    restore_active(w);
     sync(w);
+}
+/// Panes restored before their workshop, folders or vaults were ready get a
+/// few quiet retries, so a layout comes back whole without a click per pane.
+/// The notice from a failed attempt is left as it was: only the last says so.
+fn retry_restore(w: &mut World) {
+    let now = std::time::Instant::now();
+    let Some(s) = w.resource_mut::<State>() else {
+        return;
+    };
+    if s.restore_retries == 0 || s.restore_due.is_none_or(|due| now < due) {
+        return;
+    }
+    s.restore_retries -= 1;
+    let last = s.restore_retries == 0;
+    s.restore_due = (!last).then(|| now + RESTORE_RETRY);
+    let notice = s.notice.clone();
+    let before = s.requested.len();
+    restore_active(w);
+    let s = w.resource_mut::<State>().unwrap();
+    if !last {
+        s.notice = notice;
+    }
+    if s.requested.len() != before {
+        // Something reopened: the panes need drawing again.
+        s.rendered.clear();
+    }
 }
 /// Declared before adapters consume input. Focus follows the pressed pane, not the nav icon.
 pub fn input(w: &mut World) {
@@ -756,6 +991,9 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     if picker::select_filter(w, *id) {
         return true;
     }
+    if chip::action(w, *id) {
+        return true;
+    }
     let Some(a) = w
         .resource::<State>()
         .and_then(|s| s.actions.get(id).or_else(|| s.group_actions.get(id)))
@@ -866,6 +1104,8 @@ fn run(w: &mut World, a: Action) {
                 .filter(|i| matches!(i.local, Local::Chat(_)))
                 .last()
             {
+                // Started here, it is Workspace's: Chat's chip lists it.
+                crate::ui::conversations::workspace_hide(w, item.entity);
                 let _ = w
                     .resource_mut::<State>()
                     .unwrap()
@@ -875,6 +1115,15 @@ fn run(w: &mut World, a: Action) {
         }
         Action::NewShell => {
             let pane = crate::terminal::workspace_new(w);
+            let entity = pane.and_then(|id| {
+                items(w)
+                    .into_iter()
+                    .find(|i| i.local == Local::Terminal(id))
+                    .map(|i| i.entity)
+            });
+            if let Some(entity) = entity {
+                crate::terminal::workspace_hide(w, entity);
+            }
             place_terminal(w, pane);
         }
         Action::Reopen(resource) => {
@@ -1025,10 +1274,18 @@ fn reopen(w: &mut World, r: &Resource) {
         Resource::Browser => return,
     };
     let target = surface(r);
-    if target != SurfaceId::Chat && owner(w, target).as_deref() != Some(owner_id) {
-        w.resource_mut::<State>().unwrap().notice="Open this resource from its owning workshop in the focused view, then return to Workspace. Its reference has been preserved.".into();
+    if !matches!(
+        target,
+        SurfaceId::Chat | SurfaceId::Create | SurfaceId::Notes
+    ) && !matches!(r, Resource::Code { .. })
+        && owner(w, target).as_deref() != Some(owner_id)
+    {
+        w.resource_mut::<State>().unwrap().notice="This pane's workshop isn't the one its view is using. Switch that view to the pane's workshop, then come back.".into();
         return;
     }
+    // Something its view did not have open is Workspace's alone: it stays
+    // out of that view's tabs, listed by the view's chip instead.
+    let had = !chip::tucks(target) || items(w).iter().any(|i| i.resource == *r);
     let accepted = match r {
         Resource::Chat {
             session_id,
@@ -1044,20 +1301,30 @@ fn reopen(w: &mut World, r: &Resource) {
             session_id.clone(),
         )
         .is_some(),
-        Resource::Note { path, .. } => crate::notes::workspace_open(w, path),
-        Resource::Code { work_id, path, .. } => crate::code::workspace_open(w, work_id, path),
+        Resource::Note { path, root_id, .. } => {
+            crate::notes::workspace_open_owned(w, owner_id, root_id.as_deref(), path)
+        }
+        Resource::Code { work_id, path, .. } => {
+            crate::code::bind_owner(w, Some(owner_id))
+                && crate::code::workspace_open(w, work_id, path)
+        }
         Resource::FolderCode {
             folder_id, path, ..
         } => crate::code::workspace_open_folder(w, folder_id, path),
-        Resource::Create { document_id, .. } => crate::create::workspace_open(w, document_id),
+        Resource::Create { document_id, .. } => {
+            crate::create::workspace_open(w, owner_id, document_id)
+        }
         Resource::Review { work_id, .. } => crate::reviews::workspace_open(w, work_id),
         _ => false,
     };
+    if accepted && !had {
+        chip::tuck(w, r);
+    }
     let s = w.resource_mut::<State>().unwrap();
     if accepted {
         s.requested.insert(r.clone());
     } else {
-        s.notice="Resource could not be reopened yet. Check its owning workshop and try again; no replacement was created.".into();
+        s.notice="Couldn't reopen this yet. Check that its workshop is connected, then try again.".into();
     }
 }
 fn clear(w: &mut World, p: Entity) {
@@ -1660,23 +1927,42 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         );
                         w.get_mut::<Layout>(note).unwrap().gap = 12.;
                         w.get_mut::<Layout>(note).unwrap().padding = 16.;
+                        // A note pinned before Notes knew vaults can't say
+                        // which vault it meant; it is never guessed.
+                        let legacy_note =
+                            matches!(&tab.resource, Resource::Note { root_id: None, .. })
+                                && crate::notes::merged(w);
                         let hint = text(
                             w,
                             note,
-                            "This resource is not open in this window. Its owning workshop and identity are preserved.",
+                            if legacy_note {
+                                "This note was pinned before Notes had several vaults, so it can't tell which one it's in. Open it from Notes to pin it again."
+                            } else {
+                                "Couldn't reopen this pane yet. Its workshop may still be connecting."
+                            },
                             Typography::Secondary,
                         )
                         .unwrap();
                         let label = w.get_mut::<Label>(hint).unwrap();
                         label.overflow = TextOverflow::Wrap;
                         w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
-                        launcher_button(
-                            w,
-                            s,
-                            note,
-                            "Open resource",
-                            Action::Reopen(tab.resource.clone()),
-                        );
+                        if legacy_note {
+                            launcher_button(
+                                w,
+                                s,
+                                note,
+                                "Open Notes",
+                                Action::Browse(SurfaceId::Notes),
+                            );
+                        } else {
+                            launcher_button(
+                                w,
+                                s,
+                                note,
+                                "Try again",
+                                Action::Reopen(tab.resource.clone()),
+                            );
+                        }
                     }
                 }
             }
@@ -1866,9 +2152,13 @@ fn launcher_button(w: &mut World, s: &mut State, p: Entity, label: &str, action:
     s.group_actions.insert(id, action);
 }
 pub fn sync(w: &mut World) {
+    chip::update(w);
     if crate::surfaces::active(w) != SurfaceId::Workspace {
         return;
     }
+    chip::release(w);
+    retry_restore(w);
+    open_shown(w);
     let fresh = items(w);
     let Some(mut s) = w.resource_mut::<State>().map(std::mem::take) else {
         return;
@@ -1915,6 +2205,7 @@ pub fn sync(w: &mut World) {
             }
         }
     }
+    dedupe_shell_titles(&mut s.model, &fresh);
     s.items = fresh;
     let key = catalog_key(&s);
     let mut geometry = s.model.to_json(); // Ratios resize in-place; topology/focus/tab changes rebuild.

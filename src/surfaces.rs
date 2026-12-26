@@ -71,14 +71,15 @@ impl SurfaceId {
 /// Rebinding clears only this view, after all edits/mutations are safe. In-flight
 /// reads are fenced by the captured binding epoch in the auxiliary dispatcher.
 pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
+    if target == SurfaceId::Notes && crate::notes::merged(world) {
+        return false;
+    }
     let initial = crate::workshops::binding(world, target).is_none();
-    let safe = initial
+    let safe = (initial && target != SurfaceId::Code)
         || match target {
             SurfaceId::Notes => crate::notes::can_rebind(world),
-            SurfaceId::Create => crate::create::can_rebind(world),
             SurfaceId::Reviews => crate::reviews::can_rebind(world),
             SurfaceId::Code => crate::code::can_rebind(world),
-            SurfaceId::Artifacts => crate::artifacts::can_rebind(world),
             SurfaceId::Terminal => crate::terminal::can_rebind(world),
             SurfaceId::Data => crate::data::can_rebind(world),
             _ => false,
@@ -89,10 +90,8 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
     if !matches!(
         target,
         SurfaceId::Notes
-            | SurfaceId::Create
             | SurfaceId::Reviews
             | SurfaceId::Code
-            | SurfaceId::Artifacts
             | SurfaceId::Terminal
             | SurfaceId::Data
     ) {
@@ -108,11 +107,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             crate::notes::mount(world, root);
             crate::notes::activate(world);
         }
-        SurfaceId::Create => {
-            crate::create::reset_source(world);
-            crate::create::mount(world, root);
-            crate::create::activate(world);
-        }
         SurfaceId::Reviews => {
             crate::reviews::mount(world, root);
             crate::reviews::activate(world);
@@ -120,10 +114,6 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
         SurfaceId::Code => {
             crate::code::mount(world, root);
             crate::code::activate(world);
-        }
-        SurfaceId::Artifacts => {
-            crate::artifacts::mount(world, root);
-            crate::artifacts::activate(world);
         }
         SurfaceId::Terminal => {
             crate::terminal::mount_view(world, root);
@@ -623,7 +613,11 @@ pub fn select(world: &mut World, target: SurfaceId) {
     if composing {
         return;
     }
+    if host.active == SurfaceId::Notes {
+        crate::notes::cancel_link(world);
+    }
     crate::multiplexer::leaving(world, target);
+    crate::multiplexer::returning(world, target);
     remember_focus(world);
     let host = world.resource::<SurfaceHost>().unwrap();
     let roots = host.roots;

@@ -1030,6 +1030,25 @@ fn undertaking_group_excludes_terminal_and_unknown_states() {
     assert!(!open_project(&json!({"id":"one"})));
 }
 #[test]
+fn shell_names_never_repeat_a_title_workspace_saved() {
+    let (mut app, _opens, _updates) = fixture();
+    let w = app.world_mut();
+    let mut d = w.resource_mut::<ViewState>().unwrap().0.take().unwrap();
+    // Two launches each named a shell "Shell 1"; Workspace saved both.
+    d.saved_titles = vec![
+        ("first".into(), "Shell 1".into()),
+        ("second".into(), "Shell 1".into()),
+    ];
+    assert_eq!(shell_name(&mut d, Some("second")), "Shell 1");
+    assert_eq!(shell_name(&mut d, Some("first")), "Shell 2");
+    // A brand-new shell skips every saved or open title.
+    assert_eq!(shell_name(&mut d, Some("third")), "Shell 3");
+    // A restored shell keeps its saved title when it is still free.
+    d.saved_titles.push(("fourth".into(), "Build".into()));
+    assert_eq!(shell_name(&mut d, Some("fourth")), "Build");
+    w.resource_mut::<ViewState>().unwrap().0 = Some(d);
+}
+#[test]
 fn shell_names_survive_binding_refresh_detach_and_reattach() {
     let (mut app, mut opens, updates) = fixture();
     let w = app.world_mut();
@@ -1745,6 +1764,63 @@ fn saved_servers_attach_only_by_the_session_they_were_given() {
     assert!(choose(&list, "one", Some("remote")).is_err());
 }
 #[test]
+fn takeover_replays_the_selected_live_ssh_session_without_starting_another_login() {
+    let (mut app, mut opens, _updates) = fixture();
+    let w = app.world_mut();
+    let d = w.resource_mut::<ViewState>().unwrap().0.as_mut().unwrap();
+    d.servers = Servers::Ready(vec![Server {
+        id: "box".into(),
+        name: "Build box".into(),
+        address: "me@build".into(),
+    }]);
+    let live = json!({"session_id":"first","work_id":null,"root_kind":"ssh",
+        "argv":["ssh","-o","IdentitiesOnly=yes","-o","HostKeyAlias=box","-tt","build"],"exited":false});
+    let mut second = live.clone();
+    second["session_id"] = json!("second");
+    let mut dead = live.clone();
+    dead["session_id"] = json!("dead");
+    dead["exited"] = json!(true);
+    let mut task = live.clone();
+    task["root_kind"] = json!("scripts");
+    let mut unbound = live.clone();
+    unbound["argv"] = json!(["ssh", "build"]);
+    assert_eq!(servers::live_target(&live), Some("box"));
+    for invalid in [&dead, &task, &unbound] {
+        assert!(servers::live_target(invalid).is_none());
+    }
+    d.sessions = vec![live, second, dead, task, unbound];
+    d.redraw = true;
+    tick(w);
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    let offered: Vec<_> = d
+        .actions
+        .iter()
+        .filter_map(|(id, action)| match action {
+            Action::Attach(work, session) if work.is_empty() => Some((*id, session.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offered.len(), 4);
+    let ids: Vec<_> = offered
+        .iter()
+        .filter(|(_, s)| s == "second")
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(action(w, &HostIntent::Command(ids[0])));
+    let open = opens.try_recv().unwrap();
+    assert_eq!(open.server.as_deref(), Some("box"));
+    assert_eq!(open.session.as_deref(), Some("second"));
+    assert!(!open.fresh && !open.create && open.replay.is_some());
+    assert!(action(w, &HostIntent::Command(ids[1])));
+    assert!(opens.try_recv().is_err());
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert_eq!(d.panes.len(), 1);
+    assert_eq!(d.selected, Some(open.tab));
+    assert_eq!(d.panes[&open.tab].name, "SSH · Build box");
+}
+
+#[test]
 fn a_saved_server_opens_a_named_pane() {
     let (mut app, mut opens, _) = fixture();
     let w = app.world_mut();
@@ -1766,4 +1842,28 @@ fn a_saved_server_opens_a_named_pane() {
     assert!(open.fresh && open.session.is_none());
     let pane = workspace_panes(w).into_iter().find(|p| p.0 == id).unwrap();
     assert_eq!(pane.1, "SSH · Build box");
+}
+#[test]
+fn a_shell_only_workspace_attached_stays_out_of_terminals_tabs() {
+    let (mut app, mut opens, _updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(GENERAL));
+    let _ = opens.try_recv();
+    let mine = w.resource::<ViewState>().unwrap().0.as_ref().unwrap().selected.unwrap();
+    let theirs = workspace_attach(w, "one".into(), "workspace-shell".into()).unwrap();
+    let entity = w.resource::<ViewState>().unwrap().0.as_ref().unwrap().panes[&theirs].entity;
+    workspace_hide(w, entity);
+    assert!(workspace_tucked(w).contains(&entity));
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert_eq!(panes::tab_specs(d).len(), 1, "only Terminal's own shell has a tab");
+    leave_tucked(w);
+    assert_eq!(
+        w.resource::<ViewState>().unwrap().0.as_ref().unwrap().selected,
+        Some(mine)
+    );
+    // Closed in Workspace: Terminal lets go of it; its own shell stays.
+    workspace_release(w, entity);
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert!(!d.panes.contains_key(&theirs));
+    assert!(d.panes.contains_key(&mine));
 }

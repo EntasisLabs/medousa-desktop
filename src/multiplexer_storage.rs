@@ -213,7 +213,7 @@ fn save(path: &Path, value: &Value) -> Result<(), String> {
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result.map_err(|e| format!("Could not atomically save layout: {e}"))
+    result.map_err(|e| format!("Could not save layout: {e}"))
 }
 
 #[cfg(test)]

@@ -53,6 +53,8 @@ fn connected(
     for _ in 0..3 {
         app.update();
     }
+    let mut rx = rx;
+    assert!(matches!(rx.try_recv().unwrap().command, Command::List(_)));
     rx
 }
 fn no_chrome(w: &mut World) {
@@ -162,7 +164,11 @@ fn configured_remote_launch_restores_history_settings_and_new_chat_without_selec
     );
     no_chrome(app.world_mut());
     conversations::open(app.world_mut(), None);
-    assert!(matches!(remote.try_recv().unwrap().command, Command::New));
+    assert!(remote.try_recv().is_err());
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "owner-studio"
+    );
     conversations::open(app.world_mut(), Some(key("owner-studio")));
     assert!(matches!(
         remote.try_recv().unwrap().command,
@@ -303,12 +309,8 @@ fn persisted_view_preferences_override_migration_seed_without_changing_existing_
             .authority,
         "owner-notes"
     );
-    assert_eq!(
-        workshops::binding(app.world(), SurfaceId::Create)
-            .unwrap()
-            .authority,
-        "owner-studio"
-    );
+    // A legacy single-source preference cannot restrict Create's All scope.
+    assert!(workshops::binding(app.world(), SurfaceId::Create).is_none());
     assert_eq!(
         workshops::owner(app.world(), Some(&key("owner-retained"))).as_deref(),
         Some("owner-retained")
@@ -336,7 +338,11 @@ fn configured_personal_launch_seeds_defaults_without_selection() {
         "owner-personal"
     );
     conversations::open(app.world_mut(), None);
-    assert!(matches!(commands.try_recv().unwrap().command, Command::New));
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().owner,
+        "owner-personal"
+    );
     no_chrome(app.world_mut());
 }
 
