@@ -593,6 +593,7 @@ fn settings_visual_acceptance() {
                 .unwrap(),
             );
             s.mcp_tools_open = Some("github".into());
+            s.mcp_access = Some((McpAccess::Default, McpAccess::Default));
             s.mcp_tools = Some((
                 vec![
                     medousa_desktop_host::mcp::Tool {
@@ -2689,6 +2690,41 @@ fn mode_suggestions_and_artifact_cleanup_save_through_the_engine() {
 }
 
 #[test]
+fn server_permissions_are_explicit_and_scoped_to_one_server() {
+    let mut app = mcp_open(true);
+    app.world_mut().insert_resource(Viewport::new(1200., 1800.));
+    click(&mut app, "Tools for GitHub");
+    let serial = state(app.world()).unwrap().mcp_tools_reading.unwrap();
+    apply(
+        app.world_mut(),
+        Update {
+            serial,
+            result: Ok(Reply::McpToolList(
+                vec![],
+                String::new(),
+                McpAccess::Default,
+            )),
+        },
+    );
+    app.update();
+    click(&mut app, "Server permissions: Default");
+    click(&mut app, "Full access");
+    assert!(state(app.world()).unwrap().mcp_busy.is_none());
+    click(&mut app, "Cancel permission change");
+    assert_eq!(
+        state(app.world()).unwrap().mcp_access,
+        Some((McpAccess::Default, McpAccess::Default))
+    );
+    click(&mut app, "Server permissions: Default");
+    click(&mut app, "Full access");
+    click(&mut app, "Save permissions for github");
+    assert!(matches!(
+        state(app.world()).unwrap().mcp_busy,
+        Some((_, true))
+    ));
+}
+
+#[test]
 fn a_servers_tools_turn_on_and_off_and_take_discovery_hints() {
     use medousa_desktop_host::mcp::Tool;
     let mut app = mcp_open(true);
@@ -2715,6 +2751,7 @@ fn a_servers_tools_turn_on_and_off_and_take_discovery_hints() {
                     tool("merge", "Merge PR", false, &[]),
                 ],
                 String::new(),
+                McpAccess::Default,
             )),
         },
     );

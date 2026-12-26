@@ -3873,6 +3873,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "toml_edit 0.20.2",
  "tracing",
  "urlencoding",
  "uuid",

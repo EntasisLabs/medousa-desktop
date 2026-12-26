@@ -2210,7 +2210,7 @@ fn mcp(w: &mut World, s: &mut State, page: Entity) {
         page,
         "Your servers",
         if status.local {
-            "Turn a server or one of its tools on or off. Discovery hints teach Medousa the words you’d use to ask for a tool."
+            "Open Tools to set permissions for each server, choose enabled tools and add discovery hints."
         } else {
             ""
         },
@@ -2363,6 +2363,52 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
     if !note.is_empty() {
         quiet(w, p, &note);
     }
+    if let Some((saved, draft)) = s.mcp_access {
+        let idle = idle && s.mcp_tools_reading.is_none();
+        let choices = McpAccess::CHOICES
+            .into_iter()
+            .map(|mode| {
+                offer(
+                    mode.label(),
+                    "",
+                    Action::McpAccess(server.into(), mode),
+                    mode == draft,
+                )
+            })
+            .collect();
+        pick_row(
+            w,
+            p,
+            s,
+            "Server permissions",
+            draft.hint(),
+            draft.label(),
+            choices,
+            idle,
+        );
+        if saved != draft {
+            let side = actions(w, p);
+            named_button(
+                w,
+                side,
+                s,
+                "Cancel",
+                "Cancel permission change".into(),
+                Action::McpAccess(server.into(), saved),
+                idle,
+            );
+            primary(
+                w,
+                side,
+                s,
+                "Save & restart",
+                format!("Save permissions for {server}"),
+                Action::McpSaveAccess(server.into()),
+                idle,
+            );
+        }
+    }
+    let idle = idle && s.mcp_access.is_none_or(|(saved, draft)| saved == draft);
     if tools.is_empty() {
         quiet(
             w,

@@ -11,6 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "settings_mcp_access.rs"]
+mod mcp_access;
+use mcp_access::Access as McpAccess;
+
 #[path = "settings_agent.rs"]
 pub(crate) mod agent;
 #[path = "settings_channels.rs"]
@@ -147,6 +151,8 @@ enum Action {
     McpCancel,
     /// Shows or hides a server's tools.
     McpTools(String),
+    McpAccess(String, McpAccess),
+    McpSaveAccess(String),
     /// Turns a tool on or off: server, tool, on.
     McpTool(String, String, bool),
     /// Opens a tool's hints for editing; Save writes them.
@@ -293,6 +299,7 @@ enum Kind {
     McpRestart,
     McpServer(String),
     McpToolList(String),
+    McpSaveAccess(String, McpAccess, McpAccess),
     /// Saves one tool, then restarts the gateway: server, tool, on, hints.
     McpToolSave(String, String, bool, Vec<String>),
     /// Each server's sign-in, where the engine has one.
@@ -390,7 +397,7 @@ enum Reply {
     Computer(Vec<world::Driver>),
     McpServer(Box<Option<(medousa_desktop_host::mcp::Upsert, bool)>>),
     /// A server's tools, and a note when the gateway couldn't list them.
-    McpToolList(Vec<medousa_desktop_host::mcp::Tool>, String),
+    McpToolList(Vec<medousa_desktop_host::mcp::Tool>, String, McpAccess),
     McpOAuth(Vec<medousa_types::McpOAuthStatusResponse>),
     Pairing(Box<external::PairingRead>),
     Discovery(Box<medousa_types::ExternalMuseDiscoveryStatus>),
@@ -501,6 +508,7 @@ pub(crate) struct State {
     /// whose hints are being edited, each server's sign-in and its read,
     /// and a sign-in in flight.
     mcp_tools_open: Option<String>,
+    mcp_access: Option<(McpAccess, McpAccess)>,
     mcp_tools: Option<(Vec<medousa_desktop_host::mcp::Tool>, String)>,
     mcp_tools_reading: Option<u64>,
     mcp_hint_tool: Option<String>,
@@ -839,6 +847,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         mcp_restart_needed: false,
         mcp_form: None,
         mcp_tools_open: None,
+        mcp_access: None,
         mcp_tools: None,
         mcp_tools_reading: None,
         mcp_hint_tool: None,
@@ -1149,11 +1158,35 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.forget_fields(&["mcp.hints"]);
                 s.mcp_hint_tool = None;
                 s.mcp_tools = None;
+                s.mcp_access = None;
+                s.mcp_tools_reading = None;
                 if s.mcp_tools_open.as_deref() == Some(id.as_str()) {
                     s.mcp_tools_open = None;
                 } else {
                     s.mcp_tools_reading = Some(s.enqueue(Kind::McpToolList(id.clone())));
                     s.mcp_tools_open = Some(id);
+                }
+            }
+            Action::McpAccess(server, mode) => {
+                if s.mcp_busy.is_none()
+                    && s.mcp_tools_open.as_ref() == Some(&server)
+                    && let Some((_, draft)) = &mut s.mcp_access
+                {
+                    *draft = mode;
+                }
+            }
+            Action::McpSaveAccess(server) => {
+                if s.mcp_busy.is_none()
+                    && s.mcp_tools_reading.is_none()
+                    && s.mcp.as_ref().is_some_and(|status| status.local)
+                    && s.mcp_tools_open.as_ref() == Some(&server)
+                    && let Some((before, after)) = s.mcp_access
+                    && before != after
+                    && after != McpAccess::Custom
+                {
+                    s.message.clear();
+                    let serial = s.enqueue(Kind::McpSaveAccess(server, before, after));
+                    s.mcp_busy = Some((serial, true));
                 }
             }
             Action::McpTool(server, tool, on) => {
@@ -2639,8 +2672,30 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
                 Reply::McpToolList(
                     medousa_desktop_host::mcp::merge_tools(&server, catalog.as_ref().ok()),
                     note,
+                    McpAccess::current(&server.allowed_effect_classes),
                 )
             })
+        }
+        Kind::McpSaveAccess(server, before, after) => {
+            if command
+                .workshop
+                .flatten()
+                .is_some_and(|w| w.kind != "local")
+            {
+                Err("This workshop manages its own MCP servers.".into())
+            } else {
+                let saved =
+                    tokio::task::spawn_blocking(move || mcp_access::save(&server, before, after))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                match saved {
+                    Ok(()) => restart_mcp(client).await.map_err(|e| {
+                        format!("Permissions saved. Restart the gateway to apply them. {e}")
+                    }),
+                    Err(e) => Err(e),
+                }
+            }
         }
         Kind::McpToolSave(server, tool, on, hints) => {
             let saved = tokio::task::spawn_blocking(move || {
@@ -3535,8 +3590,14 @@ pub fn apply(w: &mut World, u: Update) {
         if s.mcp_tools_reading == Some(u.serial) {
             s.mcp_tools_reading = None;
             match u.result {
-                Ok(Reply::McpToolList(tools, note)) => s.mcp_tools = Some((tools, note)),
-                Err(e) => s.mcp_tools = Some((Vec::new(), e)),
+                Ok(Reply::McpToolList(tools, note, access)) => {
+                    s.mcp_tools = Some((tools, note));
+                    s.mcp_access = Some((access, access));
+                }
+                Err(e) => {
+                    s.mcp_access = None;
+                    s.mcp_tools = Some((Vec::new(), e));
+                }
                 _ => {}
             }
             s.redraw = true;

@@ -23,6 +23,8 @@ native-browser = ["dep:rndr_browser", "dep:raw-window-handle", "dep:webview2-com
 macos-private-webkit-artifacts = ["native-browser", "rndr_browser/macos-private-webkit-artifacts"]
 
 [dependencies]
+tempfile = "3"
+toml_edit = "0.20.2"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -94,7 +96,6 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tempfile = "3"
 
 # Interactive builds must optimize the renderer/text stack too. Debug assertions
 # remain on; this is not a substitute for application hot-path fixes.
