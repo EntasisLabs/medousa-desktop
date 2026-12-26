@@ -3,15 +3,14 @@
 //! From outside it is a sphere woven from light, with the thread touched last
 //! showing through. Scrolling passes through its surface to the threads: the
 //! projects and sessions active lately, each with a named pearl and smaller
-//! ones along it for the work and memories in it. Choosing a thread dims the
-//! others and names its pearls; choosing a pearl flies to it and opens the
-//! same card the space does. Escape goes back out the same way.
+//! ones along it for the work and memories in it. Choosing a pearl flies to it
+//! and opens its card, and Escape goes back out the same way.
 //!
-//! It shows what the space built, and [`Space::level`] says where you are in
-//! both, so switching between them keeps your place. The camera, picking,
-//! keyboard and drawing are `rndr_space`'s.
+//! [`Space::level`] says where you are, and the camera follows it. The
+//! camera, picking, keyboard and drawing are `rndr_space`'s.
 use super::*;
 use rndr_core::Opacity;
+use rndr_core::motion::{self, Anim, Curve, Easing};
 use rndr_render::GpuEffects;
 use rndr_space::gpu::SpaceEffect;
 use rndr_space::{
@@ -22,35 +21,35 @@ use rndr_space::{
 #[path = "profile_orb_corners.rs"]
 mod corners;
 
-/// Pearls a thread holds besides its own. The rest are in the list, and
-/// asking for one brings it here.
-const BEADS: usize = 5;
-/// The keys rndr eases the fade round a chosen thread, and each label, by.
-const CHOSEN: &str = "profile.orb.chosen";
+/// The key rndr eases each label in and out by.
 const NAMED: &str = "profile.orb.named";
 const NAME_TIME: f64 = 0.18;
 /// Words over the orb, which is as dark by day as by night: it is made of
 /// light, and light doesn't show on a pale ground.
-const BRIGHT: Color = Color::rgb(0.97, 0.98, 1.);
-const SOFT: Color = Color::rgb(0.74, 0.79, 0.94);
+pub(in super::super) const BRIGHT: Color = Color::rgb(0.98, 0.98, 1.);
+pub(in super::super) const SOFT: Color = Color::rgb(0.75, 0.8, 0.95);
 
 /// A path through the orb that a thread can take, as it was drawn: knots on
 /// a 1600 by 1024 picture taken from [`EYE`], each `[x, y, how far away]`.
 struct Lane {
     knots: &'static [[f32; 3]],
     /// Where along it, in knots, the thread's own pearl sits, and the others
-    /// in the order they're filled: the newest beside it.
+    /// in the order they're filled: the newest beside it. Its fibers gather
+    /// at each, so they keep far enough apart for it to fray between them.
     head: f32,
-    beads: [f32; BEADS],
+    beads: &'static [f32],
     /// The side of its pearl the name goes, when there's room.
     side: [f32; 2],
     color: Color,
 }
 
+/// A pearl on a thread, beside its own, in points.
+const BEAD: f32 = 5.;
+
 const EYE: [f32; 3] = [0.13, 0.015, 0.54];
 
 /// The first shows from outside, so the thread touched last takes it.
-const LANES: [Lane; 6] = [
+const LANES: [Lane; 4] = [
     Lane {
         knots: &[
             [-500., 1000., 0.506],
@@ -66,7 +65,7 @@ const LANES: [Lane; 6] = [
             [1775., 150., 0.68],
         ],
         head: 5.,
-        beads: [4., 6.1, 3.1, 2.3, 7.3],
+        beads: &[3., 7., 8.7, 2.],
         side: [1., 1.],
         color: Color::rgb(1., 0.372, 0.195),
     },
@@ -83,7 +82,7 @@ const LANES: [Lane; 6] = [
             [835., -260., 0.9],
         ],
         head: 3.,
-        beads: [4., 2.2, 5., 1.6, 5.7],
+        beads: &[5., 1.9, 6.3],
         side: [1., -1.],
         color: Color::rgb(0.52, 0.24, 1.),
     },
@@ -99,7 +98,7 @@ const LANES: [Lane; 6] = [
             [2058., 701., 0.376],
         ],
         head: 4.,
-        beads: [3.2, 4.8, 2.4, 5.6, 1.8],
+        beads: &[2.2, 5.6],
         side: [0., -1.],
         color: Color::rgb(0.14, 0.36, 1.),
     },
@@ -117,40 +116,9 @@ const LANES: [Lane; 6] = [
             [2360., 1020., 0.34],
         ],
         head: 5.,
-        beads: [4.2, 3.2, 5.6, 2.2, 1.],
-        side: [1., 0.],
+        beads: &[3., 1.2, 6.4],
+        side: [1., -1.],
         color: Color::rgb(0.277, 0.216, 1.),
-    },
-    Lane {
-        knots: &[
-            [-620., 560., 0.52],
-            [-160., 660., 0.46],
-            [150., 800., 0.52],
-            [400., 800., 0.62],
-            [600., 770., 0.78],
-            [760., 800., 0.96],
-            [900., 880., 1.05],
-            [1060., 1100., 0.9],
-        ],
-        head: 3.,
-        beads: [4., 2.2, 4.9, 1.6, 5.6],
-        side: [0., -1.],
-        color: Color::rgb(0.08, 0.5, 0.72),
-    },
-    Lane {
-        knots: &[
-            [2050., 420., 0.42],
-            [1640., 560., 0.5],
-            [1390., 590., 0.64],
-            [1240., 540., 0.84],
-            [1130., 480., 1.04],
-            [1010., 530., 1.22],
-            [900., 600., 1.36],
-        ],
-        head: 2.,
-        beads: [3., 1.4, 3.9, 4.9, 0.9],
-        side: [0., 1.],
-        color: Color::rgb(0.62, 0.2, 0.72),
     },
 ];
 
@@ -194,6 +162,9 @@ fn world(knots: &[[f32; 3]]) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// How far down the page the camera holds what it flies to.
+pub(in super::super) const MIDDLE: f32 = 0.48;
+
 fn route() -> Route {
     let outside = Eye {
         distance: 3.67,
@@ -202,12 +173,11 @@ fn route() -> Route {
         center: [0.5, 0.47],
         ..Eye::default()
     };
-    // Left of the middle, so what the camera flies to is clear of its card.
     let inside = Eye {
         target: [EYE[0], EYE[1], 0.],
         distance: EYE[2],
-        focal: 0.86,
-        center: [0.45, 0.47],
+        focal: 0.956,
+        center: [0.5, MIDDLE],
         ..Eye::default()
     };
     Route::through(outside, inside)
@@ -256,11 +226,8 @@ struct Made {
     felt: Option<usize>,
     /// What has to be there: where you are.
     level: Level,
-    chosen: Option<Group>,
-    /// How far the other threads have dimmed, 0 to 1.
-    dim: f32,
     appearance: rndr_ui::Appearance,
-    /// The size words are set at, which the reading zoom changes.
+    /// How large words are set.
     words: f32,
 }
 
@@ -273,26 +240,20 @@ pub(in super::super) struct Orb {
     /// Which thread is on each lane, and what's at each place along it. What
     /// stays keeps its place when something else comes or goes.
     lanes: [Option<Group>; LANES.len()],
-    beads: [[Option<Thing>; BEADS]; LANES.len()],
+    beads: [Vec<Option<Thing>>; LANES.len()],
     pearls: Vec<Pearl>,
     /// Each pearl's words, in the same order.
     labels: Vec<Entity>,
     made: Option<Made>,
-    /// The thread chosen, and the one the others dim round: it stays while
-    /// they brighten again.
+    /// The thread chosen, which a pearl chosen from it goes back to.
     chosen: Option<Group>,
-    lit: Option<Group>,
     /// Where you were when this last looked. None when it hasn't yet, so
     /// the camera goes there instead of the other way round.
     seen: Option<Level>,
     /// The camera is inside, or on its way there.
-    inside: bool,
-    /// The person has been inside, and has chosen something: the hints on
-    /// how to stop showing.
-    entered: bool,
-    chose: bool,
+    pub(in super::super) inside: bool,
     /// This device can't draw it.
-    unsupported: bool,
+    pub(in super::super) unsupported: bool,
     /// The window is in the background, and whether to sway again after.
     away: bool,
     resume: bool,
@@ -305,8 +266,6 @@ impl Orb {
             attic: self.attic,
             pearls: self.pearls,
             labels: self.labels,
-            entered: self.entered,
-            chose: self.chose,
             ..Self::default()
         }
     }
@@ -387,37 +346,16 @@ pub(super) fn named(map: &Scene, q: &str, region: Option<Region>) -> Option<Grou
         .map(|k| map.group_of(k))
 }
 
-/// What a thread's name says under it: when a session was, or what it is.
-fn kind(c: &Cluster) -> String {
+/// What a thread's name says under it: when a session was, who a circle of
+/// people is, or the newest thing on it.
+fn about(map: &Scene, k: usize) -> String {
+    let c = &map.clusters[k];
+    let on = map.within(k);
+    let title = |&i: &usize| map.chips[i].title.clone();
     match c.region {
         Region::Lately => c.when.clone(),
-        Region::Projects => "Project".into(),
-        region => region.title().into(),
-    }
-}
-
-pub(super) fn caption(s: &State) -> String {
-    let o = &s.orb;
-    if o.unsupported {
-        return "This device can't draw the orb. Space and List show the same things.".into();
-    }
-    match &s.space.level {
-        _ if s.space.fresh => "Nothing here yet. Tell Medousa something below.".into(),
-        Level::Group(g) => {
-            let all = s.space.scene.group(g).map_or(0, |k| {
-                let chips = &s.space.scene.chips;
-                chips.iter().filter(|c| c.cluster == k).count()
-            });
-            if all > BEADS {
-                format!("The newest {BEADS}. Ask below for anything else in it.")
-            } else {
-                String::new()
-            }
-        }
-        Level::Item(_) => String::new(),
-        _ if o.inside && !o.chose => "Choose a thread or a pearl · Esc to go back".into(),
-        _ if !o.inside && !o.entered => "Scroll to go inside · Drag to turn".into(),
-        _ => String::new(),
+        Region::People => and(&on.iter().take(3).map(title).collect::<Vec<_>>()),
+        _ => on.first().map(title).unwrap_or_default(),
     }
 }
 
@@ -435,17 +373,9 @@ pub(in super::super) fn out(s: &mut State) {
 
 /// Shows the profile another way, on the same thing where that has it.
 pub(in super::super) fn switch(s: &mut State, mode: Mode) {
-    if mode == Mode::Orb && s.mode != Mode::Orb {
-        let to = match (&s.selected, &s.space.level) {
-            (Some(sel), _) => Level::Item(Thing::of(sel)),
-            (None, Level::Group(g)) => Level::Group(g.clone()),
-            (None, _) => Level::All,
-        };
-        let to = if s.space.scene.has(&to) {
-            to
-        } else {
-            Level::All
-        };
+    if mode == Mode::Space && s.mode != Mode::Space {
+        let to = s.selected.as_ref().map(|sel| Level::Item(Thing::of(sel)));
+        let to = to.filter(|to| s.space.scene.has(to)).unwrap_or(Level::All);
         visit(s, to);
         s.orb.seen = None;
     }
@@ -465,17 +395,8 @@ pub(in super::super) fn park(w: &mut World, s: &mut State) {
     set_parent(w, view.view, attic);
 }
 
-/// The orb, below the header, under the same glass as the space.
-pub(in super::super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
-    s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
-    let well = w.spawn((Layout {
-        width: Size::Fill,
-        height: Size::Fill,
-        min_width: 0.,
-        min_height: 0.,
-        ..Layout::column()
-    },));
-    set_parent(w, well, parent);
+/// The orb, filling `parent` with its corners rounded by `radius`.
+pub(in super::super) fn view(w: &mut World, s: &mut State, parent: Entity, radius: f32) {
     let orb = match s.orb.view.filter(|v| w.is_alive(v.view)) {
         Some(view) => view,
         None => {
@@ -487,15 +408,25 @@ pub(in super::super) fn view(w: &mut World, s: &mut State, parent: Entity, card:
         }
     };
     s.orb.view = Some(orb);
-    set_parent(w, orb.view, well);
+    set_parent(w, orb.view, parent);
     w.insert(orb.view, Absolute::fill(0.));
-    let radius = sky_radius(w);
     if let Some(slot) = w.get_mut::<EffectSlot>(orb.view) {
         slot.backdrop = true;
         slot.data[0] = radius;
     }
-    overlay(w, s, well);
-    well
+}
+
+/// Puts the keyboard on the orb.
+pub(in super::super) fn focus(w: &mut World, s: &State) {
+    if let Some(orb) = s.orb.view {
+        request_focus(w, orb.surface);
+    }
+}
+
+/// Whether the keyboard is on the orb.
+pub(in super::super) fn focused(w: &World, s: &State) -> bool {
+    let at = w.resource::<Focus>().and_then(|f| f.entity);
+    at.is_some() && at == s.orb.view.map(|v| v.surface)
 }
 
 /// Draws the view with rounded corners, instead of as `SpaceRenderer` would.
@@ -551,14 +482,9 @@ pub(in super::super) fn update(w: &mut World, s: &mut State) {
         // Nothing else moved you, so follow the camera.
         let spot = chosen.and_then(|id| s.orb.pearls.iter().find(|p| p.id == id));
         if let Some(to) = spot.map(|p| p.spot.level()) {
-            s.orb.chose = true;
             go(s, to);
-        } else {
-            match (&s.space.level, &reached) {
-                (Level::Item(_), Reached::Inside | Reached::Outside)
-                | (Level::Group(_), Reached::Outside) => out(s),
-                _ => {}
-            }
+        } else if s.space.level != Level::All && !matches!(reached, Reached::Focused(_)) {
+            out(s);
         }
     }
     match way {
@@ -582,9 +508,6 @@ pub(in super::super) fn update(w: &mut World, s: &mut State) {
         }),
         _ => None,
     };
-    if s.orb.chosen.is_some() {
-        s.orb.lit = s.orb.chosen.clone();
-    }
     compose(w, s, orb);
     steer(w, s, orb);
     s.orb.seen = Some(s.space.level.clone());
@@ -592,7 +515,6 @@ pub(in super::super) fn update(w: &mut World, s: &mut State) {
     let inside = w
         .get::<SpaceView>(orb.view)
         .is_some_and(|v| v.travel.level() != Reached::Outside);
-    s.orb.entered |= inside;
     if (inside, unsupported) != (s.orb.inside, s.orb.unsupported) {
         s.orb.inside = inside;
         s.orb.unsupported = unsupported;
@@ -606,44 +528,27 @@ fn steer(w: &mut World, s: &State, orb: rndr_space::Space) {
         return;
     };
     let reached = view.travel.level();
-    match &s.space.level {
-        Level::Item(t) => {
-            let id = Spot::Thing(t.clone()).id();
-            if reached != Reached::Focused(id.clone()) && view.choose(&id) {
-                view.take_chosen();
-            }
-        }
-        // A thread is seen whole, from among them.
-        Level::Group(_) => match reached {
-            Reached::Outside => view.travel.enter(),
-            Reached::Inside => {}
-            Reached::Focused(_) => {
+    let spot = match &s.space.level {
+        Level::Item(t) => Spot::Thing(t.clone()),
+        Level::Group(g) => Spot::Group(g.clone()),
+        Level::All => {
+            if matches!(reached, Reached::Focused(_)) {
                 view.travel.back();
             }
-        },
-        Level::All | Level::Region(_) => {
-            // Scrolling out of a chosen thread lets go of it first.
-            let left = matches!(s.orb.seen, Some(Level::Group(_)));
-            match reached {
-                Reached::Focused(_) => {
-                    view.travel.back();
-                }
-                Reached::Outside if left => view.travel.enter(),
-                _ => {}
-            }
+            return;
         }
+    };
+    let id = spot.id();
+    if reached != Reached::Focused(id.clone()) && view.choose(&id) {
+        view.take_chosen();
     }
 }
 
 // --------------------------------------------------------------- the scene
 
-/// Threads the orb with what the space holds, when that or where you are
+/// Threads the orb with what Medousa knows, when that or where you are
 /// changed.
 fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
-    let goal = if s.orb.chosen.is_some() { 1. } else { 0. };
-    let ease = |secs: f64| Anim::new(Curve::tween(secs as f32, Easing::EaseInOut));
-    motion::animate_value(w, CHOSEN, goal, ease(FOCUS_TIME));
-    let dim = motion::value_of(w, CHOSEN).unwrap_or(goal);
     let Some(ui) = w.resource::<UiTheme>().cloned() else {
         return;
     };
@@ -651,10 +556,8 @@ fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
         built: s.space.made,
         felt: s.felt,
         level: s.space.level.clone(),
-        chosen: s.orb.lit.clone(),
-        dim,
         appearance: ui.appearance,
-        words: ui.typography(Typography::Emphasis).size,
+        words: ui.text_scale,
     };
     if s.orb.made.as_ref() == Some(&made) {
         return;
@@ -683,7 +586,7 @@ fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
             Strand::new(format!("current:{id}"), world(knots))
                 .color(*color)
                 .spread(0.03)
-                .brightness(0.46 * (1. - 0.6 * dim))
+                .brightness(0.46)
                 .fibers(96)
         })
         .collect();
@@ -692,39 +595,27 @@ fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
     for (n, lane) in LANES.iter().enumerate() {
         let held = s.orb.lanes[n].clone();
         let Some((group, k)) = held.and_then(|g| map.group(&g).map(|k| (g, k))) else {
-            s.orb.beads[n] = Default::default();
+            s.orb.beads[n].clear();
             continue;
         };
-        let mut chips: Vec<usize> = (0..map.chips.len())
-            .filter(|&i| map.chips[i].cluster == k)
-            .collect();
-        // The space keeps a session's notes after its memories.
-        chips.sort_by(|&a, &b| map.chips[b].fresh.total_cmp(&map.chips[a].fresh));
         let must = at.filter(|&i| map.chips[i].cluster == k);
-        let on: Vec<Thing> = cut(chips, BEADS, must)
+        let on: Vec<Thing> = cut(map.within(k), lane.beads.len(), must)
             .into_iter()
             .map(|i| map.chips[i].thing.clone())
             .collect();
+        s.orb.beads[n].resize(lane.beads.len(), None);
         keep(&mut s.orb.beads[n], &on);
 
-        // Round a chosen thread the others dim.
-        let light = if s.orb.lit.as_ref() == Some(&group) {
-            1. + 0.3 * dim
-        } else {
-            1. - 0.86 * dim
-        };
+        // The first shows from outside, and leads.
         let first = n == 0;
         let thread = Spot::Group(group.clone());
-        let strand = Strand::new(thread.id(), world(lane.knots))
-            .color(lane.color)
-            .brightness(light);
-        strands.push(if first {
-            strand.spread(0.024).core(1.62 * light).through(0.02)
-        } else {
-            strand.core(0.25 * light)
+        let strand = Strand::new(thread.id(), world(lane.knots)).color(lane.color);
+        strands.push(match n {
+            0 => strand.spread(0.024).core(1.62).through(0.02),
+            3 => strand.taper(3., 0.65),
+            _ => strand,
         });
 
-        let cluster = &map.clusters[k];
         let mut pearl = |spot: Spot, title: &str, detail: String, t: f32, r: f32, c: Color| {
             let id = spot.id();
             // Two things with one id can't both be chosen.
@@ -739,7 +630,7 @@ fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
             let point = Point::on(id.clone(), thread.id(), t)
                 .named(said)
                 .radius(r)
-                .color(scaled(c, light));
+                .color(c);
             points.push(if first && matches!(spot, Spot::Group(_)) {
                 point.beacon()
             } else {
@@ -749,44 +640,34 @@ fn compose(w: &mut World, s: &mut State, orb: rndr_space::Space) {
                 id,
                 spot,
                 lane: n,
-                title: clip(title, 34),
-                detail,
+                title: clip(title, 32),
+                detail: clip(&detail, 40),
             });
         };
-        let r = if first { 13. } else { 10.5 };
+        let r = if first { 13. } else { 10. };
+        let title = &map.clusters[k].title;
         pearl(
             thread.clone(),
-            &cluster.title,
-            kind(cluster),
+            title,
+            about(map, k),
             lane.head,
             r,
             lane.color,
         );
-        for (thing, t) in s.orb.beads[n].iter().zip(lane.beads) {
+        for (thing, &t) in s.orb.beads[n].iter().zip(lane.beads) {
             let Some(i) = thing.as_ref().and_then(|t| map.chip(t)) else {
                 continue;
             };
             let c = &map.chips[i];
-            // A memory's colour says how it felt; anything else takes its
-            // thread's.
-            let hue = match c.tint {
-                Tint::Posture(_) => color(&ui, c.tint),
-                Tint::Plain => lane.color,
-            };
-            let hue = if felt_shows(map, i, s.felt) {
-                hue
-            } else {
-                scaled(hue, 0.12)
+            // Pearls take their thread's colour. Looking for a feeling, the
+            // memories that have it take its own and the rest go out.
+            let hue = match (s.felt, c.tint) {
+                (Some(_), Tint::Posture(p)) if felt_shows(map, i, s.felt) => color(&ui, p),
+                (Some(_), _) => scaled(lane.color, 0.12),
+                (None, _) => lane.color,
             };
             let spot = Spot::Thing(c.thing.clone());
-            pearl(
-                spot,
-                &c.title,
-                c.detail.clone(),
-                t,
-                (c.r * 0.72) as f32,
-                hue,
-            );
+            pearl(spot, &c.title, c.detail.clone(), t, BEAD, hue);
         }
     }
     // Every id and number above is checked here; a scene that isn't sound
@@ -821,7 +702,7 @@ fn name(w: &mut World, s: &mut State, orb: rndr_space::Space, ui: &UiTheme, pear
     let hug = Layout {
         width: Size::Hug,
         height: Size::Hug,
-        gap: 1.,
+        gap: 3.,
         ..Layout::column()
     };
     for p in pearls {
@@ -836,15 +717,15 @@ fn name(w: &mut World, s: &mut State, orb: rndr_space::Space, ui: &UiTheme, pear
             Opacity(0.),
         ));
         set_parent(w, label, orb.surface);
-        let thread = matches!(p.spot, Spot::Group(_));
-        let title = if thread {
-            Typography::Emphasis
-        } else {
-            Typography::Label
+        // The first thread leads; what's on a thread is quieter than its name.
+        let (title, detail) = match (&p.spot, p.lane) {
+            (Spot::Group(_), 0) => (22., 14.5),
+            (Spot::Group(_), _) => (18., 13.5),
+            _ => (14.5, 12.5),
         };
-        for (words, role, color) in [
-            (&p.title, title, BRIGHT),
-            (&p.detail, Typography::Caption, SOFT),
+        for (words, size, weight, color) in [
+            (&p.title, title, 620, BRIGHT),
+            (&p.detail, detail, 420, SOFT),
         ] {
             if words.is_empty() {
                 continue;
@@ -853,7 +734,12 @@ fn name(w: &mut World, s: &mut State, orb: rndr_space::Space, ui: &UiTheme, pear
                 color: Some(color),
                 ..Label::new(words.clone())
             };
-            let e = w.spawn((hug, line, ui.typography(role), rndr_core::LabelBox::CONTENT));
+            let style = rndr_core::TextStyle {
+                size: size * ui.text_scale,
+                weight,
+                ..ui.typography(Typography::Emphasis)
+            };
+            let e = w.spawn((hug, line, style, rndr_core::LabelBox::CONTENT));
             set_parent(w, e, label);
         }
         s.orb.labels.push(label);
@@ -861,12 +747,17 @@ fn name(w: &mut World, s: &mut State, orb: rndr_space::Space, ui: &UiTheme, pear
 }
 
 /// Puts names beside the pearls that show them: every thread's from among
-/// them, a chosen thread's own pearls', and whatever the pointer or the
-/// keyboard is on.
+/// them, what's on a chosen thread, and whatever the pointer or the keyboard
+/// is on. What has a card open is named there.
 pub(in super::super) fn label(w: &mut World, s: &mut State) {
     let Some(orb) = s.orb.view.filter(|v| w.is_alive(v.view)) else {
         return;
     };
+    let near = w
+        .get::<SpaceView>(orb.view)
+        .and_then(|v| v.travel.focus())
+        .map_or(0., |(_, amount)| amount);
+    view::stage::arrive(w, s, near);
     let keyboard = focus_ring_visible(w, orb.surface);
     let Some(view) = w.get::<SpaceView>(orb.view) else {
         return;
@@ -881,12 +772,12 @@ pub(in super::super) fn label(w: &mut World, s: &mut State) {
         .pearls
         .iter()
         .map(|p| {
-            let named = match (&s.orb.chosen, &p.spot) {
-                (Some(g), _) => s.orb.lanes[p.lane].as_ref() == Some(g),
-                (None, Spot::Group(_)) => true,
-                (None, Spot::Thing(_)) => false,
+            let named = match (&s.space.level, &p.spot) {
+                (Level::All, spot) => matches!(spot, Spot::Group(_)),
+                (Level::Group(g), Spot::Thing(_)) => s.orb.lanes[p.lane].as_ref() == Some(g),
+                _ => false,
             };
-            open && (named || on.as_ref() == Some(&p.id))
+            open && p.spot.level() != s.space.level && (named || on.as_ref() == Some(&p.id))
         })
         .collect();
     let asked: Vec<usize> = (0..wanted.len()).filter(|&n| wanted[n]).collect();
@@ -906,18 +797,7 @@ pub(in super::super) fn label(w: &mut World, s: &mut State) {
             }
         })
         .collect();
-    let clear: Vec<Rect> = s
-        .space
-        .glass(s.space.size.map(f64::from))
-        .into_iter()
-        .map(|[x, y, w, h]| Rect {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        })
-        .filter(|r| r.w > 0. && r.h > 0.)
-        .collect();
+    let clear = view::stage::covered(w, s, orb.surface);
     let placed = match w.get_mut::<SpaceView>(orb.view) {
         Some(view) => view.place_labels(&tags, &clear),
         None => return,

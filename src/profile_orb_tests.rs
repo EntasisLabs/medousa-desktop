@@ -2,14 +2,13 @@ use super::*;
 use rndr_space::Level as Reached;
 use space::{Group, Level, Region, Thing, orb};
 
-/// The profile on its orb, with everything answered and flights as cuts.
+/// The profile open, with everything answered and flights as cuts.
 fn open_orb() -> (App, tempfile::TempDir) {
     let (app, dir) = open_space();
-    (enter_mode(app), dir)
+    (enter(app), dir)
 }
-fn enter_mode(mut app: App) -> App {
+fn enter(mut app: App) -> App {
     still(&mut app, true);
-    run(app.world_mut(), Action::Mode(Mode::Orb));
     settle(&mut app);
     app
 }
@@ -95,7 +94,7 @@ fn thread_names(app: &App) -> Vec<String> {
 fn projects_and_sessions_are_threads_you_go_into_and_back_out_of() {
     let (mut app, _dir) = open_orb();
     assert_eq!(reached(&app), Reached::Outside);
-    assert_eq!(crumbs(&app), ["Everything"]);
+    assert!(!says(&app, "Memories"), "nowhere to go back to yet");
     let shown = threads(&app);
     // Its note was written just now, so this session shows from outside, and
     // the note comes before what was remembered earlier.
@@ -109,7 +108,7 @@ fn projects_and_sessions_are_threads_you_go_into_and_back_out_of() {
         thread(&app, "launch"),
         ["Ship the launch page", "Write the press note"]
     );
-    // Both projects and both sessions, and what else is known.
+    // Both projects and both sessions.
     let names = thread_names(&app);
     assert!(names.contains(&"medousa".into()), "{names:?}");
     assert!(names.iter().any(|n| n.starts_with("Memory a")), "{names:?}");
@@ -125,48 +124,36 @@ fn projects_and_sessions_are_threads_you_go_into_and_back_out_of() {
         .collect();
     assert_eq!(named.len(), names.len(), "each thread is named: {named:?}");
 
-    // A thread names its own pearls, and the camera stays among them.
+    // Choosing a thread flies to it, names what's on it and opens its card.
     let launch = group(Region::Projects, "launch");
     choose(&mut app, &launch);
-    assert_eq!(
-        (level(&app), reached(&app)),
-        (launch.clone(), Reached::Inside)
-    );
-    assert_eq!(crumbs(&app), ["Everything", "launch"]);
+    assert_eq!(level(&app), launch);
+    assert!(matches!(reached(&app), Reached::Focused(_)));
+    assert_eq!(crumbs(&app), ["Memories", "launch"]);
+    assert!(says(&app, "2 pieces of work"));
     let named: Vec<String> = orb::names_of(app.world(), state(app.world()))
         .into_iter()
         .map(|n| n.0)
         .collect();
-    // Text measures about twice as wide here as it does drawn, so one may
-    // not fit; pointing at its pearl names it all the same.
-    let own = ["launch", "Ship the launch page", "Write the press note"];
-    assert_eq!(named[0], "launch");
+    let own = ["Ship the launch page", "Write the press note"];
     assert!(named.iter().all(|n| own.contains(&n.as_str())), "{named:?}");
-    for (id, title) in [("w1", own[1]), ("w2", own[2])] {
-        let pearl = Level::Item(Thing::Work(id.into()));
-        let at = orb::pearl_at(app.world(), state(app.world()), &pearl).unwrap();
-        pointer(&mut app, at, false, false, false);
-        settle(&mut app);
-        let names = orb::names_of(app.world(), state(app.world()));
-        assert!(names.iter().any(|n| n.0 == title), "{title}: {names:?}");
-    }
 
-    // A pearl opens the card the space does.
+    // What's on it opens its own card.
     let page = Level::Item(Thing::Work("w1".into()));
-    choose(&mut app, &page);
+    let open = doing(&app, |a| matches!(a, Action::Visit(to) if *to == page));
+    press(&mut app, open.expect("a row for it"));
+    settle(&mut app);
     assert_eq!(level(&app), page);
     assert!(matches!(reached(&app), Reached::Focused(_)));
     let s = state(app.world());
     assert_eq!(s.selected, Some(Selected::Work("w1".into())));
     assert!(s.card.is_some_and(|e| app.world().is_alive(e)));
-    assert_eq!(
-        crumbs(&app),
-        ["Everything", "launch", "Ship the launch page"]
-    );
+    assert_eq!(crumbs(&app), ["Memories", "launch", "Ship the launch page"]);
 
     // And back out, a level at a time.
     escape(&mut app);
-    assert_eq!((level(&app), reached(&app)), (launch, Reached::Inside));
+    assert_eq!(level(&app), launch);
+    assert!(matches!(reached(&app), Reached::Focused(_)));
     assert_eq!(state(app.world()).selected, None);
     escape(&mut app);
     assert_eq!((level(&app), reached(&app)), (Level::All, Reached::Inside));
@@ -175,16 +162,11 @@ fn projects_and_sessions_are_threads_you_go_into_and_back_out_of() {
 }
 
 #[test]
-fn its_tab_shows_it_and_the_others_leave_it() {
+fn the_profile_opens_on_the_orb_and_the_switch_goes_to_the_list_and_back() {
     let (mut app, _dir) = open_space();
     still(&mut app, true);
     assert_eq!(state(app.world()).mode, Mode::Space, "to start with");
-    for (tab, mode) in [
-        ("Orb", Mode::Orb),
-        ("List", Mode::List),
-        ("Orb", Mode::Orb),
-        ("Space", Mode::Space),
-    ] {
+    for (tab, mode) in [("List", Mode::List), ("Space", Mode::Space)] {
         settle(&mut app);
         let w = app.world();
         let label = w
@@ -203,20 +185,21 @@ fn its_tab_shows_it_and_the_others_leave_it() {
 fn a_pearl_chosen_from_among_the_threads_goes_back_there() {
     let (mut app, _dir) = open_orb();
     scroll(&mut app, 400.);
-    let page = Level::Item(Thing::Work("w1".into()));
-    choose(&mut app, &page);
-    assert_eq!(level(&app), page);
+    let memory = Level::Item(Thing::Memory("a2".into()));
+    choose(&mut app, &memory);
+    assert_eq!(level(&app), memory);
     // Closing its card is the way out too.
     run(app.world_mut(), Action::Close);
     settle(&mut app);
     assert_eq!((level(&app), reached(&app)), (Level::All, Reached::Inside));
     // The breadcrumb leads to its thread, and scrolling out lets go of that
     // before it leaves the orb.
-    choose(&mut app, &page);
-    let launch = group(Region::Projects, "launch");
-    run(app.world_mut(), Action::Visit(launch.clone()));
+    choose(&mut app, &memory);
+    let thread = group(Region::Lately, "a");
+    run(app.world_mut(), Action::Visit(thread.clone()));
     settle(&mut app);
-    assert_eq!((level(&app), reached(&app)), (launch, Reached::Inside));
+    assert_eq!(level(&app), thread);
+    assert!(matches!(reached(&app), Reached::Focused(_)));
     scroll(&mut app, -60.);
     assert_eq!((level(&app), reached(&app)), (Level::All, Reached::Inside));
     scroll(&mut app, -400.);
@@ -290,7 +273,7 @@ fn it_holds_still_while_the_window_is_in_the_background() {
 #[test]
 fn asking_brings_in_what_does_not_show() {
     let (app, _dir) = open_space_with(many_tasks(30), vec![]);
-    let mut app = enter_mode(app);
+    let mut app = enter(app);
     let all: Vec<String> = threads(&app)
         .into_iter()
         .flatten()
@@ -318,39 +301,27 @@ fn asking_brings_in_what_does_not_show() {
 }
 
 #[test]
-fn the_space_and_the_orb_keep_the_same_place() {
-    let (mut app, _dir) = open_space();
-    still(&mut app, true);
+fn the_list_and_the_orb_keep_the_same_place() {
+    let (mut app, _dir) = open_orb();
     let memory = Level::Item(Thing::Memory("a2".into()));
     space::go(state_mut(app.world_mut()), memory.clone());
     settle(&mut app);
-    let mut app = enter_mode(app);
-    assert_eq!(level(&app), memory);
-    assert!(matches!(reached(&app), Reached::Focused(_)));
     let surface = orb_surface(&app);
-    run(app.world_mut(), Action::Mode(Mode::Space));
+    run(app.world_mut(), Action::Mode(Mode::List));
     settle(&mut app);
     let s = state(app.world());
-    assert_eq!((s.mode, &s.space.level), (Mode::Space, &memory));
     assert_eq!(s.selected, Some(Selected::Memory("a2".into())));
     assert!(
         !rndr_core::interaction_visible(app.world(), surface),
-        "put away while the space shows"
+        "put away while the list shows"
     );
-
-    // What the list has open, too; and an area, which the orb doesn't have,
-    // is everything.
-    run(app.world_mut(), Action::Mode(Mode::List));
+    // What's chosen in the list is what's open on the way back.
     run(app.world_mut(), Action::Select(Selected::Work("w3".into())));
-    run(app.world_mut(), Action::Mode(Mode::Orb));
+    run(app.world_mut(), Action::Mode(Mode::Space));
     settle(&mut app);
     assert_eq!(level(&app), Level::Item(Thing::Work("w3".into())));
+    assert!(matches!(reached(&app), Reached::Focused(_)));
     assert_eq!(orb_surface(&app), surface);
-    run(app.world_mut(), Action::Mode(Mode::Space));
-    space::go(state_mut(app.world_mut()), Level::Region(Region::People));
-    run(app.world_mut(), Action::Mode(Mode::Orb));
-    settle(&mut app);
-    assert_eq!((level(&app), reached(&app)), (Level::All, Reached::Inside));
 }
 
 #[test]
@@ -362,7 +333,7 @@ fn every_thread_is_named_clear_of_the_others_and_of_the_glass() {
             } else {
                 open_space()
             };
-            let mut app = enter_mode(app);
+            let mut app = enter(app);
             app.world_mut()
                 .insert_resource(Viewport::new(size[0], size[1]));
             scroll(&mut app, 400.);
@@ -370,18 +341,20 @@ fn every_thread_is_named_clear_of_the_others_and_of_the_glass() {
             pointer(&mut app, [1., 1.], false, false, false);
             settle(&mut app);
             let threads = thread_names(&app).len();
-            let whole = names_hold(&app, size);
+            let named = names_hold(&app, size);
             if size[0] >= 1000. {
-                assert_eq!(whole, threads, "each thread at {size:?}, busy {busy}");
+                assert_eq!(named, threads, "each thread at {size:?}, busy {busy}");
             }
-            let chosen = group(Region::Projects, if busy { "repo0" } else { "launch" });
-            space::go(state_mut(app.world_mut()), chosen);
+            // Flown to one, its card is clear of its pearl.
+            let to = group(Region::Projects, if busy { "repo0" } else { "launch" });
+            space::go(state_mut(app.world_mut()), to.clone());
             settle(&mut app);
-            let pearls = names_hold(&app, size);
-            if size[0] >= 1000. {
-                // Short names all fit; see above for longer ones.
-                assert!(pearls >= if busy { 6 } else { 2 }, "its pearls at {size:?}");
-            }
+            settle(&mut app);
+            names_hold(&app, size);
+            let at = orb::pearl_at(app.world(), state(app.world()), &to).unwrap();
+            let card = view::stage::card(app.world(), state(app.world())).unwrap();
+            let card = *app.world().get::<Rect>(card).unwrap();
+            assert!(card.y > at[1] + 14., "{card:?} over {at:?} at {size:?}");
         }
     }
 }
@@ -391,9 +364,7 @@ fn names_hold(app: &App, size: [f32; 2]) -> usize {
     let s = state(app.world());
     let names = orb::names_of(app.world(), s);
     let room = s.space.size;
-    let glass = space::glass(s, room.map(f64::from))
-        .map(|g| g.map(|v| v as f32))
-        .map(|[x, y, w, h]| Rect { x, y, w, h });
+    let glass = view::stage::covered(app.world(), s, orb_surface(app));
     let hits = |a: &Rect, b: &Rect| {
         a.x + 1. < b.x + b.w && b.x + 1. < a.x + a.w && a.y + 1. < b.y + b.h && b.y + 1. < a.y + a.h
     };
@@ -422,7 +393,7 @@ fn work_without_an_id_does_not_stop_the_rest_showing() {
         );
     }
     let (app, _dir) = open_space_with(Value::Array(work), notes());
-    let app = enter_mode(app);
+    let app = enter(app);
     let scene = orb::view_of(app.world(), state(app.world())).scene();
     assert!(scene.point("work:w1").is_some() && scene.point("work:w3").is_some());
 }
@@ -430,7 +401,7 @@ fn work_without_an_id_does_not_stop_the_rest_showing() {
 #[test]
 fn a_new_profile_and_another_workshop_have_an_orb_too() {
     let (app, _dir) = blank();
-    let mut app = enter_mode(app);
+    let mut app = enter(app);
     assert!(thread_names(&app).is_empty());
     scroll(&mut app, 400.);
     assert_eq!(reached(&app), Reached::Inside);
@@ -487,10 +458,22 @@ fn profile_orb_visual_acceptance() {
     capture(&mut app, "profile-orb-narrow", [760, 700], true);
 
     let (app, _dir) = open_space_with(many_tasks(30), notes());
-    let mut app = enter_mode(app);
+    let mut app = enter(app);
     app.world_mut().insert_resource(Viewport::new(1280., 860.));
     scroll(&mut app, 400.);
     capture(&mut app, "profile-orb-busy", wide, true);
     space::go(state_mut(app.world_mut()), group(Region::Projects, "repo0"));
     capture(&mut app, "profile-orb-busy-thread", wide, true);
+    space::go(state_mut(app.world_mut()), Level::All);
+    space::ask(state_mut(app.world_mut()), "kites");
+    capture(&mut app, "profile-orb-unknown", wide, true);
+    run(app.world_mut(), Action::Asking(false));
+    run(app.world_mut(), Action::Felt(Some(0)));
+    capture(&mut app, "profile-orb-felt", [900, 700], true);
+
+    let (app, _dir) = blank();
+    let mut app = enter(app);
+    app.world_mut().insert_resource(Viewport::new(1280., 860.));
+    capture(&mut app, "profile-orb-new", wide, true);
+    capture(&mut app, "profile-orb-new-narrow", [760, 700], false);
 }

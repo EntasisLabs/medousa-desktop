@@ -7,6 +7,8 @@ use crate::{
     native_style::{self as style, ROW_HEIGHT},
     surfaces::{NAV_RADIUS, NAV_TARGET},
 };
+#[path = "profile_stage.rs"]
+pub(super) mod stage;
 use rndr_ui::{
     Avatar, AvatarProps, ProgressBar, Typography, UiId, UiStyle,
     controls::{ButtonProps, NavigationMeta, NavigationRow},
@@ -169,7 +171,7 @@ pub(super) fn avatar_sync(w: &mut World, s: &mut State, active: bool) {
                     height: Size::Px(RAIL_AVATAR),
                     ..Layout::column()
                 },
-                EffectSlot::new(atmosphere::AVATAR),
+                EffectSlot::new(super::avatar::AVATAR),
                 Align {
                     items: Items::Center,
                     justify: Justify::Center,
@@ -250,84 +252,25 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     let focused = w.resource::<Focus>().and_then(|x| x.entity);
     let refocus = s.teach.is_some_and(|f| focused == Some(f));
     let asking = s.ask.is_some_and(|f| focused == Some(f));
-    let space = focused.is_some() && focused == rndr_paint::pan_zoom::slot_entity(w, space::SLOT);
     // The orb keeps its camera and pictures from one drawing to the next.
+    let roaming = space::orb::focused(w, s);
     space::orb::park(w, s);
     clear(w, s.root);
     s.actions.clear();
     s.teach = None;
     s.ask = None;
     s.switch = None;
-    if s.mode.roams() && s.binding.is_some() {
-        // The header, then the space or the orb on its own sky, filling the
-        // rest with a narrow margin round it.
-        let main = node(
-            w,
-            s.root,
-            Layout {
-                width: Size::Fill,
-                height: Size::Fill,
-                min_width: 0.,
-                min_height: 0.,
-                ..Layout::column()
-            },
-        );
-        let head = node(
-            w,
-            main,
-            Layout {
-                width: Size::Fill,
-                min_width: 0.,
-                gap: 12.,
-                ..Layout::column()
-            },
-        );
-        w.insert(
-            head,
-            Padding {
-                top: 20.,
-                right: 24.,
-                bottom: 16.,
-                left: 24.,
-            },
-        );
-        top(w, s, head, false);
-        let room = node(
-            w,
-            main,
-            Layout {
-                width: Size::Fill,
-                height: Size::Fill,
-                min_width: 0.,
-                min_height: 0.,
-                ..Layout::column()
-            },
-        );
-        w.insert(
-            room,
-            Padding {
-                top: 0.,
-                right: 12.,
-                bottom: 12.,
-                left: 12.,
-            },
-        );
-        let well = if s.mode == Mode::Orb {
-            space::orb::view(w, s, room, SIDE)
-        } else {
-            space::view(w, s, room, SIDE)
-        };
-        if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
-            request_focus(w, slot);
-        }
+    s.card = None;
+    if s.mode == Mode::Space && s.binding.is_some() {
+        stage::draw(w, s);
         let field = if s.asking { s.ask } else { s.teach };
         if (refocus || asking || std::mem::take(&mut s.focus_bar))
             && let Some(field) = field
         {
             request_focus(w, field);
+        } else if roaming {
+            space::orb::focus(w, s);
         }
-        // The card floats over the space as glass.
-        side(w, s, well, true);
         return;
     }
     s.focus_bar = false;
@@ -364,7 +307,10 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         empty(w, page, "Connect to a workshop to see your profile.");
         return;
     }
-    top(w, s, page, true);
+    header(w, s, page);
+    teach_field(w, s, page);
+    importing(w, s, page);
+    failed(w, s, page);
     if refocus && let Some(field) = s.teach {
         request_focus(w, field);
     }
@@ -377,17 +323,11 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     memories(w, s, page);
     notes(w, s, page);
     let root = s.root;
-    side(w, s, root, false);
+    side(w, s, root, None);
 }
 
-/// Who the person is, the field to tell Medousa something (the space has
-/// its own bar for that), and what went wrong loading.
-fn top(w: &mut World, s: &mut State, page: Entity, teach: bool) {
-    header(w, s, page);
-    if teach {
-        teach_field(w, s, page);
-    }
-    importing(w, s, page);
+/// What went wrong loading.
+fn failed(w: &mut World, s: &State, page: Entity) {
     let Some(e) = s.error.clone() else {
         return;
     };
@@ -460,7 +400,7 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
             ..Default::default()
         },
     );
-    face(w, s, row);
+    face(w, s, row, HEADER_AVATAR);
     let words = node(
         w,
         row,
@@ -504,7 +444,7 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
             ..Layout::row()
         },
     );
-    let modes = [("Space", Mode::Space), ("Orb", Mode::Orb), ("List", Mode::List)];
+    let modes = [("Space", Mode::Space), ("List", Mode::List)];
     let [first, ..] = modes.map(|_| next());
     for (id, (_, mode)) in (first..).zip(modes) {
         s.actions.insert(id, Action::Mode(mode));
@@ -523,33 +463,27 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
 
 /// The person's orb, lit like the rail's, with their initials; a plain
 /// avatar until Medousa knows what to call them.
-fn face(w: &mut World, s: &State, row: Entity) {
+fn face(w: &mut World, s: &State, row: Entity, size: f32) {
     let Some(name) = s.name() else {
         let face = node(
             w,
             row,
             Layout {
-                width: Size::Px(HEADER_AVATAR),
-                height: Size::Px(HEADER_AVATAR),
+                width: Size::Px(size),
+                height: Size::Px(size),
                 ..Layout::column()
             },
         );
-        Avatar::mount(
-            w,
-            face,
-            UiId(1),
-            AvatarProps::new("You").size(HEADER_AVATAR),
-        )
-        .ok();
+        Avatar::mount(w, face, UiId(1), AvatarProps::new("You").size(size)).ok();
         return;
     };
     let orb = w.spawn((
         Layout {
-            width: Size::Px(HEADER_AVATAR),
-            height: Size::Px(HEADER_AVATAR),
+            width: Size::Px(size),
+            height: Size::Px(size),
             ..Layout::column()
         },
-        EffectSlot::new(atmosphere::AVATAR),
+        EffectSlot::new(super::avatar::AVATAR),
         Align {
             items: Items::Center,
             justify: Justify::Center,
@@ -629,7 +563,11 @@ fn summary(s: &State) -> String {
             .count()
     };
     let parts: Vec<String> = [
-        (count(&[Shelf::Person, Shelf::Connection]), "person", "people"),
+        (
+            count(&[Shelf::Person, Shelf::Connection]),
+            "person",
+            "people",
+        ),
         (count(&[Shelf::Preference]), "preference", "preferences"),
         (count(&[Shelf::Fact]), "fact", "facts"),
     ]
@@ -648,121 +586,6 @@ fn summary(s: &State) -> String {
 fn suggestion(s: &State) -> String {
     let example = EXAMPLES[s.entries.len() % EXAMPLES.len()];
     format!("Tell Medousa something, like {example}")
-}
-
-/// The space's bar along its foot: tell Medousa something, or ask what it
-/// knows, with what came of the last one above.
-pub(super) fn command_bar(w: &mut World, s: &mut State, dock: Entity, width: f32) {
-    let glass = node(
-        w,
-        dock,
-        Layout {
-            width: Size::Px(width),
-            padding: 6.,
-            gap: 2.,
-            ..Layout::column()
-        },
-    );
-    space::glass_sheet(w, glass);
-    let said = if s.asking {
-        s.space.said.clone()
-    } else {
-        s.notice.clone()
-    };
-    if let Some(said) = said {
-        let t = text(w, glass, &said, Typography::Caption);
-        quiet(w, t);
-        w.insert(
-            t,
-            Padding {
-                top: 4.,
-                left: 10.,
-                right: 10.,
-                bottom: 2.,
-            },
-        );
-    }
-    let row = node(
-        w,
-        glass,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(space::DOCK - 12.),
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        row,
-        Align {
-            items: Items::Center,
-            ..Default::default()
-        },
-    );
-    let modes = node(
-        w,
-        row,
-        Layout {
-            gap: 2.,
-            ..Layout::row()
-        },
-    );
-    let first = next();
-    next();
-    style::palette_tabs(
-        w,
-        modes,
-        first,
-        &[("Tell", !s.asking), ("Ask", s.asking)],
-        60.,
-    );
-    s.actions.insert(first, Action::Asking(false));
-    s.actions.insert(first + 1, Action::Asking(true));
-    let (text, placeholder, name) = if s.asking {
-        (
-            s.ask_text.clone(),
-            "Ask what Medousa knows: a name, a project, an area…".to_string(),
-            "Ask what Medousa knows",
-        )
-    } else {
-        (
-            s.teach_text.clone(),
-            suggestion(s),
-            "Tell Medousa something about you",
-        )
-    };
-    let field = w.spawn((
-        Layout {
-            width: Size::Fill,
-            min_width: 0.,
-            height: Size::Px(36.),
-            padding: 8.,
-            ..Layout::column()
-        },
-        Label::new(text),
-        Focusable,
-        Prompt {
-            submit_on_enter: true,
-            max_lines: 1,
-            ..Default::default()
-        },
-        Placeholder::new(placeholder),
-        Semantics {
-            name: Some(name.into()),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, field, row);
-    let busy = s.mutation.is_some();
-    if s.asking {
-        s.ask = Some(field);
-        let id = act(s, Action::Ask);
-        style::document_action(w, row, id, "Ask", true);
-    } else {
-        s.teach = Some(field);
-        let id = act(s, Action::Remember);
-        style::document_action(w, row, id, "Remember", !busy);
-    }
 }
 
 fn teach_field(w: &mut World, s: &mut State, page: Entity) {
@@ -950,7 +773,14 @@ fn memories(w: &mut World, s: &mut State, page: Entity) {
 
 /// A labelled value on a card, with a bar when it's a share, in `hue`
 /// when its colour means something.
-fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool, hue: Option<rndr_ui::Token>) {
+fn bar(
+    w: &mut World,
+    card: Entity,
+    name: &str,
+    value: f64,
+    scaled: bool,
+    hue: Option<rndr_ui::Token>,
+) {
     let block = node(
         w,
         card,
@@ -990,9 +820,33 @@ fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool, hue: O
     }
 }
 
-/// The card for what's selected: beside the list, or `floating` as glass
-/// over the right of the space.
-fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
+/// The card for what's open: beside the list, or `over` the orb at that
+/// width.
+fn side(w: &mut World, s: &mut State, parent: Entity, over: Option<f32>) {
+    if let (Some(wide), space::Level::Group(g)) = (over, &s.space.level) {
+        let Some(listed) = space::listed(s, g) else {
+            return;
+        };
+        let card = sheet(w, s, parent, over, listed.kind);
+        text(w, card, &listed.title, Typography::Heading);
+        let t = text(w, card, &listed.about, Typography::Caption);
+        quiet(w, t);
+        let rows = node(
+            w,
+            card,
+            Layout {
+                width: Size::Fill,
+                ..Layout::column()
+            },
+        );
+        for (title, detail, thing) in listed.things {
+            let id = act(s, Action::Visit(space::Level::Item(thing)));
+            // Half the row at most, so a name keeps the other half.
+            let detail = space::clip(&detail, (wide / 16.) as usize);
+            row(w, rows, id, &title, Some(detail), false);
+        }
+        return;
+    }
     let Some(sel) = s.selected.clone() else {
         return;
     };
@@ -1029,90 +883,13 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         s.selected = None;
         return;
     };
-    let card = node(
-        w,
-        parent,
-        Layout {
-            width: Size::Px(SIDE),
-            height: match (floating, s.card_fit) {
-                (true, Some(h)) => Size::Px(h),
-                (true, None) => Size::Hug,
-                (false, _) => Size::Fill,
-            },
-            gap: 12.,
-            padding: 18.,
-            ..Layout::column()
-        },
-    );
-    if floating {
-        w.insert(
-            card,
-            Absolute {
-                top: Some(space::BAR + 2. * space::GLASS),
-                right: Some(space::GLASS),
-                ..Default::default()
-            },
-        );
-        space::glass_sheet(w, card);
-    } else {
-        style::navigation_frame(w, card);
-    }
-    let head = node(
-        w,
-        card,
-        Layout {
-            width: Size::Fill,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        head,
-        Align {
-            items: Items::Center,
-            ..Default::default()
-        },
-    );
     let kind = match &entry {
         Card::Entry(e) => e.shelf.label(),
         Card::Memory(_) => "Memory",
         Card::Note(_) => "Note",
         Card::Work(_) => "Work",
     };
-    let k = text(w, head, kind, Typography::Secondary);
-    style::section_heading(w, k);
-    let id = act(s, Action::Close);
-    style::icon_action(w, head, id, Icon::X, "Close", true);
-    // Below its heading, a floating card scrolls once it would run past
-    // the foot of the space.
-    let card = if floating {
-        let clamped = s.card_fit.is_some();
-        let body = node(
-            w,
-            card,
-            Layout {
-                width: Size::Fill,
-                height: if clamped { Size::Fill } else { Size::Hug },
-                min_height: 0.,
-                gap: 12.,
-                ..Layout::column()
-            },
-        );
-        if clamped {
-            // Clear of the scroll bar.
-            w.insert(body, Scroll::default());
-            w.insert(
-                body,
-                Padding {
-                    right: 10.,
-                    ..Padding::default()
-                },
-            );
-        }
-        s.card = Some(body);
-        body
-    } else {
-        card
-    };
+    let card = sheet(w, s, parent, over, kind);
     match entry {
         Card::Work(v) => {
             text(
@@ -1268,8 +1045,8 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             }
         }
     }
-    // In the space, where else this shows up, to glide across to.
-    if s.mode.roams() {
+    // Over the orb, where else this shows up, to fly across to.
+    if over.is_some() {
         let also = space::also(s, &sel);
         if !also.is_empty() {
             let k = text(w, card, "Also shows up in", Typography::Secondary);
@@ -1279,6 +1056,81 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                 style::document_action(w, card, id, &label, true);
             }
         }
+    }
+}
+
+/// A card's frame: what kind of thing it's about and a way to close it.
+/// Returns where the rest of it goes.
+fn sheet(w: &mut World, s: &mut State, parent: Entity, over: Option<f32>, kind: &str) -> Entity {
+    let card = node(
+        w,
+        parent,
+        Layout {
+            width: Size::Px(over.unwrap_or(SIDE)),
+            height: match (over, s.card_fit) {
+                (Some(_), Some(h)) => Size::Px(h),
+                (Some(_), None) => Size::Hug,
+                (None, _) => Size::Fill,
+            },
+            gap: 12.,
+            padding: 18.,
+            ..Layout::column()
+        },
+    );
+    if over.is_some() {
+        stage::panel(w, card, 18.);
+    } else {
+        style::navigation_frame(w, card);
+    }
+    let head = node(
+        w,
+        card,
+        Layout {
+            width: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        head,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let k = text(w, head, kind, Typography::Secondary);
+    style::section_heading(w, k);
+    let id = act(s, Action::Close);
+    style::icon_action(w, head, id, Icon::X, "Close", true);
+    // Below its heading, a floating card scrolls once it would run past
+    // the pearl it's about.
+    if over.is_some() {
+        let clamped = s.card_fit.is_some();
+        let body = node(
+            w,
+            card,
+            Layout {
+                width: Size::Fill,
+                height: if clamped { Size::Fill } else { Size::Hug },
+                min_height: 0.,
+                gap: 12.,
+                ..Layout::column()
+            },
+        );
+        if clamped {
+            // Clear of the scroll bar.
+            w.insert(body, Scroll::default());
+            w.insert(
+                body,
+                Padding {
+                    right: 10.,
+                    ..Padding::default()
+                },
+            );
+        }
+        s.card = Some(body);
+        body
+    } else {
+        card
     }
 }
 
@@ -1379,7 +1231,7 @@ fn connected(w: &mut World, s: &mut State, card: Entity, links: &[memory::Link])
             .map(|n| (n.sync_key.clone(), n.context_summary.clone()));
         match found {
             Some((key, summary)) => {
-                let action = if s.mode.roams() {
+                let action = if s.mode == Mode::Space {
                     Action::Visit(space::Level::Item(space::Thing::Memory(key)))
                 } else {
                     Action::Select(Selected::Memory(key))
