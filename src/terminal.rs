@@ -30,6 +30,7 @@ use tokio_tungstenite::{
     },
 };
 
+const REFRESH_SIDEBAR: u64 = 0x5445_0007;
 const REFRESH: u64 = 0x5445_0001;
 const RECONNECT: u64 = 0x5445_0002;
 const NEW: u64 = 0x5445_0003;
@@ -409,6 +410,12 @@ async fn attach(
     ) {
         return Ok(());
     }
+    if let Some(server) = open.server.as_deref()
+        && !open.fresh
+        && servers::live_target(&session) != Some(server)
+    {
+        return Err("This SSH session is no longer available. Refresh the terminal list.".into());
+    }
     if !bindable(&session, &open.work) {
         return Err("Workshop returned a different shell authority".into());
     }
@@ -600,7 +607,7 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
         .as_array()
         .ok_or("Malformed workshop session list")?
         .iter()
-        .filter(|s| active_human(s))
+        .filter(|s| active_human(s) || servers::live_target(s).is_some())
         .cloned()
         .collect();
     sessions.sort_by_key(|s| s["session_id"].as_str().unwrap_or_default().to_owned());
@@ -1253,7 +1260,20 @@ fn show_shell(w: &mut World, d: &mut View, work: String, session: String) {
         d.status = "Detach a tab before opening more terminals (32 maximum).".into();
         d.redraw = true;
     } else {
+        let remote = d
+            .sessions
+            .iter()
+            .find(|s| s["session_id"].as_str() == Some(&session))
+            .and_then(servers::live_target)
+            .map(|target| (target.to_owned(), servers::name(d, target)));
         let id = add_tab(w, d, work, Some(session));
+        if let Some((target, name)) = remote
+            && let Some(p) = d.panes.get_mut(&id)
+            && p.server.is_none()
+        {
+            p.server = Some(target);
+            p.name = format!("SSH · {name}");
+        }
         connect(w, d, id, false);
     }
 }
@@ -1269,7 +1289,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         return false;
     };
     let handled = match *id {
-        REFRESH => {
+        REFRESH | REFRESH_SIDEBAR => {
             refresh(w, &mut d);
             true
         }
@@ -1406,6 +1426,9 @@ pub fn tick(w: &mut World) {
             match result {
                 Ok((projects, sessions)) => {
                     d.projects = projects;
+                    if sessions.iter().any(|s| servers::live_target(s).is_some()) {
+                        servers::request_list(w);
+                    }
                     d.sessions = sessions;
                     d.status.clear();
                 }
@@ -1416,6 +1439,7 @@ pub fn tick(w: &mut World) {
         }
         if let Fact::Servers(result) = u.fact {
             d.servers = result.map_or_else(Servers::Failed, Servers::Ready);
+            d.redraw = true;
             continue;
         }
         if let Fact::Ended { session, done } = u.fact {
@@ -1719,6 +1743,7 @@ fn landing(w: &mut World, d: &mut View, available: bool) {
         "Refresh",
         d.discovery.is_none(),
     );
+    servers::running(w, d, l.list, true);
     let sessions: Vec<_> = d
         .sessions
         .iter()
@@ -1789,6 +1814,19 @@ fn render(w: &mut World, d: &mut View) {
             true,
         );
     }
+    if available && !d.panes.is_empty() {
+        sidebar_row(
+            w,
+            d.sidebar,
+            REFRESH_SIDEBAR,
+            Icon::RefreshCw,
+            "Refresh sessions",
+            None,
+            false,
+            d.discovery.is_none(),
+        );
+    }
+    servers::running(w, d, d.sidebar, false);
     sidebar_heading(w, d.sidebar, "Running");
     let sessions: Vec<_> = d
         .sessions

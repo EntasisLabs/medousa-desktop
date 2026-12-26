@@ -1764,6 +1764,63 @@ fn saved_servers_attach_only_by_the_session_they_were_given() {
     assert!(choose(&list, "one", Some("remote")).is_err());
 }
 #[test]
+fn takeover_replays_the_selected_live_ssh_session_without_starting_another_login() {
+    let (mut app, mut opens, _updates) = fixture();
+    let w = app.world_mut();
+    let d = w.resource_mut::<ViewState>().unwrap().0.as_mut().unwrap();
+    d.servers = Servers::Ready(vec![Server {
+        id: "box".into(),
+        name: "Build box".into(),
+        address: "me@build".into(),
+    }]);
+    let live = json!({"session_id":"first","work_id":null,"root_kind":"ssh",
+        "argv":["ssh","-o","IdentitiesOnly=yes","-o","HostKeyAlias=box","-tt","build"],"exited":false});
+    let mut second = live.clone();
+    second["session_id"] = json!("second");
+    let mut dead = live.clone();
+    dead["session_id"] = json!("dead");
+    dead["exited"] = json!(true);
+    let mut task = live.clone();
+    task["root_kind"] = json!("scripts");
+    let mut unbound = live.clone();
+    unbound["argv"] = json!(["ssh", "build"]);
+    assert_eq!(servers::live_target(&live), Some("box"));
+    for invalid in [&dead, &task, &unbound] {
+        assert!(servers::live_target(invalid).is_none());
+    }
+    d.sessions = vec![live, second, dead, task, unbound];
+    d.redraw = true;
+    tick(w);
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    let offered: Vec<_> = d
+        .actions
+        .iter()
+        .filter_map(|(id, action)| match action {
+            Action::Attach(work, session) if work.is_empty() => Some((*id, session.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offered.len(), 4);
+    let ids: Vec<_> = offered
+        .iter()
+        .filter(|(_, s)| s == "second")
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(action(w, &HostIntent::Command(ids[0])));
+    let open = opens.try_recv().unwrap();
+    assert_eq!(open.server.as_deref(), Some("box"));
+    assert_eq!(open.session.as_deref(), Some("second"));
+    assert!(!open.fresh && !open.create && open.replay.is_some());
+    assert!(action(w, &HostIntent::Command(ids[1])));
+    assert!(opens.try_recv().is_err());
+    let d = w.resource::<ViewState>().unwrap().0.as_ref().unwrap();
+    assert_eq!(d.panes.len(), 1);
+    assert_eq!(d.selected, Some(open.tab));
+    assert_eq!(d.panes[&open.tab].name, "SSH · Build box");
+}
+
+#[test]
 fn a_saved_server_opens_a_named_pane() {
     let (mut app, mut opens, _) = fixture();
     let w = app.world_mut();
