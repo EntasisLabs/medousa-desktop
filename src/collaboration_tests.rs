@@ -966,3 +966,151 @@ fn thread_reply_wraps_incremental_appends_and_scrolls_caret_after_resize() {
         }
     }
 }
+
+fn completed(id: &str, reply: &str) -> WorkCardDetail {
+    let mut detail = row(id, Some("turn-1"));
+    detail.terminal = true;
+    detail.card.column = WorkBoardColumn::Done;
+    detail.worker_transcript.as_mut().unwrap().result_text = Some(reply.into());
+    detail
+}
+
+#[test]
+fn completion_history_links_only_the_recorded_worker_and_preserves_normal_replies() {
+    let mut app = fixture();
+    let reply = "I checked the layout.";
+    let turns = vec![
+        json!({"entry_id":"a","entry_seq":2,"role":"assistant","turn_id":"turn-1","content":"Delegating this."}),
+        json!({"entry_id":"result","entry_seq":3,"role":"assistant","answer_state":"worker_synthesis",
+            "content":json!({"request_id":"worker-2","status":"completed","text":reply}).to_string()}),
+        json!({"entry_id":"orchestrator","entry_seq":4,"role":"assistant","content":reply}),
+    ];
+    app.world_mut()
+        .resource_mut::<Model>()
+        .unwrap()
+        .chat
+        .hydrate("parent".into(), "a".into(), turns, None)
+        .unwrap();
+    let count_replies = |app: &App| {
+        app.world()
+            .query::<MarkdownView>()
+            .iter()
+            .filter(|(_, view)| view.source() == reply)
+            .count()
+    };
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(count_replies(&app), 2);
+    receive(
+        app.world_mut(),
+        "parent",
+        Ok(vec![
+            completed("worker-1", reply),
+            completed("worker-2", reply),
+        ]),
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(count_replies(&app), 1);
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let root = timeline::mounted_row(app.world(), ui.timeline, "parent:result").unwrap();
+    let link = target(&app, "worker-2");
+    assert_eq!(children_of(app.world(), root), vec![link]);
+    let lane = app.world().get::<Rect>(root).unwrap();
+    let button = app.world().get::<Rect>(link).unwrap();
+    assert!(
+        (button.x + button.w / 2. - lane.x - lane.w / 2.).abs() < 1.5,
+        "{button:?} in {lane:?}"
+    );
+    assert!(
+        button.w < lane.w && button.h <= 44.,
+        "{button:?} in {lane:?}"
+    );
+    activate(&mut app, link);
+    assert_eq!(selected(app.world()), Some("worker-2"));
+    assert_eq!(count_replies(&app), 2);
+    activate(&mut app, ui.exchange.back);
+    assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(link));
+}
+
+#[test]
+fn completion_live_replaces_the_launch_marker_and_keeps_unavailable_results_readable() {
+    let mut app = fixture();
+    let reply = "Full recorded result";
+    receive(
+        app.world_mut(),
+        "parent",
+        Ok(vec![completed("worker-1", reply)]),
+    );
+    app.world_mut()
+        .resource_mut::<Model>()
+        .unwrap()
+        .chat
+        .dispatch(medousa_app_core::ChatCommand::DeliverWorkerSynthesis {
+            session_id: "parent".into(),
+            work_id: "worker-1".into(),
+            content: reply.into(),
+            tools: None,
+            expected_revision: None,
+        })
+        .unwrap();
+    for _ in 0..8 {
+        app.update();
+    }
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let root = timeline::mounted_row(app.world(), ui.timeline, "worker-synth:worker-1").unwrap();
+    assert_eq!(
+        children_of(app.world(), root),
+        vec![target(&app, "worker-1")]
+    );
+    assert_eq!(
+        app.world()
+            .query::<Target>()
+            .iter()
+            .filter(|(_, t)| t.0 == "worker-1")
+            .count(),
+        1
+    );
+    assert!(
+        !app.world()
+            .query::<MarkdownView>()
+            .iter()
+            .any(|(_, v)| v.source() == reply)
+    );
+    // A saved completion can be attributed to a separate wait execution.
+    app.world_mut().resource_mut::<Model>().unwrap().chat.hydrate(
+        "parent".into(), "a".into(), vec![json!({
+            "entry_id":"saved","entry_seq":3,"turn_id":"worker-wait",
+            "role":"assistant","answer_state":"worker_synthesis",
+            "content":json!({"request_id":"worker-1","status":"completed","text":reply}).to_string()
+        })], None
+    ).unwrap();
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(
+        app.world()
+            .query::<Target>()
+            .iter()
+            .filter(|(_, t)| t.0 == "worker-1")
+            .count(),
+        1
+    );
+    assert!(timeline::mounted_row(app.world(), ui.timeline, "parent:saved").is_none());
+    receive(
+        app.world_mut(),
+        "parent",
+        Ok(vec![completed("worker-1", "Short preview")]),
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+    assert!(
+        app.world()
+            .query::<MarkdownView>()
+            .iter()
+            .any(|(_, v)| v.source() == reply)
+    );
+}

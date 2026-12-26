@@ -8,7 +8,7 @@ pub(crate) mod peers;
 #[cfg(test)]
 #[path = "collaboration_tests.rs"]
 mod tests;
-use medousa_app_core::{ChatItemRole, ChatSnapshot};
+use medousa_app_core::{ChatItem, ChatItemRole, ChatLane, ChatSnapshot};
 use medousa_types::{WorkBoardColumn, WorkCardDetail, WorkCardKind};
 use std::{
     collections::HashSet,
@@ -94,6 +94,7 @@ pub(super) struct State {
     history: HistoryPreferences,
     peers: peers::State,
     rows: Vec<WorkCardDetail>,
+    rows_revision: u64,
     selected: Option<String>,
     inflight: bool,
     refreshed: Option<Instant>,
@@ -152,7 +153,7 @@ impl State {
         self.selected.is_some()
     }
 }
-struct MarkerStamp(String);
+pub(crate) struct MarkerStamp(String);
 impl Component for MarkerStamp {}
 struct Target(String);
 impl Component for Target {}
@@ -571,6 +572,9 @@ pub(super) fn receive(
             {
                 state.projection = None;
             }
+            if !rows.is_empty() {
+                state.rows_revision += 1;
+            }
             for row in rows {
                 if row.kind != WorkCardKind::TurnWorker
                     || row.session_id.as_deref() != Some(session)
@@ -746,6 +750,87 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         state.peers.refreshed = None;
     }
     true
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Completion {
+    pub work: String,
+    title: String,
+}
+
+pub(crate) fn rows_revision(world: &World) -> u64 {
+    world
+        .resource::<Model>()
+        .map_or(0, |m| m.collaboration.rows_revision)
+}
+
+pub(crate) fn completion(world: &World, chat: &Chat, item: &ChatItem) -> Option<Completion> {
+    if item.role != ChatItemRole::Assistant
+        || item.streaming == Some(true)
+        || item.failed == Some(true)
+        || item.budget_request_id.is_some()
+        || item.error_line.is_some()
+        || item.content.trim().is_empty()
+        || item.ui_artifacts.as_ref().is_some_and(|a| !a.is_empty())
+        || item
+            .media_attachments
+            .as_ref()
+            .is_some_and(|a| !a.is_empty())
+        || item.tool_runs.as_ref().is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    let snapshot = chat.snapshot()?;
+    let state = &world.resource::<Model>()?.collaboration;
+    if state.session != snapshot.session_id || state.authority != snapshot.authority_id {
+        return None;
+    }
+    let id = if item.lane == Some(ChatLane::Worker) {
+        item.work_id.as_deref()?
+    } else if item.answer_state.as_deref() == Some("worker_synthesis") {
+        chat.receipt_worker(&item.transcript.as_ref()?.entry_id)?
+    } else {
+        return None;
+    };
+    let row = state.rows.iter().find(|row| work_id(row) == id)?;
+    // Never replace a synthesis with a link to a clipped or different answer.
+    let result = row.worker_transcript.as_ref()?.result_text.as_deref()?;
+    if row.error.is_some() || result.trim() != item.content.trim() {
+        return None;
+    }
+    Some(Completion {
+        work: id.to_owned(),
+        title: title(row).split_whitespace().collect::<Vec<_>>().join(" "),
+    })
+}
+
+pub(crate) fn mount_completion(world: &mut World, parent: Entity, notice: &Completion, width: f32) {
+    let mut props = ButtonProps::new(
+        format!("Finished  ◇  {}", notice.title),
+        HostIntent::Command(OPEN),
+    );
+    props.name = Some(format!("Finished {}. Open agent thread", notice.title));
+    props.variant = controls::ButtonVariant::Quiet;
+    let h = controls::Button::mount(world, parent, UiId(OPEN), props).unwrap();
+    world.insert(h.root, Target(notice.work.clone()));
+    world.insert(h.root, AlignSelf(Items::Center));
+    world.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 4.,
+            min: 0.,
+            max: width,
+        },
+    );
+    world.insert(
+        h.label,
+        UiStyle {
+            typography: Some(Typography::Caption),
+            foreground: Some(visual::secondary().into()),
+            ..Default::default()
+        },
+    );
 }
 
 fn anchor<'a>(snapshot: &'a ChatSnapshot, row: &WorkCardDetail) -> Option<&'a str> {
@@ -947,7 +1032,19 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
         if let Some(parent) =
             anchor(snapshot, row).and_then(|id| timeline::mounted_row(world, ui.timeline, id))
         {
-            marker(world, parent, row);
+            if timeline::has_completion(world, ui.timeline, work_id(row)) {
+                for child in children_of(world, parent) {
+                    if world.has::<MarkerStamp>(child)
+                        && world
+                            .get::<Target>(child)
+                            .is_some_and(|t| t.0 == work_id(row))
+                    {
+                        despawn(world, child);
+                    }
+                }
+            } else {
+                marker(world, parent, row);
+            }
         }
     }
     peers::markers(world, ui, snapshot, &state.peers);

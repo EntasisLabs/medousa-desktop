@@ -3060,11 +3060,11 @@ fn sync(world: &mut World) {
         .session()
         .and_then(|session| runtimes::conversation(world, session))
         .map(provider_timeline::project);
-    timeline::sync(
-        world,
-        ui.timeline,
-        provider.as_ref().or_else(|| m.chat.snapshot()),
-    );
+    if let Some(provider) = &provider {
+        timeline::sync(world, ui.timeline, Some(provider));
+    } else {
+        timeline::sync_main(world, ui.timeline, &m.chat);
+    }
     // Don't present an empty room while history is loading, or for an
     // external provider whose own conversation may not yet have arrived.
     // A connected new conversation without a session is also an empty room.

@@ -65,6 +65,9 @@ fn menu(w: &mut World, root: Entity, row: Entity) -> Menu {
     let Some(message) = state.rows.iter().find(|r| r.entity == row) else {
         return menu;
     };
+    if message.completion.is_some() {
+        return menu;
+    }
     let (session, text, entry) = (state.session.clone(), message.copy.clone(), message.entry);
 
     let mut selected = Vec::new();

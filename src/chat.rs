@@ -8,6 +8,9 @@ use medousa_types::{InteractiveTurnRequest, TurnStreamEnvelopeV3};
 pub struct Chat {
     core: ChatCore,
     snapshot: Option<ChatSnapshot>,
+    // History projection unwraps the result text. Keep its routing identity
+    // separately so equal replies from different workers stay distinguishable.
+    worker_receipts: std::collections::HashMap<String, String>,
     // Host connection notices only; execution state lives in the snapshot.
     pub status: String,
     pub uncertain: bool,
@@ -24,6 +27,9 @@ impl Chat {
     }
     pub fn snapshot(&self) -> Option<&ChatSnapshot> {
         self.snapshot.as_ref()
+    }
+    pub fn receipt_worker(&self, entry: &str) -> Option<&str> {
+        self.worker_receipts.get(entry).map(String::as_str)
     }
     pub fn busy(&self) -> bool {
         self.snapshot
@@ -66,6 +72,23 @@ impl Chat {
                 })?;
             }
         }
+        let receipts = turns
+            .iter()
+            .filter_map(|turn| {
+                if turn["answer_state"] != "worker_synthesis" || turn["role"] != "assistant" {
+                    return None;
+                }
+                let envelope: serde_json::Value =
+                    serde_json::from_str(turn["content"].as_str()?).ok()?;
+                if envelope["status"] != "completed" || !envelope["text"].is_string() {
+                    return None;
+                }
+                Some((
+                    turn["entry_id"].as_str()?.to_owned(),
+                    envelope["request_id"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
         self.dispatch(ChatCommand::ApplyHistory {
             session_id: session.clone(),
             authority_id: authority,
@@ -76,6 +99,7 @@ impl Chat {
             local_items: None,
             expected_revision: None,
         })?;
+        self.worker_receipts = receipts;
         // A successful daemon read owns active-ticket presence. Never infer it
         // from prose or clear a connection failure by pretending a turn finished.
         let open = self.snapshot.as_ref().unwrap().turns.clone();
