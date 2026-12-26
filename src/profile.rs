@@ -21,8 +21,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-#[path = "profile_atmosphere.rs"]
-mod atmosphere;
+#[path = "profile_avatar.rs"]
+mod avatar;
 #[path = "profile_memory.rs"]
 mod memory;
 #[path = "profile_space.rs"]
@@ -133,6 +133,7 @@ pub(crate) struct Entry {
 /// How the profile shows what Medousa knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    /// As threads through an orb you can go inside.
     Space,
     List,
 }
@@ -213,6 +214,7 @@ struct State {
     redraw: bool,
     mode: Mode,
     space: space::Space,
+    orb: space::orb::Orb,
     notes_read: Option<u64>,
     notes: Option<Vec<VaultNoteSummary>>,
     /// A profile file chosen for import, waiting for the person to confirm
@@ -230,6 +232,8 @@ struct State {
     stored: HashMap<String, Option<memory::Memory>>,
     /// The memory whose stored form shows on its card.
     stored_shown: Option<String>,
+    /// What floats on the orb, for its labels to keep off.
+    over: Vec<Entity>,
     /// The floating card's body, and the height the card is held to when
     /// it would otherwise run past the foot of the space.
     card: Option<Entity>,
@@ -275,6 +279,7 @@ impl State {
             redraw: true,
             mode: Mode::Space,
             space: space::Space::default(),
+            orb: space::orb::Orb::default(),
             notes_read: None,
             notes: None,
             pending: None,
@@ -285,11 +290,12 @@ impl State {
             stored_read: None,
             stored: HashMap::new(),
             stored_shown: None,
+            over: vec![],
             card: None,
             card_fit: None,
             ask: None,
             ask_text: String::new(),
-            asking: false,
+            asking: true,
             focus_bar: false,
         }
     }
@@ -446,6 +452,7 @@ pub fn sync(w: &mut World) {
                 started,
                 mode,
                 teach_text: std::mem::take(&mut s.teach_text),
+                orb: std::mem::take(&mut s.orb).emptied(),
                 ..State::new(s.root, s.avatar, s.face, s.glyph)
             };
             s.refresh();
@@ -468,11 +475,7 @@ pub fn sync(w: &mut World) {
         }
         if active && s.mode == Mode::Space {
             fit_card(w, s);
-            space::update(w, s);
-            if let Some(text) = s.space.prefill.take() {
-                prefill(w, s, text);
-                s.redraw = true;
-            }
+            space::orb::update(w, s);
         }
         if active {
             s.read_stored();
@@ -482,19 +485,22 @@ pub fn sync(w: &mut World) {
             s.redraw = false;
         }
         view::avatar_sync(w, s, active);
-        space::avatar(w, s, view::RAIL_AVATAR);
+        space::light_avatar(w, s);
+        if active {
+            view::stage::night(w, s);
+        }
     });
 }
 
 /// Hold the floating card to the room below its top once it would run
-/// past the foot of the space, and let it go once what it shows fits.
+/// over the pearl it's about, and let it go once what it shows fits.
 fn fit_card(w: &World, s: &mut State) {
     let Some(body) = s.card.filter(|e| w.is_alive(*e)) else {
         s.card_fit = None;
         return;
     };
-    let room = s.space.size[1] - space::BAR - 3. * space::GLASS;
-    let Some(card) = w.get::<Parent>(body).map(|p| p.entity) else {
+    let room = view::stage::card_room(s);
+    let Some(card) = view::stage::card(w, s) else {
         return;
     };
     let Some(tall) = w.get::<Rect>(card).map(|r| r.h) else {
@@ -508,7 +514,7 @@ fn fit_card(w: &World, s: &mut State) {
         // The room changed: measure it again.
         Some(h) if (h - room).abs() > 0.5 => None,
         _ if fits => None,
-        _ => Some(room.max(160.)),
+        _ => Some(room),
     };
     if next != s.card_fit {
         s.card_fit = next;
@@ -516,14 +522,15 @@ fn fit_card(w: &World, s: &mut State) {
     }
 }
 
-/// Claims the wheel over the space before layout's scroll pass takes it.
-pub fn take_wheel(w: &mut World) {
+/// After layout has the orb's picture: its labels, beside their pearls.
+pub fn label(w: &mut World) {
     if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Profile {
         return;
     }
-    with(w, |w, s| match s.mode {
-        Mode::Space => space::take_wheel(w, s),
-        Mode::List => {}
+    with(w, |w, s| {
+        if s.mode == Mode::Space {
+            space::orb::label(w, s);
+        }
     });
 }
 
@@ -545,14 +552,14 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
 /// Start Tell with `text`, ready to finish: in the field if it's there, or
 /// once the bar switches back from asking.
 fn prefill(w: &mut World, s: &mut State, text: String) {
-    if s.asking {
-        s.asking = false;
-        s.focus_bar = true;
-    } else if let Some(field) = s.teach {
+    s.asking = false;
+    if let Some(field) = s.teach {
         if let Some(label) = w.get_mut::<Label>(field) {
             label.text = text.clone();
         }
         request_focus(w, field);
+    } else {
+        s.focus_bar = true;
     }
     s.teach_text = text;
 }
@@ -563,13 +570,8 @@ fn run(w: &mut World, a: Action) {
             Action::Select(sel) => {
                 s.selected = (s.selected.as_ref() != Some(&sel)).then_some(sel);
             }
-            // In the space the card is where you are: closing it goes out
-            // a level.
-            Action::Close if s.mode == Mode::Space => {
-                if !space::up(s) {
-                    s.selected = None;
-                }
-            }
+            // Over the orb the card is where you are: closing it goes out.
+            Action::Close if s.mode == Mode::Space => space::orb::out(s),
             Action::Close => s.selected = None,
             Action::More => s.shown += SHOWN * 2,
             Action::Refresh => {
@@ -624,7 +626,7 @@ fn run(w: &mut World, a: Action) {
                             }
                         })
                         .enabled(known && !busy);
-                    crate::menus::open_below(w, anchor, menu);
+                    crate::menus::open_below(w, anchor, felt_menu(s, menu));
                 }
                 return;
             }
@@ -663,7 +665,7 @@ fn run(w: &mut World, a: Action) {
                 s.mutation = Some(s.enqueue(Kind::Import(bundle)));
             }
             Action::CancelImport => s.pending = None,
-            Action::Mode(mode) => s.mode = mode,
+            Action::Mode(mode) => space::orb::switch(s, mode),
             Action::Asking(asking) => {
                 s.asking = asking;
                 s.focus_bar = true;
@@ -693,6 +695,25 @@ fn run(w: &mut World, a: Action) {
         }
         s.redraw = true;
     });
+}
+
+/// Over the orb, the menu also looks for memories by how they felt.
+fn felt_menu(s: &State, mut menu: crate::menus::Menu) -> crate::menus::Menu {
+    let felt = |k: &usize| space::felt_like(s, *k) > 0 || s.felt == Some(*k);
+    let parts: Vec<usize> = (0..space::PARTS.len()).filter(felt).collect();
+    if s.mode != Mode::Space || parts.is_empty() {
+        return menu;
+    }
+    menu = menu.separator();
+    for k in parts {
+        let on = s.felt == Some(k);
+        menu = menu
+            .item(format!("Felt mostly {}", space::PARTS[k]), move |w| {
+                run(w, Action::Felt((!on).then_some(k)));
+            })
+            .checked(on);
+    }
+    menu
 }
 
 pub fn take_commands(w: &mut World) -> Vec<Command> {

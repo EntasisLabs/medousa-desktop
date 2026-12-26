@@ -11,7 +11,7 @@ The results below describe the standalone Linux candidate (`a58e0ad`).
 | Native Wayland | On private Weston 15.0.1, with `DISPLAY` unset, the RNDR shell launched natively, the browser reported that the web view requires an X11 window, and the selected HTML artifact reported “Preview unavailable.” The local fixture received the artifact fetch but no browser page or blocked-resource requests. This is a refusal test, not native web support. |
 
 The blocker is surface ownership, not support for a Wayland app window or a
-Wayland WebKit top-level. The pinned `rndr_browser` 0.9.0 Linux implementation
+Wayland WebKit top-level. The pinned `rndr_browser` 0.9.1 Linux implementation
 (`src/linux.rs` in the crate) is X11-only for the same reason as our
 `src/linux_webkit.rs::Guest::attach`: RNDR/winit (0.31.0-beta.4) and GTK
 use different Wayland connections. `wl_subcompositor.get_subsurface` requires

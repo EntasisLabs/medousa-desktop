@@ -2,6 +2,8 @@ use super::*;
 use crate::surfaces::SurfaceId;
 use medousa_types::UserProfileRecordDto;
 use serde_json::json;
+#[path = "profile_orb_tests.rs"]
+mod orb;
 
 fn context() -> Value {
     json!({
@@ -201,13 +203,6 @@ fn state_mut(w: &mut World) -> &mut State {
     w.resource_mut::<Slot>().unwrap().0.as_mut().unwrap()
 }
 
-fn key(app: &mut App, k: NamedKey) -> bool {
-    let event = KeyEvent::named(k, Modifiers::default());
-    let used = space::key(state_mut(app.world_mut()), &event);
-    app.update();
-    used
-}
-
 /// Memories from two sessions: `a` with three, the newest, and `b` with one.
 fn sessions() -> Vec<LocusNodeSummary> {
     let at = |key: &str, session: &str, when: &str| {
@@ -249,7 +244,6 @@ fn bundle_json() -> Value {
     })
 }
 
-/// Open the profile with what Medousa knows and two sessions of memories.
 /// Forge work in two projects; the launch mentions Sam.
 fn work() -> Value {
     json!([
@@ -313,208 +307,34 @@ fn open_space_from(
     (app, dir)
 }
 
-/// Land the camera where it's going, and draw.
+/// A few frames, with flights as cuts: enough for everything to land.
 fn land(app: &mut App) {
-    app.update();
-    space::settle(app.world_mut());
-    app.update();
+    rndr_core::publish_system_appearance(
+        app.world_mut(),
+        rndr_core::SystemAppearance {
+            dark: Some(true),
+            reduced_motion: true,
+            ..Default::default()
+        },
+    );
+    for _ in 0..6 {
+        rndr_paint::frame(app);
+    }
 }
 
-/// Where `t` shows in the window, at its middle.
-fn on_screen(app: &App, t: &space::Target) -> [f32; 2] {
-    let s = state(app.world());
-    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
-    let (at, _) = space::place(s, t).unwrap();
-    let [x, y] = space::camera(s).content_to_view(at);
-    [rect.x + x as f32, rect.y + y as f32]
+fn labels(app: &App) -> Vec<String> {
+    let all = app.world().query::<Label>();
+    all.iter().map(|(_, l)| l.text.clone()).collect()
 }
 
-fn click(app: &mut App, at: [f32; 2]) {
-    pointer(app, at, true, true, false);
-    pointer(app, at, false, false, true);
-    pointer(app, at, false, false, false);
-    take_commands(app.world_mut());
-    land(app);
+fn says(app: &App, words: &str) -> bool {
+    labels(app).iter().any(|l| l == words)
 }
 
-fn titles(clusters: Vec<(String, Vec<String>)>) -> Vec<String> {
-    clusters.into_iter().map(|(t, _)| t).collect()
-}
-
-#[test]
-fn the_space_answers_what_medousa_knows_a_level_at_a_time() {
-    let (mut app, _dir) = open_space();
-    let s = state(app.world());
-    assert_eq!(s.mode, Mode::Space, "the profile opens on its space");
-    assert_eq!(s.space.level, space::Level::All);
-    let said = |r| space::sentence_of(state(app.world()), r).unwrap();
-    assert_eq!(
-        said(space::Region::You),
-        "You go by Dee Vaz and keep Europe/Lisbon time. It knows 2 facts about you."
-    );
-    assert_eq!(
-        said(space::Region::People),
-        "Sam and Alex. It trusts Sam most."
-    );
-    assert_eq!(
-        said(space::Region::Projects),
-        "2 projects with 3 pieces of work. Busiest lately: launch."
-    );
-    assert_eq!(
-        said(space::Region::Preferences),
-        "3 preferences: Display Name, Reply Length and Timezone."
-    );
-    assert!(
-        said(space::Region::Lately)
-            .starts_with("Memories from 2 sessions lately. The newest, “Memory a3”")
-    );
-    // People gather by how they relate, not by kind; projects by repository.
-    assert_eq!(
-        titles(space::clusters_of(
-            state(app.world()),
-            space::Region::People
-        )),
-        ["Work", "Others", "Connections"]
-    );
-    assert_eq!(
-        space::clusters_of(state(app.world()), space::Region::Projects),
-        [
-            (
-                "launch".to_string(),
-                vec![
-                    "Ship the launch page".to_string(),
-                    "Write the press note".to_string()
-                ]
-            ),
-            (
-                "medousa".to_string(),
-                vec!["Split the engine crate".to_string()]
-            )
-        ]
-    );
-
-    // Choosing an area glides in to it; choosing a thing opens it.
-    land(&mut app);
-    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
-    click(&mut app, people);
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::People)
-    );
-    let sam = space::Target::Chip(space::Thing::Entry("contact:c1".into()));
-    let at = on_screen(&app, &sam);
-    click(&mut app, at);
-    let s = state(app.world());
-    assert_eq!(
-        s.space.level,
-        space::Level::Item(space::Thing::Entry("contact:c1".into()))
-    );
-    assert_eq!(s.selected, Some(Selected::Entry("contact:c1".into())));
-
-    // Sam's card says where else Sam shows up, and following it glides
-    // across to the project.
-    let also = space::also(s, &Selected::Entry("contact:c1".into()));
-    assert_eq!(
-        also,
-        [(
-            "Ship the launch page · launch".to_string(),
-            space::Thing::Work("w1".into())
-        )]
-    );
-    let visit = s
-        .actions
-        .iter()
-        .find(|(_, a)| matches!(a, Action::Visit(space::Level::Item(space::Thing::Work(id))) if id == "w1"))
-        .map(|(id, _)| *id)
-        .expect("the card offers the project");
-    press(&mut app, visit);
-    let s = state(app.world());
-    assert_eq!(
-        s.space.level,
-        space::Level::Item(space::Thing::Work("w1".into()))
-    );
-    assert_eq!(s.selected, Some(Selected::Work("w1".into())));
-    // The breadcrumb says where the camera is, and leads back out.
-    assert_eq!(
-        space::crumbs(s),
-        [
-            ("Everything".to_string(), Some(space::Level::All)),
-            (
-                "Projects".to_string(),
-                Some(space::Level::Region(space::Region::Projects))
-            ),
-            ("Ship the launch page".to_string(), None),
-        ]
-    );
-    assert!(s.actions.values().any(|a| matches!(
-        a,
-        Action::Visit(space::Level::Region(space::Region::Projects))
-    )));
-    // Its stage is on the card, in words; the space leaves it uncoloured.
-    assert!(
-        app.world()
-            .query::<Label>()
-            .iter()
-            .any(|(_, l)| l.text == "In review"),
-        "the card names the work's stage"
-    );
-
-    // Escape steps back out, a level at a time.
-    assert!(key(&mut app, NamedKey::Escape));
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::Projects)
-    );
-    assert!(state(app.world()).selected.is_none(), "the card closes");
-    assert!(key(&mut app, NamedKey::Escape));
-    assert_eq!(state(app.world()).space.level, space::Level::All);
-    assert!(!key(&mut app, NamedKey::Escape), "nothing further out");
-}
-
-#[test]
-fn asking_glides_to_the_answer_and_the_keyboard_walks_the_space() {
-    let (mut app, _dir) = open_space();
-    assert!(
-        app.world()
-            .has::<Focusable>(rndr_paint::pan_zoom::slot_entity(app.world(), space::SLOT).unwrap())
-    );
-    space::ask(state_mut(app.world_mut()), "  sam ");
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Item(space::Thing::Entry("contact:c1".into()))
-    );
-    space::ask(state_mut(app.world_mut()), "projects");
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::Projects)
-    );
-    space::ask(state_mut(app.world_mut()), "kites");
-    assert_eq!(
-        state(app.world()).space.said.as_deref(),
-        Some("Medousa doesn't know anything about “kites” yet.")
-    );
-
-    space::go(state_mut(app.world_mut()), space::Level::All);
-    land(&mut app);
-    // From about you, right is people; Enter goes in.
-    assert!(key(&mut app, NamedKey::Home));
-    assert!(key(&mut app, NamedKey::ArrowRight));
-    assert_eq!(
-        state(app.world()).space.cursor,
-        Some(space::Target::Zone(space::Region::People))
-    );
-    assert!(key(&mut app, NamedKey::Enter));
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::People)
-    );
-    // Inside, the keyboard reaches the people; Enter opens one.
-    assert!(key(&mut app, NamedKey::Home));
-    assert!(key(&mut app, NamedKey::Enter));
-    assert!(matches!(
-        state(app.world()).selected,
-        Some(Selected::Entry(_))
-    ));
+/// The control that does what `is` picks out.
+fn doing(app: &App, is: impl Fn(&Action) -> bool) -> Option<u64> {
+    let actions = &state(app.world()).actions;
+    actions.iter().find(|(_, a)| is(a)).map(|(id, _)| *id)
 }
 
 fn press(app: &mut App, id: u64) {
@@ -552,10 +372,7 @@ fn the_rail_avatar_opens_the_profile_with_what_medousa_knows() {
     // The initials sit on a small version of the person's orb, in the
     // accent until their memories are read.
     let orb = children_of(w, state(w).face)[0];
-    assert_eq!(
-        w.get::<EffectSlot>(orb).map(|e| e.id),
-        Some(atmosphere::AVATAR)
-    );
+    assert_eq!(w.get::<EffectSlot>(orb).map(|e| e.id), Some(avatar::AVATAR));
     let initials = children_of(w, orb)[0];
     assert_eq!(w.get::<Label>(initials).unwrap().text, "DV");
     let face = space::face_now(w);
@@ -563,9 +380,7 @@ fn the_rail_avatar_opens_the_profile_with_what_medousa_knows() {
         .resource::<rndr_ui::UiTheme>()
         .unwrap()
         .color(rndr_ui::Token::Accent);
-    let lit = face.orb.expect("an orb");
-    assert_eq!(lit.hues[0][..3], [accent.r, accent.g, accent.b]);
-    assert!(face.blobs.is_empty() && !face.stars, "only the orb");
+    assert_eq!(face[0][..3], [accent.r, accent.g, accent.b]);
 
     press(&mut app, OPEN);
     assert_eq!(crate::surfaces::active(app.world()), SurfaceId::Profile);
@@ -573,8 +388,8 @@ fn the_rail_avatar_opens_the_profile_with_what_medousa_knows() {
     show(&mut app, Mode::List);
     let s = state(app.world());
     assert_eq!(s.nodes.as_ref().unwrap()[0].sync_key, "new", "newest first");
-    let felt = space::face_now(app.world()).orb.unwrap();
-    assert_ne!(felt.hues, lit.hues, "the orb takes how memories felt");
+    let felt = space::face_now(app.world());
+    assert_ne!(felt, face, "the orb takes how memories felt");
     assert!(s.switch.is_some(), "two profiles offer a switch");
     let wash = children_of(app.world(), avatar)[0];
     assert!(
@@ -612,6 +427,7 @@ fn remembering_sends_the_resolved_user_and_reloads() {
     press(&mut app, OPEN);
     answer(app.world_mut());
     answer(app.world_mut());
+    run(app.world_mut(), Action::Asking(false));
     app.update();
     let field = state(app.world()).teach.unwrap();
     app.world_mut().get_mut::<Label>(field).unwrap().text = "Sam is my manager".into();
@@ -696,7 +512,7 @@ fn stale_answers_and_another_workshop_leave_the_profile_alone() {
 }
 
 #[test]
-fn opening_a_memory_reads_its_session_and_opens_it_as_a_crystal() {
+fn opening_a_memory_reads_its_session_and_shows_how_it_felt() {
     let (mut app, _dir) = open_space();
     space::go(
         state_mut(app.world_mut()),
@@ -722,40 +538,25 @@ fn opening_a_memory_reads_its_session_and_opens_it_as_a_crystal() {
     );
     land(&mut app);
     let s = state(app.world());
-    assert!(space::place(s, &space::Target::Chip(space::Thing::Memory("a0".into()))).is_some());
+    let lately = space::groups_of(s, space::Region::Lately);
+    assert!(lately[0].1.contains(&"Where it began".into()), "{lately:?}");
     assert_eq!(
         s.selected,
         Some(Selected::Memory("a2".into())),
         "its card opens"
     );
-
-    // The card floats over the space; the camera moves clear of it.
-    let camera = space::camera(s);
-    assert_eq!(camera.zoom, 6.);
-    let (at, _) = space::place(s, &space::Target::Chip(space::Thing::Memory("a2".into()))).unwrap();
-    let view = camera.content_to_view(at);
-    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
-    // The card floats over the right: 320 wide, with 24 to spare.
-    assert!(
-        (view[0] - f64::from(rect.w - 344.) / 2.).abs() < 1.,
-        "the memory is centred in what the card leaves"
-    );
     // How it felt: a bar for each part but ψ, in that part's colour. The
-    // card stays as it is from frame to frame, even once the text engine
-    // has changed, so its bars are drawn.
-    app.world_mut().insert_resource(
-        std::sync::Arc::new(rndr_render::ParleyText::new()) as std::sync::Arc<dyn rndr_core::TextEngine>,
-    );
-    for _ in 0..3 {
-        app.update();
-    }
+    // card stays as it is from frame to frame, so its bars are drawn.
     let bars = |app: &App| -> Vec<(Entity, String, Option<Color>)> {
         let w = app.world();
         w.entities_with::<AccessMark>()
             .into_iter()
             .filter(|e| w.get::<AccessMark>(*e).map(|m| m.0) == Some(AccessRole::ProgressIndicator))
             .map(|e| {
-                let name = w.get::<Semantics>(e).and_then(|s| s.name.clone()).unwrap_or_default();
+                let name = w
+                    .get::<Semantics>(e)
+                    .and_then(|s| s.name.clone())
+                    .unwrap_or_default();
                 let fill = rndr_core::children_of(w, e)
                     .into_iter()
                     .find(|c| !w.has::<Hidden>(*c))
@@ -771,30 +572,12 @@ fn opening_a_memory_reads_its_session_and_opens_it_as_a_crystal() {
     for (k, part) in space::PARTS[..4].iter().enumerate() {
         let hue = ui.color(space::HUES[k]);
         assert!(
-            before.iter().any(|(_, name, fill)| name == part && *fill == Some(hue)),
+            before
+                .iter()
+                .any(|(_, name, fill)| name == part && *fill == Some(hue)),
             "{part} in its colour: {before:?}"
         );
     }
-    // It's drawn as a crystal that turns, not by the atmosphere.
-    assert!(space::sky_now(app.world()).orb.is_none());
-    let clock = rndr_core::ManualClock::handle();
-    app.set_clock(clock.clone());
-    let before = space::spin_of(state(app.world()));
-    for _ in 0..5 {
-        clock.advance(std::time::Duration::from_millis(16));
-        app.update();
-    }
-    assert!(space::spin_of(state(app.world())) > before, "it turns");
-
-    assert!(key(&mut app, NamedKey::Escape));
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::Lately)
-    );
-    let still = space::spin_of(state(app.world()));
-    clock.advance(std::time::Duration::from_millis(16));
-    app.update();
-    assert_eq!(space::spin_of(state(app.world())), still, "and stops once it's closed");
 }
 
 fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: bool) {
@@ -806,258 +589,6 @@ fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: boo
     input.pointer.released = released;
     input.pointer.button = PointerButton::Left;
     app.update();
-}
-
-#[test]
-fn areas_share_the_circle_by_how_much_they_hold() {
-    // Equal areas split it evenly, the first centred at the top.
-    let even = space::slices(&[3; 6]);
-    for (k, (centre, width)) in even.iter().enumerate() {
-        assert!((width - std::f64::consts::TAU / 6.).abs() < 1e-9);
-        let want = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::TAU / 6.;
-        assert!((centre - want).abs() < 1e-9);
-    }
-    // A full area gets more, but not so much it crowds the rest out; an
-    // empty one gets least.
-    let w: Vec<f64> = space::slices(&[3, 3, 90, 3, 0, 3]).iter().map(|s| s.1).collect();
-    assert!((w.iter().sum::<f64>() - std::f64::consts::TAU).abs() < 1e-9);
-    assert!(w[2] > w[0] * 2. && w[2] < std::f64::consts::PI);
-    assert!(w[4] < w[0] && w[4] > 0.3);
-
-    // From above, each group gets a turn until twelve show.
-    assert_eq!(space::quotas(&[40, 2, 30], 12), [5, 2, 5]);
-    assert_eq!(space::quotas(&[3, 2], 12), [3, 2]);
-    // The ones that show spread round their ring, the rest fill between.
-    assert_eq!(space::slots(6, 3), [0, 2, 4, 1, 3, 5]);
-    assert_eq!(space::slots(3, 5), [0, 1, 2]);
-}
-
-/// Paint `app` at `size` on `level` and check the text the space drew:
-/// inside it, clear of the glass, of every other label, and of everything
-/// that can be pointed at.
-fn labels_hold(app: &mut App, size: [f32; 2], level: Option<space::Level>, scene: &str) {
-    use rndr_paint::items::Shape;
-    app.world_mut()
-        .insert_resource(Viewport::new(size[0], size[1]));
-    if let Some(level) = level.clone() {
-        space::go(state_mut(app.world_mut()), level);
-    }
-    land(app);
-    let frame = rndr_paint::frame(app);
-    let w = app.world();
-    let slot = rndr_paint::pan_zoom::slot_entity(w, space::SLOT).unwrap();
-    let r = *w.get::<Rect>(slot).unwrap();
-    let [x0, y0, x1, y1] = [r.x, r.y, r.x + r.w, r.y + r.h].map(f64::from);
-    let s = state(w);
-    let glass = space::glass(s, [x1 - x0, y1 - y0]).map(|g| [g[0] + x0, g[1] + y0, g[2], g[3]]);
-    let dots: Vec<([f64; 2], f64)> = space::items_of(s)
-        .into_iter()
-        .filter(|i| i.reach.is_some() && !matches!(i.key, space::Target::Zone(_)))
-        .filter_map(|i| match i.shape {
-            Shape::Circle { center, radius } => Some(([center[0] + x0, center[1] + y0], radius)),
-            Shape::Rect { .. } => None,
-        })
-        .collect();
-    // The space's text: what's drawn with its middle in the space.
-    let texts: Vec<(String, [f64; 4])> = frame
-        .texts()
-        .into_iter()
-        .map(|t| {
-            let b = t.bounds;
-            (t.text, [b.x, b.y, b.w, b.h].map(f64::from))
-        })
-        .filter(|(_, b)| {
-            let [cx, cy] = [b[0] + b[2] / 2., b[1] + b[3] / 2.];
-            cx > x0 && cx < x1 && cy > y0 && cy < y1
-        })
-        .collect();
-    let at = format!("{scene} at {size:?} on {level:?}");
-    assert!(!texts.is_empty(), "nothing named, {at}");
-    // Glyph boxes can run a hair past their advance into the next run.
-    let hits = |a: &[f64; 4], b: &[f64; 4]| {
-        a[0] + 1. < b[0] + b[2]
-            && b[0] + 1. < a[0] + a[2]
-            && a[1] + 1. < b[1] + b[3]
-            && b[1] + 1. < a[1] + a[3]
-    };
-    for (k, (said, b)) in texts.iter().enumerate() {
-        assert!(
-            b[0] >= x0 && b[1] >= y0 && b[0] + b[2] <= x1 && b[1] + b[3] <= y1,
-            "{said:?} past the edge, {at}: {b:?}"
-        );
-        for g in &glass {
-            assert!(!hits(b, g), "{said:?} under the glass {g:?}, {at}");
-        }
-        for (other, c) in &texts[k + 1..] {
-            assert!(!hits(b, c), "{said:?} over {other:?}, {at}: {b:?} {c:?}");
-        }
-        for (c, r) in &dots {
-            let x = c[0].clamp(b[0], b[0] + b[2]);
-            let y = c[1].clamp(b[1], b[1] + b[3]);
-            assert!(
-                (x - c[0]).hypot(y - c[1]) >= *r,
-                "{said:?} over a node at {c:?}, {at}: {b:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn labels_never_overlap_anywhere_in_the_space() {
-    use space::{Level, Region, Thing};
-    let sizes = [[1280., 860.], [760., 700.]];
-    let areas = [
-        Region::You,
-        Region::People,
-        Region::Projects,
-        Region::Lately,
-        Region::Notes,
-        Region::Preferences,
-    ];
-    let engine = || {
-        std::sync::Arc::new(rndr_render::ParleyText::new()) as std::sync::Arc<dyn rndr_core::TextEngine>
-    };
-
-    let (mut app, _dir) = open_space();
-    app.world_mut().insert_resource(engine());
-    for size in sizes {
-        labels_hold(&mut app, size, Some(Level::All), "the fixture");
-        // Pointed at, an area's name opens into a card.
-        let people = on_screen(&app, &space::Target::Zone(Region::People));
-        pointer(&mut app, people, false, false, false);
-        labels_hold(&mut app, size, None, "the fixture, pointing at People");
-        pointer(&mut app, [2., 2.], false, false, false);
-        for r in areas {
-            labels_hold(&mut app, size, Some(Level::Region(r)), "the fixture");
-        }
-        for thing in [
-            Thing::Entry("contact:c1".into()),
-            Thing::Work("w1".into()),
-            Thing::Memory("a2".into()),
-        ] {
-            labels_hold(&mut app, size, Some(Level::Item(thing)), "the fixture");
-        }
-        run(app.world_mut(), Action::Felt(Some(1)));
-        labels_hold(&mut app, size, Some(Level::Region(Region::Lately)), "felt");
-        run(app.world_mut(), Action::Felt(None));
-    }
-
-    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
-    app.world_mut().insert_resource(engine());
-    for size in sizes {
-        labels_hold(&mut app, size, Some(Level::All), "a full profile");
-        labels_hold(&mut app, size, Some(Level::Region(Region::Projects)), "a full profile");
-        labels_hold(&mut app, size, Some(Level::Item(Thing::Work("w7".into()))), "a full profile");
-    }
-
-    let (mut app, _dir) = blank();
-    app.world_mut().insert_resource(engine());
-    for size in sizes {
-        labels_hold(&mut app, size, Some(Level::All), "a new profile");
-    }
-}
-
-#[test]
-fn a_full_area_shows_twelve_from_above_and_an_empty_one_sleeps() {
-    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
-    land(&mut app);
-    let s = state(app.world());
-    let zones = space::zones(s);
-    let of = |r: space::Region| zones.iter().find(|z| z.0 == r).unwrap();
-    let projects = of(space::Region::Projects);
-    assert_eq!((projects.3, projects.4), (30, 18), "30 in it, 18 wait inside");
-    assert_eq!(space::shown(s, space::Region::Projects), 12);
-    assert_eq!(of(space::Region::Notes).3, 0, "no notes: Notes sleeps");
-    for (k, a) in zones.iter().enumerate() {
-        for b in &zones[k + 1..] {
-            let apart = (a.1[0] - b.1[0]).hypot(a.1[1] - b.1[1]);
-            assert!(apart >= a.2 + b.2, "{:?} and {:?} overlap", a.0, b.0);
-        }
-    }
-    // Going in shows everything.
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Projects),
-    );
-    land(&mut app);
-    assert_eq!(space::shown(state(app.world()), space::Region::Projects), 30);
-}
-
-#[test]
-fn going_into_an_area_fades_the_others_gradually_and_back() {
-    let (mut app, _dir) = open_space();
-    let clock = rndr_core::ManualClock::handle();
-    app.set_clock(clock.clone());
-    land(&mut app);
-    let frame = |app: &mut App| {
-        clock.advance(std::time::Duration::from_millis(16));
-        app.update();
-    };
-    let others = |app: &App| space::presence_of(state(app.world()), space::Region::Projects);
-    assert_eq!(others(&app), 1.);
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::People),
-    );
-    frame(&mut app);
-    frame(&mut app);
-    let first = others(&app);
-    assert!(first < 1. && first > 0.3, "it starts to fade: {first}");
-    assert_eq!(
-        space::presence_of(state(app.world()), space::Region::People),
-        1.,
-        "the area you're in stays"
-    );
-    for _ in 0..40 {
-        frame(&mut app);
-    }
-    assert!((others(&app) - 0.3).abs() < 1e-9, "then rests faded");
-    space::go(state_mut(app.world_mut()), space::Level::All);
-    frame(&mut app);
-    frame(&mut app);
-    let back = others(&app);
-    assert!(back > 0.3 && back < 1., "and comes back the same way: {back}");
-    for _ in 0..40 {
-        frame(&mut app);
-    }
-    assert_eq!(others(&app), 1.);
-}
-
-#[test]
-fn what_you_point_at_lifts_and_settles_back_once_you_leave() {
-    let (mut app, _dir) = open_space();
-    let clock = rndr_core::ManualClock::handle();
-    app.set_clock(clock.clone());
-    land(&mut app);
-    let frame = |app: &mut App| {
-        clock.advance(std::time::Duration::from_millis(16));
-        app.update();
-    };
-    let people = space::Target::Zone(space::Region::People);
-    let lift = |app: &App| space::lift_of(app.world(), &space::Target::Zone(space::Region::People));
-    assert_eq!(lift(&app), 1.);
-    let at = on_screen(&app, &people);
-    pointer(&mut app, at, false, false, false);
-    for _ in 0..3 {
-        frame(&mut app);
-    }
-    let rising = lift(&app);
-    assert!(rising > 1. && rising < 1.08, "it eases up: {rising}");
-    for _ in 0..20 {
-        frame(&mut app);
-    }
-    assert!((lift(&app) - 1.08).abs() < 1e-6, "then rests lifted");
-    // Leaving, it settles back rather than dropping.
-    pointer(&mut app, [2., 2.], false, false, false);
-    for _ in 0..3 {
-        frame(&mut app);
-    }
-    let settling = lift(&app);
-    assert!(settling > 1. && settling < 1.08, "it eases back: {settling}");
-    for _ in 0..20 {
-        frame(&mut app);
-    }
-    assert_eq!(lift(&app), 1.);
 }
 
 fn blank() -> (App, tempfile::TempDir) {
@@ -1075,470 +606,162 @@ fn a_new_profile_suggests_what_to_tell_and_choosing_one_starts_the_bar() {
     land(&mut app);
     let s = state(app.world());
     assert!(s.space.fresh, "nothing known yet");
-    let shown = |app: &App, words: &str| {
-        app.world()
-            .query::<Label>()
-            .iter()
-            .any(|(_, l)| l.text == words)
-    };
-    assert!(shown(
+    assert!(s.asking);
+    assert!(says(&app, "Nothing here yet. Tell Medousa about:"));
+    // Choosing a suggestion turns the bar to Tell and starts the sentence.
+    let manager = doing(
         &app,
-        "Nothing here yet. Choose a suggestion, or tell Medousa something below."
-    ));
-    // The areas wait: where People would be, nothing answers.
-    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
-    click(&mut app, people);
-    assert_eq!(state(app.world()).space.level, space::Level::All);
-
-    // Ask first, then choose a suggestion: the bar turns to Tell and starts
-    // the sentence.
-    run(app.world_mut(), Action::Asking(true));
-    app.update();
-    let manager = on_screen(&app, &space::Target::Example(1));
-    click(&mut app, manager);
+        |a| matches!(a, Action::Correct(t) if t == "My manager is "),
+    );
+    press(&mut app, manager.expect("a suggestion"));
     app.update();
     let s = state(app.world());
     assert!(!s.asking);
     assert_eq!(s.teach_text, "My manager is ");
     let field = s.teach.expect("the tell field");
-    assert_eq!(app.world().get::<Label>(field).unwrap().text, "My manager is ");
+    assert_eq!(
+        app.world().get::<Label>(field).unwrap().text,
+        "My manager is "
+    );
 
-    // Once Medousa knows something, the areas come back.
     let (mut app, _dir) = open_space();
     land(&mut app);
     assert!(!state(app.world()).space.fresh);
-}
-
-#[test]
-fn an_area_glows_only_while_you_point_at_it() {
-    let (mut app, _dir) = open_space();
-    land(&mut app);
-    let resting = space::sky_now(app.world()).blobs.len();
-    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
-    pointer(&mut app, people, false, false, false);
-    let pointed = space::sky_now(app.world()).blobs.len();
-    assert!(
-        pointed > resting,
-        "the area and its groups glow: {resting} clouds at rest, {pointed} pointed at"
-    );
-    pointer(&mut app, [2., 2.], false, false, false);
-    assert_eq!(space::sky_now(app.world()).blobs.len(), resting);
-}
-
-#[test]
-fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
-    let (app, _dir) = open_space();
-    let sky = space::sky_now(app.world());
-    assert!(sky.orb.is_none(), "no orb until a memory is read");
-    let ui = app.world().resource::<rndr_ui::UiTheme>().unwrap();
-    assert_eq!(sky.light, ui.appearance == rndr_ui::Appearance::Light);
-    let me = sky.blobs.first().expect("clouds");
-    assert!(
-        sky.blobs.windows(2).all(|w| w[0].r >= w[1].r),
-        "largest first, so the cap keeps them"
-    );
-    assert!(me.r > 0. && me.weight > 0.);
-
-    let many = atmosphere::Sky {
-        blobs: vec![
-            atmosphere::Blob {
-                at: [1., 2.],
-                r: 3.,
-                weight: 0.5,
-                color: [0.1, 0.2, 0.3],
-            };
-            atmosphere::MAX + 10
-        ],
-        time: 4.,
-        ..Default::default()
-    };
-    let inputs = std::sync::Arc::new(atmosphere::inputs());
-    let blank = || inputs.values(rndr_render::wgpu::TextureFormat::Rgba8Unorm);
-    let mut v = blank();
-    atmosphere::fill(&many, &mut v);
-    assert_eq!(v.get("time"), [4.]);
-    assert_eq!(v.get("count"), [atmosphere::MAX as f32], "at most MAX clouds");
-    assert_eq!(v.get("base"), [0., 0., 0., 0.], "no base: the sky stays clear");
-    assert_eq!(v.get("blobs")[..8], [1., 2., 3., 0.5, 0.1, 0.2, 0.3, 0.]);
-    let based = atmosphere::Sky {
-        base: Some([0.1, 0.1, 0.15]),
-        radius: 14.,
-        fit: true,
-        ..Default::default()
-    };
-    let mut v = blank();
-    atmosphere::fill(&based, &mut v);
-    assert_eq!(v.get("fit"), [1.]);
-    assert_eq!(v.get("radius"), [14.], "fits, with its corners");
-    assert_eq!(v.get("base"), [0.1, 0.1, 0.15, 1.], "an opaque base");
-    assert_eq!(v.get("nebula"), [0.; 4], "no memories, no nebula");
-    let misty = atmosphere::Sky {
-        nebula: Some([0.2, 0.5, 0.4, 0.5]),
-        ..Default::default()
-    };
-    let mut v = blank();
-    atmosphere::fill(&misty, &mut v);
-    assert_eq!(
-        v.get("nebula"),
-        [0.2, 0.5, 0.4, 0.5],
-        "its colour and strength"
-    );
-}
-
-#[test]
-fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
-    let (mut app, _dir) = open_space();
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Lately),
-    );
-    land(&mut app);
-
-    // A drag pans and chooses nothing.
-    let b1 = space::Target::Chip(space::Thing::Memory("b1".into()));
-    let from = on_screen(&app, &b1);
-    let before = space::camera(state(app.world()));
-    pointer(&mut app, from, true, true, false);
-    pointer(&mut app, [from[0] + 40., from[1] + 30.], false, true, false);
-    pointer(&mut app, [from[0] + 40., from[1] + 30.], false, false, true);
-    let after = space::camera(state(app.world()));
-    assert!((after.pan_x - before.pan_x - 40.).abs() < 1.);
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Region(space::Region::Lately)
-    );
-
-    // A click takes the camera to the memory.
-    let at = on_screen(&app, &b1);
-    click(&mut app, at);
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Item(space::Thing::Memory("b1".into()))
-    );
-}
-
-#[test]
-fn a_memory_grows_into_its_crystal_and_back() {
-    let (mut app, _dir) = open_space();
-    let clock = rndr_core::ManualClock::handle();
-    app.set_clock(clock.clone());
-    let step = |app: &mut App, secs: f64| {
-        clock.advance(std::time::Duration::from_secs_f64(secs));
-        app.update();
-    };
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Lately),
-    );
-    land(&mut app);
-    let a2 = space::Thing::Memory("a2".into());
-    let grown = |app: &App| space::opening_of(app.world(), &a2);
-    assert_eq!(grown(&app), 0.);
-
-    // Opening it, its small crystal grows into the large one over a
-    // moment rather than at once.
-    space::go(state_mut(app.world_mut()), space::Level::Item(a2.clone()));
-    step(&mut app, 0.);
-    step(&mut app, 0.25);
-    let part = grown(&app);
-    assert!(part > 0.05 && part < 0.95, "partway open: {part}");
-    step(&mut app, 0.5);
-    assert_eq!(grown(&app), 1.);
-
-    // Closing, it shrinks back the same way.
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Lately),
-    );
-    step(&mut app, 0.);
-    step(&mut app, 0.25);
-    let part = grown(&app);
-    assert!(part > 0.05 && part < 0.95, "partway closed: {part}");
-    step(&mut app, 0.5);
-    assert_eq!(grown(&app), 0.);
-
-    // Under reduced motion it opens at once.
-    app.world_mut()
-        .insert_resource(rndr_core::motion::MotionSettings {
-            reduced_motion: true,
-            ..Default::default()
-        });
-    space::go(state_mut(app.world_mut()), space::Level::Item(a2.clone()));
-    step(&mut app, 0.);
-    assert_eq!(grown(&app), 1.);
-}
-
-#[test]
-fn panning_leaves_far_things_trailing_until_it_stops() {
-    let (mut app, _dir) = open_space();
-    let clock = rndr_core::ManualClock::handle();
-    app.set_clock(clock.clone());
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Lately),
-    );
-    land(&mut app);
-    let memory = |id: &str| space::Thing::Memory(id.into());
-    let mut by_depth: Vec<space::Thing> = ["a1", "a2", "a3", "b1"].map(memory).into();
-    by_depth.sort_by(|a, b| {
-        let depth = |t| space::depth_of(state(app.world()), t).unwrap();
-        depth(a).total_cmp(&depth(b))
-    });
-    let (near, far) = (&by_depth[0], &by_depth[3]);
-    let trailing = |app: &App, t| space::trailing(state(app.world()), t);
-    assert_eq!(trailing(&app, far), [0., 0.], "at rest, all in place");
-
-    // Dragging to the right: what's farther back moves less than what's
-    // nearer, as if it were deeper.
-    let from = on_screen(&app, &space::Target::Chip(memory("b1")));
-    pointer(&mut app, from, true, true, false);
-    for k in 1..=6 {
-        let at = [from[0] + 15. * k as f32, from[1]];
-        pointer(&mut app, at, false, true, false);
-    }
-    let (n, f) = (trailing(&app, near), trailing(&app, far));
-    assert!(f[0] + 0.5 < n[0], "far {f:?} trails near {n:?}");
-    pointer(&mut app, [from[0] + 90., from[1]], false, false, true);
-
-    // Once the camera stops, everything settles back in place.
-    for _ in 0..180 {
-        clock.advance(std::time::Duration::from_secs_f64(1. / 60.));
-        app.update();
-    }
-    assert!(trailing(&app, far)[0].abs() < 0.05);
-
-    // A camera that jumps leaves nothing behind.
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Projects),
-    );
-    land(&mut app);
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Region(space::Region::Lately),
-    );
-    land(&mut app);
-    assert_eq!(trailing(&app, far), [0., 0.]);
-
-    // Nor does a drag under reduced motion.
-    app.world_mut()
-        .insert_resource(rndr_core::motion::MotionSettings {
-            reduced_motion: true,
-            ..Default::default()
-        });
-    let from = on_screen(&app, &space::Target::Chip(memory("b1")));
-    pointer(&mut app, from, true, true, false);
-    pointer(&mut app, [from[0] + 60., from[1]], false, true, false);
-    assert_eq!(trailing(&app, far), [0., 0.]);
-    assert_eq!(trailing(&app, near), [0., 0.]);
+    assert!(says(&app, "Scroll to explore"));
 }
 
 /// The nearest of `e`'s ancestors that floats as glass.
 fn glass_over(w: &World, e: Entity) -> Option<Entity> {
     let mut at = w.get::<Parent>(e)?.entity;
-    loop {
-        if w.has::<BackdropBlur>(at) {
-            return Some(at);
-        }
+    while !w.has::<BackdropBlur>(at) {
         at = w.get::<Parent>(at)?.entity;
     }
+    Some(at)
 }
 
 #[test]
-fn the_breadcrumb_and_the_bar_float_as_glass() {
+fn the_orb_fills_the_page_and_the_bar_floats_on_it_dark_by_day_too() {
     let (mut app, _dir) = open_space();
-    // The bar tells Medousa something until it's switched to ask.
-    let s = state(app.world());
-    assert!(s.teach.is_some() && s.ask.is_none(), "it tells first");
-    assert!(glass_over(app.world(), s.teach.unwrap()).is_some());
-    run(app.world_mut(), Action::Asking(true));
-    app.update();
+    land(&mut app);
     let w = app.world();
-    let ask = state(w).ask.expect("the ask field");
-    assert!(state(w).teach.is_none(), "one field at a time");
-    // It floats along the foot, in a dock whose margins let the space
-    // take the pointer.
-    let bar = glass_over(w, ask).expect("glass");
+    let s = state(w);
+    assert!(s.ask.is_some() && s.teach.is_none(), "it asks first");
+    let page = *w.get::<Rect>(s.root).unwrap();
+    let margin = crate::ui::chrome::FRAME_MARGIN;
+    assert_eq!(s.space.size, [page.w - margin, page.h], "edge to edge");
+    // Its dock's margins let the orb take the pointer.
+    let bar = glass_over(w, s.ask.unwrap()).expect("glass");
     let dock = w.get::<Parent>(bar).unwrap().entity;
     assert!(w.has::<Absolute>(dock) && w.has::<PointerPassThrough>(dock));
     assert!(
-        state(w)
-            .actions
-            .values()
-            .all(|a| !matches!(a, Action::Visit(_))),
-        "at everything, the breadcrumb has nowhere further out to go"
+        doing(&app, |a| matches!(a, Action::Visit(_))).is_none(),
+        "outside, there's nowhere further out to go"
     );
+    run(app.world_mut(), Action::Asking(false));
+    land(&mut app);
+    let s = state(app.world());
+    assert!(s.teach.is_some() && s.ask.is_none(), "one field at a time");
 
-    // Each glass edge is lit from the upper left, faintly by night; once
-    // the appearance changes it's built again in the new one's light.
-    fn lit(w: &World, e: Entity) -> f32 {
-        match w.get::<rndr_core::BorderGradient>(e).map(|b| &b.gradient) {
-            Some(rndr_core::Gradient::Linear { stops, .. }) => stops[0].color.a,
-            _ => panic!("a lit edge"),
+    // The same card and controls by day as by night.
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Item(space::Thing::Work("w1".into())),
+    );
+    land(&mut app);
+    fn inks(app: &App) -> Vec<(String, Option<Color>)> {
+        let w = app.world();
+        let mut left = state(w).over.clone();
+        let mut out = vec![];
+        while let Some(e) = left.pop() {
+            left.extend(children_of(w, e));
+            if let Some(l) = w.get::<Label>(e) {
+                out.push((l.text.clone(), l.color));
+            }
         }
+        out
     }
-    assert!(w.has::<rndr_core::BorderGradient>(bar));
-    let edge = |app: &mut App, dark: bool| {
+    let night = inks(&app);
+    assert!(night.iter().any(|(l, _)| l == "Ship the launch page"));
+    let light = |app: &mut App| {
         rndr_core::publish_system_appearance(
             app.world_mut(),
             rndr_core::SystemAppearance {
-                dark: Some(dark),
+                dark: Some(false),
+                reduced_motion: true,
                 ..Default::default()
             },
         );
-        for _ in 0..3 {
-            app.update();
+        for _ in 0..6 {
+            rndr_paint::frame(app);
         }
-        let w = app.world();
-        lit(w, glass_over(w, state(w).ask.unwrap()).unwrap())
     };
-    let night = edge(&mut app, true);
-    assert!(night > 0. && night < 0.5, "faint by night: {night}");
-    assert_eq!(edge(&mut app, false), 1., "by day, a full white edge");
+    light(&mut app);
+    assert_eq!(inks(&app), night, "nothing on the orb changes colour");
 }
 
 #[test]
-#[ignore = "GPU capture of the profile"]
-fn profile_space_visual_acceptance() {
-    let (mut app, _dir) = open_space();
-    let capture = |app: &mut App, name: &str, level: Option<space::Level>| {
-        if let Some(level) = level {
-            space::go(state_mut(app.world_mut()), level);
-        }
-        app.update();
-        answer_stored(app);
-        land(app);
-        // Each capture is a new GPU device; the effects register afresh
-        // for it.
-        space::install(app.world_mut());
-        crate::ui::visual_tests::render_sized(app, name, 1280, 860);
-    };
-    capture(&mut app, "profile-space-all", None);
-    // The same view in a light appearance: no stars, and the edges fall
-    // off only a little.
-    space::install(app.world_mut());
-    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-light", 1280, 860, false);
-    // Pointed at, an area glows as a whole.
-    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
-    pointer(&mut app, people, false, false, false);
-    capture(&mut app, "profile-space-hover", None);
-    pointer(&mut app, [2., 2.], false, false, false);
-    capture(
-        &mut app,
-        "profile-space-people",
-        Some(space::Level::Region(space::Region::People)),
-    );
-    capture(
-        &mut app,
-        "profile-space-sam",
-        Some(space::Level::Item(space::Thing::Entry("contact:c1".into()))),
-    );
-    capture(
-        &mut app,
-        "profile-space-projects",
-        Some(space::Level::Region(space::Region::Projects)),
-    );
-    capture(
-        &mut app,
-        "profile-space-work",
-        Some(space::Level::Item(space::Thing::Work("w1".into()))),
-    );
-    capture(
-        &mut app,
-        "profile-space-lately",
-        Some(space::Level::Region(space::Region::Lately)),
-    );
-    capture(
-        &mut app,
-        "profile-space-memory",
-        Some(space::Level::Item(space::Thing::Memory("a2".into()))),
-    );
-    // Its stored form, the card scrolled down to it.
-    run(app.world_mut(), Action::Stored(Some("a2".into())));
-    // Drawn once at the capture's size, so the card is measured for it.
-    space::install(app.world_mut());
-    crate::ui::visual_tests::render_sized(&mut app, "profile-space-memory-stored", 1280, 860);
+fn a_thread_card_lists_everything_in_it_and_asking_finds_things() {
+    use space::{Level, Region, Thing};
+    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
     land(&mut app);
-    let body = state(app.world()).card.unwrap();
-    let shown = app.world().get::<Rect>(body).unwrap().h;
-    let scroll = app
-        .world_mut()
-        .get_mut::<Scroll>(body)
-        .expect("the card scrolls");
-    scroll.offset[1] = shown - scroll.content[1];
-    // Drawn as it stands: the capture helper's fresh text engine would
-    // redraw the card, back at its top.
-    space::install(app.world_mut());
-    let mut exporter = rndr_render::Exporter::new().unwrap();
-    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
-        exporter
-            .render_frame(Some(world), frame, 1280, 860, 1.)
-            .unwrap()
-    });
-    image::save_buffer(
-        "verification/profile-space-memory-stored.png",
-        &image.rgba,
-        image.width,
-        image.height,
-        image::ColorType::Rgba8,
-    )
-    .unwrap();
-    run(app.world_mut(), Action::Stored(None));
-    run(app.world_mut(), Action::Felt(Some(1)));
-    capture(
-        &mut app,
-        "profile-space-felt",
-        Some(space::Level::Region(space::Region::Lately)),
-    );
-    run(app.world_mut(), Action::Felt(None));
-    // A narrow window, dark and light: what's named gives way, and an
-    // open card leaves the space beside it.
-    for dark in [true, false] {
-        let shade = if dark { "dark" } else { "light" };
-        for (name, level) in [
-            ("all", space::Level::All),
-            ("people", space::Level::Region(space::Region::People)),
-            ("sam", space::Level::Item(space::Thing::Entry("contact:c1".into()))),
-            ("memory", space::Level::Item(space::Thing::Memory("a2".into()))),
-        ] {
-            space::go(state_mut(app.world_mut()), level);
-            land(&mut app);
-            space::install(app.world_mut());
-            crate::ui::visual_tests::render_sized_as(
-                &mut app,
-                &format!("profile-space-narrow-{shade}-{name}"),
-                760,
-                700,
-                dark,
-            );
-        }
+    space::ask(state_mut(app.world_mut()), "repo0");
+    land(&mut app);
+    assert!(says(&app, "Project"));
+    assert!(says(&app, "10 pieces of work"));
+    for n in (0..30).step_by(3) {
+        let id = format!("w{n}");
+        let open = doing(
+            &app,
+            |a| matches!(a, Action::Visit(Level::Item(Thing::Work(w))) if *w == id),
+        );
+        assert!(open.is_some(), "Task {n} is a click away");
     }
 
-    // A profile with nothing in it yet: you, and three suggestions.
-    let (mut app, _dir) = blank();
-    capture(&mut app, "profile-space-new", None);
-    let manager = on_screen(&app, &space::Target::Example(1));
-    pointer(&mut app, manager, false, false, false);
-    capture(&mut app, "profile-space-new-hover", None);
-    pointer(&mut app, [2., 2.], false, false, false);
-    space::install(app.world_mut());
-    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-new-light", 1280, 860, false);
-    space::install(app.world_mut());
-    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-new-narrow", 760, 700, true);
-
-    // A full area takes more of the circle and shows twelve from above;
-    // an empty one sleeps.
-    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
-    capture(&mut app, "profile-space-full", None);
-    capture(
-        &mut app,
-        "profile-space-full-projects",
-        Some(space::Level::Region(space::Region::Projects)),
-    );
-    space::go(state_mut(app.world_mut()), space::Level::All);
+    let (mut app, _dir) = open_space();
     land(&mut app);
-    space::install(app.world_mut());
-    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-full-narrow-light", 760, 700, false);
+    space::ask(state_mut(app.world_mut()), "  sam ");
+    land(&mut app);
+    let sam = Selected::Entry("contact:c1".into());
+    assert_eq!(state(app.world()).selected, Some(sam.clone()));
+    // Sam's card says where else Sam shows up, and leads there.
+    assert_eq!(
+        space::also(state(app.world()), &sam),
+        [(
+            "Ship the launch page · launch".to_string(),
+            Thing::Work("w1".into())
+        )]
+    );
+    let across = doing(
+        &app,
+        |a| matches!(a, Action::Visit(Level::Item(Thing::Work(id))) if id == "w1"),
+    );
+    press(&mut app, across.expect("the card offers the project"));
+    land(&mut app);
+    assert_eq!(
+        state(app.world()).selected,
+        Some(Selected::Work("w1".into()))
+    );
+    assert!(says(&app, "In review"), "the card names the work's stage");
+    let names: Vec<String> = space::crumbs(state(app.world()))
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(names, ["Memories", "launch", "Ship the launch page"]);
+
+    space::ask(state_mut(app.world_mut()), "kites");
+    land(&mut app);
+    assert!(says(
+        &app,
+        "Medousa doesn't know anything about “kites” yet."
+    ));
+
+    // People gather by how they relate, projects by repository.
+    let groups = |r| -> Vec<String> {
+        let all = space::groups_of(state(app.world()), r);
+        all.into_iter().map(|g| g.0).collect()
+    };
+    assert_eq!(groups(Region::People), ["Work", "Others", "Connections"]);
+    assert_eq!(groups(Region::Projects), ["launch", "medousa"]);
 }
 
 fn many_tasks(n: usize) -> Value {
@@ -1575,22 +798,20 @@ fn profile_visual_acceptance() {
 fn notes_and_sessions_sit_lately_in_the_order_they_happened() {
     let (mut app, _dir) = open_space();
     let s = state(app.world());
-    let lately = space::clusters_of(s, space::Region::Lately);
-    assert_eq!(titles(lately.clone()), ["Memory a3", "Memory b1"]);
+    let lately = space::groups_of(s, space::Region::Lately);
+    assert_eq!(
+        lately.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(),
+        ["Memory a3", "Memory b1"]
+    );
     assert!(
         lately[0].1.contains(&"Profile plan".to_string()),
         "the chat: tag ties the note to its session"
     );
     assert_eq!(
-        space::clusters_of(s, space::Region::Notes),
+        space::groups_of(s, space::Region::Notes),
         [("Notes".to_string(), vec!["Ideas".to_string()])],
         "a note of its own sits with your notes"
     );
-    assert_eq!(
-        space::sentence_of(s, space::Region::Notes).unwrap(),
-        "1 note of your own. The newest is “Ideas”."
-    );
-
     // Asking for the note opens its card.
     space::ask(state_mut(app.world_mut()), "profile plan");
     assert_eq!(
@@ -1608,19 +829,19 @@ fn notes_and_sessions_sit_lately_in_the_order_they_happened() {
 }
 
 #[test]
-fn filtering_by_feeling_leaves_only_memories_that_felt_that_way() {
+fn looking_for_a_feeling_says_how_many_memories_had_it() {
     let (mut app, _dir) = open_space();
-    assert_eq!(space::showing(state(app.world())).len(), 4);
     // Every fixture memory felt most like stability.
     run(app.world_mut(), Action::Felt(Some(1)));
-    app.update();
-    assert!(
-        space::showing(state(app.world())).is_empty(),
-        "no memory felt mostly like friction"
-    );
+    land(&mut app);
+    assert!(says(&app, "No memory felt mostly like Friction"));
     run(app.world_mut(), Action::Felt(Some(0)));
-    app.update();
-    assert_eq!(space::showing(state(app.world())).len(), 4);
+    land(&mut app);
+    assert!(says(&app, "4 memories felt mostly like Stability"));
+    let all = doing(&app, |a| matches!(a, Action::Felt(None)));
+    press(&mut app, all.expect("a way to show the rest again"));
+    land(&mut app);
+    assert!(says(&app, "Scroll to explore"));
 }
 
 #[test]
@@ -1708,17 +929,6 @@ fn exporting_saves_the_active_profile_and_importing_asks_first() {
     assert!(s.profiles_read.is_some(), "everything is read again");
 }
 
-/// Somewhere in the space with nothing under it, clear of the glass.
-fn empty_spot(app: &App) -> [f32; 2] {
-    let s = state(app.world());
-    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
-    (3..8)
-        .flat_map(|i| (3..8).map(move |j| [rect.w * i as f32 / 10., rect.h * j as f32 / 10.]))
-        .find(|at| space::hit_of(s, *at).is_none())
-        .map(|[x, y]| [rect.x + x, rect.y + y])
-        .expect("an empty spot")
-}
-
 fn escape_anywhere(app: &mut App) {
     let input = app.world_mut().resource_mut::<Input>().unwrap();
     input.keys = vec![KeyEvent::named(NamedKey::Escape, Modifiers::default())];
@@ -1733,111 +943,51 @@ fn escape_anywhere(app: &mut App) {
 
 #[test]
 fn there_is_always_a_way_back_out() {
-    use space::{Level, Region, Thing};
+    use space::{Group, Level, Region, Thing};
     let (mut app, _dir) = open_space();
     land(&mut app);
     let memory = Level::Item(Thing::Memory("a2".into()));
-    let lately = Level::Region(Region::Lately);
+    let launch = Level::Group(Group {
+        region: Region::Projects,
+        key: "launch".into(),
+    });
     let level = |app: &App| state(app.world()).space.level.clone();
+    let visit = |app: &mut App, to: &Level| {
+        space::go(state_mut(app.world_mut()), to.clone());
+        take_commands(app.world_mut());
+        land(app);
+    };
 
-    // The card's × goes out a level, as Escape does.
-    space::go(state_mut(app.world_mut()), memory.clone());
-    take_commands(app.world_mut());
+    // The card's × goes out, as Escape does.
+    visit(&mut app, &memory);
+    let close = doing(&app, |a| matches!(a, Action::Close));
+    press(&mut app, close.expect("the card has its ×"));
     land(&mut app);
-    let close = state(app.world())
-        .actions
-        .iter()
-        .find(|(_, a)| matches!(a, Action::Close))
-        .map(|(id, _)| *id)
-        .expect("the card has its ×");
-    press(&mut app, close);
-    land(&mut app);
-    assert_eq!(level(&app), lately);
+    assert_eq!(level(&app), Level::All);
     assert_eq!(state(app.world()).selected, None, "and the card closes");
 
-    // The breadcrumb leads back out from the same place every time.
-    let back = |app: &App| {
-        state(app.world())
-            .actions
-            .iter()
-            .find(|(_, a)| matches!(a, Action::Visit(Level::All)))
-            .is_some()
-    };
-    assert!(back(&app));
-    assert!(
-        app.world()
-            .query::<Semantics>()
-            .iter()
-            .any(|(_, s)| s.name.as_deref() == Some("Back to Everything")),
-        "it says where it leads"
-    );
-
-    // Escape goes out a level whatever has the keys, except the bar.
-    escape_anywhere(&mut app);
-    assert_eq!(level(&app), Level::All);
-    assert!(
-        !app.world()
-            .query::<Semantics>()
-            .iter()
-            .any(|(_, s)| s.name.as_deref() == Some("Back to Everything")),
-        "there's nowhere out from everything"
-    );
-    space::go(state_mut(app.world_mut()), lately.clone());
+    // The breadcrumb leads back out too.
+    visit(&mut app, &launch);
+    let out = doing(&app, |a| matches!(a, Action::Visit(Level::All)));
+    press(&mut app, out.expect("a way back to them all"));
     land(&mut app);
-    let teach = state(app.world()).teach.expect("the bar");
-    app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(teach);
+    assert_eq!(level(&app), Level::All);
+
+    // Escape goes out whatever has the keys, except the bar.
+    visit(&mut app, &launch);
+    let ask = state(app.world()).ask.expect("the bar");
+    app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(ask);
     escape_anywhere(&mut app);
-    assert_eq!(
-        level(&app),
-        lately,
-        "typing in the bar keeps you where you are"
-    );
+    assert_eq!(level(&app), launch, "typing keeps you where you are");
     app.world_mut().resource_mut::<Focus>().unwrap().entity = None;
-
-    // A click on nothing goes out a level; a drag only moves.
-    let at = empty_spot(&app);
-    pointer(&mut app, at, true, true, false);
-    pointer(&mut app, [at[0] + 40., at[1]], false, true, false);
-    pointer(&mut app, [at[0] + 40., at[1]], false, false, true);
-    pointer(&mut app, [at[0] + 40., at[1]], false, false, false);
-    assert_eq!(level(&app), lately, "a drag stays");
-    land(&mut app);
-    let at = empty_spot(&app);
-    click(&mut app, at);
+    escape_anywhere(&mut app);
     assert_eq!(level(&app), Level::All);
 
-    // Zooming well out past an area pulls back out of it; a little doesn't.
-    space::go(state_mut(app.world_mut()), lately.clone());
-    land(&mut app);
-    let middle = {
-        let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
-        [rect.x + rect.w * 0.4, rect.y + rect.h * 0.5]
-    };
-    let zoom = |app: &mut App, by: f32| {
-        let input = app.world_mut().resource_mut::<Input>().unwrap();
-        input.pointer.position = middle;
-        input.super_key = true;
-        input.ctrl = true;
-        input.scroll = [0., by];
-        app.update();
-        let input = app.world_mut().resource_mut::<Input>().unwrap();
-        input.scroll = [0., 0.];
-        input.super_key = false;
-        input.ctrl = false;
-        app.update();
-    };
-    zoom(&mut app, -20.);
-    assert_eq!(level(&app), lately, "a little zoom stays in");
-    zoom(&mut app, -60.);
-    assert_eq!(level(&app), Level::All);
-
-    // The mouse's back button and ⌘[ go back to where you just were,
-    // such as across from a card's "Also shows up in".
-    space::go(state_mut(app.world_mut()), memory.clone());
-    take_commands(app.world_mut());
-    land(&mut app);
-    space::go(state_mut(app.world_mut()), Level::Region(Region::Notes));
-    land(&mut app);
+    // The mouse's back button and ⌘[ go back to where you just were, such as
+    // across from a card's "Also shows up in".
+    visit(&mut app, &launch);
+    visit(&mut app, &memory);
+    visit(&mut app, &Level::Item(Thing::Work("w3".into())));
     let input = app.world_mut().resource_mut::<Input>().unwrap();
     input.pointer.pressed = true;
     input.pointer.button = PointerButton::Other(8);
@@ -1866,7 +1016,7 @@ fn there_is_always_a_way_back_out() {
         .keys
         .clear();
     land(&mut app);
-    assert_eq!(level(&app), Level::All, "and back again before that");
+    assert_eq!(level(&app), launch, "and back again before that");
 }
 
 #[test]
@@ -1886,13 +1036,6 @@ fn a_memory_card_shows_what_the_memory_holds() {
     let [command] = <[Command; 1]>::try_from(stored)
         .ok()
         .expect("one read of how it's stored");
-    let labels = |app: &App| -> Vec<String> {
-        app.world()
-            .query::<Label>()
-            .iter()
-            .map(|(_, l)| l.text.clone())
-            .collect()
-    };
     assert!(labels(&app).iter().any(|l| l == "Reading what it holds…"));
     let raw = r#"⊕⟨ ⏣0{ trigger: manual, semantic_links: [{ rel: "depends_on", target: "node:a1", confidence: 0.9 }, { rel: "applies_to", target: "src/parser.rs", confidence: 0.9 }] } ⟩
 ⦿⟨ ⏣0{ tier: raw, session_id: "a" } ⟩
@@ -2048,4 +1191,33 @@ fn answer_stored(app: &mut App) {
             },
         );
     }
+}
+
+/// Types `words` and Return into whatever has the keyboard.
+fn type_and_enter(app: &mut App, words: &str) {
+    let mut keys: Vec<KeyEvent> = words
+        .chars()
+        .map(|c| KeyEvent::character(c, Modifiers::default()))
+        .collect();
+    keys.push(KeyEvent::named(NamedKey::Enter, Modifiers::default()));
+    for key in keys {
+        app.world_mut().resource_mut::<Input>().unwrap().keys = vec![key];
+        app.update();
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.keys.clear();
+        app.update();
+    }
+}
+
+#[test]
+fn typing_a_question_and_return_flies_to_the_answer() {
+    let (mut app, _dir) = open_space();
+    land(&mut app);
+    let ask = state(app.world()).ask.unwrap();
+    request_focus(app.world_mut(), ask);
+    app.update();
+    type_and_enter(&mut app, "sam");
+    land(&mut app);
+    let sam = Selected::Entry("contact:c1".into());
+    assert_eq!(state(app.world()).selected, Some(sam));
 }
