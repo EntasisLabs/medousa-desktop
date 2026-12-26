@@ -219,6 +219,8 @@ pub fn app() -> App {
         .insert_resource(model_picker::State::default());
     app.add_plugin(MarkdownPlugin);
     app.add_plugin(SelectablePlugin);
+    app.add_plugin(rndr_space::SpacePlugin);
+    app.add_plugin(rndr_space::gpu::SpaceRenderer);
     app.add_system(Schedule::PostUpdate, timeline::code_blocks::sync);
     app.add_system(Schedule::PostUpdate, timeline::table_copy::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
@@ -298,6 +300,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Layout, crate::browser::layout);
     app.add_system(Schedule::Layout, visual::borders);
     app.add_system(Schedule::Layout, visual::quiet_chrome);
+    app.add_system(Schedule::Layout, crate::profile::label);
     app
 }
 fn container(world: &mut World, parent: Option<Entity>, layout: Layout) -> Entity {

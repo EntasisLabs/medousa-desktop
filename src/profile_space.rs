@@ -27,6 +27,8 @@ use rndr_paint::{
 use rndr_ui::{Token, Typography, UiTheme};
 use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::{PI, TAU};
+#[path = "profile_orb.rs"]
+pub(super) mod orb;
 
 /// The space's `SurfaceSlot`.
 pub(super) const SLOT: u64 = 0x5052_5350;
@@ -163,7 +165,18 @@ pub(super) enum Level {
     #[default]
     All,
     Region(Region),
+    /// One project or session, or another of an area's groups.
+    Group(Group),
     Item(Thing),
+}
+
+/// One of an area's groups, by what it's of rather than what it's called or
+/// where it is, so it's still the same one after a refresh.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Group {
+    pub(super) region: Region,
+    /// A project's folder, a session's id, or a fixed group's name.
+    pub(super) key: String,
 }
 
 /// What the pointer or keyboard is on.
@@ -213,6 +226,8 @@ struct Zone {
 }
 struct Cluster {
     region: Region,
+    /// What it's of; see [`Group`].
+    key: String,
     title: String,
     /// When, for a session: the Lately timeline's label.
     when: String,
@@ -261,6 +276,28 @@ impl Scene {
     }
     fn zone(&self, r: Region) -> Option<&Zone> {
         self.zones.iter().find(|z| z.region == r)
+    }
+    fn group(&self, g: &Group) -> Option<usize> {
+        self.clusters
+            .iter()
+            .position(|c| c.region == g.region && c.key == g.key)
+    }
+    /// The group cluster `k` is.
+    fn group_of(&self, k: usize) -> Group {
+        let c = &self.clusters[k];
+        Group {
+            region: c.region,
+            key: c.key.clone(),
+        }
+    }
+    /// Whether there's still something at `level`.
+    fn has(&self, level: &Level) -> bool {
+        match level {
+            Level::All => true,
+            Level::Region(r) => self.zone(*r).is_some(),
+            Level::Group(g) => self.group(g).is_some(),
+            Level::Item(t) => self.chip(t).is_some(),
+        }
     }
     /// Whether chip `i` shows with `open` the area you're in.
     fn shows(&self, i: usize, open: Option<Region>) -> bool {
@@ -318,6 +355,8 @@ pub(super) struct Space {
     surface: PanZoom,
     scene: Scene,
     pub(super) stale: bool,
+    /// Counts the times `scene` was built.
+    made: u64,
     pub(super) size: [f32; 2],
     /// View points on the right that the floating card covers.
     inset: f32,
@@ -372,6 +411,7 @@ impl Default for Space {
             surface: PanZoom::new(SLOT),
             scene: Scene::default(),
             stale: true,
+            made: 0,
             size: [0., 0.],
             inset: 0.,
             framed: true,
@@ -442,6 +482,7 @@ fn and(names: &[String]) -> String {
 
 /// One cluster before it is placed: a title and its items.
 struct Draft {
+    key: String,
     title: String,
     when: String,
     items: Vec<Item>,
@@ -634,6 +675,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
             .collect()
     };
     let draft = |title: &str, items: Vec<Item>| Draft {
+        key: title.into(),
         title: title.into(),
         when: String::new(),
         items,
@@ -746,6 +788,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
                         .map(note_item),
                 );
                 out.push(Draft {
+                    key: id.into(),
                     title: clip(
                         &moments
                             .first()
@@ -951,6 +994,7 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
             scene.clusters.push(Cluster {
                 region,
                 tint: cluster_tint(&draft.items),
+                key: draft.key,
                 title: draft.title,
                 when: draft.when,
                 at: c,
@@ -1140,6 +1184,7 @@ impl Space {
         match level {
             Level::All => None,
             Level::Region(r) => Some(*r),
+            Level::Group(g) => Some(g.region),
             Level::Item(t) => self.scene.chip(t).map(|i| self.scene.chips[i].region),
         }
     }
@@ -1204,6 +1249,14 @@ impl Space {
             }
             Level::Region(r) => match self.scene.zone(*r) {
                 Some(z) => fit(z.at, [z.r, z.r], 2.),
+                None => ([0., 0.], 1.),
+            },
+            Level::Group(g) => match self.scene.group(g) {
+                Some(k) => {
+                    let c = &self.scene.clusters[k];
+                    let r = c.r + ORB + 26.;
+                    fit(c.at, [r, r], 2.)
+                }
                 None => ([0., 0.], 1.),
             },
             // A memory opens as large as it can with its petals, their
@@ -1427,12 +1480,7 @@ pub(super) fn go(s: &mut State, level: Level) {
 /// Returns whether there was somewhere.
 fn back(s: &mut State) -> bool {
     while let Some(level) = s.space.back.pop() {
-        let there = match &level {
-            Level::All => true,
-            Level::Region(r) => s.space.scene.zone(*r).is_some(),
-            Level::Item(t) => s.space.scene.chip(t).is_some(),
-        };
-        if there && level != s.space.level {
+        if s.space.scene.has(&level) && level != s.space.level {
             visit(s, level);
             return true;
         }
@@ -1495,6 +1543,7 @@ pub(super) fn up(s: &mut State) -> bool {
             Some(r) => Level::Region(r),
             None => Level::All,
         },
+        Level::Group(g) => Level::Region(g.region),
         Level::Region(_) => Level::All,
         Level::All => return false,
     };
@@ -1566,6 +1615,12 @@ pub(super) fn ask(s: &mut State, query: &str) {
         .iter()
         .find(|r| r.title().to_lowercase().contains(&q))
         .copied();
+    if s.mode == Mode::Orb
+        && let Some(g) = orb::named(&s.space.scene, &q, region)
+    {
+        go(s, Level::Group(g));
+        return;
+    }
     match (best, region) {
         (Some(t), _) => go(s, Level::Item(t)),
         (None, Some(r)) => go(s, Level::Region(r)),
@@ -1604,8 +1659,21 @@ pub(super) fn also(s: &State, sel: &Selected) -> Vec<(String, Thing)> {
 pub(super) fn crumbs(s: &State) -> Vec<(String, Option<Level>)> {
     let sp = &s.space;
     let mut out = vec![("Everything".to_string(), Some(Level::All))];
-    if let Some(r) = sp.region_of(&sp.level) {
+    // The orb has no areas: its threads are the groups themselves.
+    let threads = s.mode == Mode::Orb;
+    if let Some(r) = sp.region_of(&sp.level).filter(|_| !threads) {
         out.push((r.title().into(), Some(Level::Region(r))));
+    }
+    let group = match &sp.level {
+        Level::Group(g) => sp.scene.group(g),
+        Level::Item(t) if threads => sp.scene.chip(t).map(|i| sp.scene.chips[i].cluster),
+        _ => None,
+    };
+    if let Some(k) = group {
+        out.push((
+            clip(&sp.scene.clusters[k].title, 32),
+            Some(Level::Group(sp.scene.group_of(k))),
+        ));
     }
     if let Level::Item(t) = &sp.level
         && let Some(i) = sp.scene.chip(t)
@@ -1686,6 +1754,13 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     w.insert(slot, Focusable);
     w.insert(slot, KeyNavigation(keys));
     w.insert(slot, AccessOverlayActivate(assist));
+    overlay(w, s, well);
+    well
+}
+
+/// The glass over the space or the orb: where you are, the feelings, and
+/// the bar to tell or ask Medousa something.
+fn overlay(w: &mut World, s: &mut State, well: Entity) {
     whereabouts(w, s, well);
     feelings(w, s, well);
     let dock = w.spawn((
@@ -1709,7 +1784,6 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     let room = s.space.size[0] - s.space.inset - 2. * GLASS;
     let width = if room > 0. { room.min(DOCK_WIDTH) } else { DOCK_WIDTH };
     view::command_bar(w, s, dock, width);
-    well
 }
 
 /// The sky's corners: a card's.
@@ -1737,6 +1811,9 @@ fn caption(s: &State) -> String {
             1 => format!("1 memory felt mostly like {}", PARTS[k]),
             n => format!("{n} memories felt mostly like {}", PARTS[k]),
         };
+    }
+    if s.mode == Mode::Orb {
+        return orb::caption(s);
     }
     match &s.space.level {
         Level::Region(r) => s
@@ -1975,10 +2052,9 @@ fn feelings(w: &mut World, s: &mut State, well: Entity) {
     }
 }
 
-/// Each frame while the space shows: lay out what changed, take the input,
-/// keep the camera on its level, light the sky, and publish the space to
-/// assistive technology.
-pub(super) fn update(w: &mut World, s: &mut State) {
+/// Lay out what changed since the last frame: what Medousa knows, or how
+/// words measure and look.
+fn refresh(w: &World, s: &mut State) {
     if s.space.measured != rndr_core::text_revision(w) {
         s.redraw = true;
     }
@@ -2004,9 +2080,8 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         let lag = sp.scene.lag;
         sp.scene = scene;
         sp.scene.lag = lag;
-        if let Level::Item(t) = &sp.level
-            && sp.scene.chip(t).is_none()
-        {
+        sp.made += 1;
+        if matches!(sp.level, Level::Item(_) | Level::Group(_)) && !sp.scene.has(&sp.level) {
             sp.level = Level::All;
             s.selected = None;
         }
@@ -2016,12 +2091,19 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         }
         s.redraw = true;
     }
+}
+
+/// Each frame while the space shows: lay out what changed, take the input,
+/// keep the camera on its level, light the sky, and publish the space to
+/// assistive technology.
+pub(super) fn update(w: &mut World, s: &mut State) {
+    refresh(w, s);
     let felt = s.felt;
     let reduced = rndr_core::motion::reduced_motion(w);
     let delta = w
         .resource::<rndr_core::Time>()
         .map_or(1. / 60., |t| t.delta.as_secs_f64());
-    let mut way = way_back(w, s);
+    let mut way = way_back(w, s, SLOT);
     let sp = &mut s.space;
     let Some(frame) = sp.surface.update(w, sp.camera) else {
         return;
@@ -2211,9 +2293,9 @@ enum Way {
 
 /// Escape goes out a level from anywhere in the space, and the mouse's
 /// back button or ⌘[ (Ctrl+[ elsewhere) back to where the person was;
-/// except while they type in the bar or a menu is open. The space itself
-/// takes Escape while it has the keys.
-fn way_back(w: &World, s: &State) -> Option<Way> {
+/// except while they type in the bar or a menu is open. What's in `slot`
+/// takes Escape itself while it has the keys.
+fn way_back(w: &World, s: &State, slot: u64) -> Option<Way> {
     let input = w.resource::<Input>()?;
     if input.pointer.pressed && input.pointer.button == PointerButton::Other(8) {
         return Some(Way::Back);
@@ -2238,7 +2320,7 @@ fn way_back(w: &World, s: &State) -> Option<Way> {
     }
     let spaced = focus
         .and_then(|f| w.get::<SurfaceSlot>(f))
-        .is_some_and(|f| f.id == SLOT);
+        .is_some_and(|f| f.id == slot);
     let escape = |k: &&KeyEvent| k.logical == LogicalKey::Named(NamedKey::Escape);
     if !spaced && input.keys.iter().filter(held).any(|k| escape(&k)) {
         return Some(Way::Up);

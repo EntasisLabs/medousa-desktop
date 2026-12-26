@@ -2,6 +2,8 @@ use super::*;
 use crate::surfaces::SurfaceId;
 use medousa_types::UserProfileRecordDto;
 use serde_json::json;
+#[path = "profile_orb_tests.rs"]
+mod orb;
 
 fn context() -> Value {
     json!({

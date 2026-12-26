@@ -134,7 +134,15 @@ pub(crate) struct Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Space,
+    /// The same things as threads through an orb you can go inside.
+    Orb,
     List,
+}
+impl Mode {
+    /// Whether where you are is what's selected, rather than a row of a list.
+    fn roams(self) -> bool {
+        matches!(self, Self::Space | Self::Orb)
+    }
 }
 
 /// What the side card shows.
@@ -213,6 +221,7 @@ struct State {
     redraw: bool,
     mode: Mode,
     space: space::Space,
+    orb: space::orb::Orb,
     notes_read: Option<u64>,
     notes: Option<Vec<VaultNoteSummary>>,
     /// A profile file chosen for import, waiting for the person to confirm
@@ -275,6 +284,7 @@ impl State {
             redraw: true,
             mode: Mode::Space,
             space: space::Space::default(),
+            orb: space::orb::Orb::default(),
             notes_read: None,
             notes: None,
             pending: None,
@@ -446,6 +456,7 @@ pub fn sync(w: &mut World) {
                 started,
                 mode,
                 teach_text: std::mem::take(&mut s.teach_text),
+                orb: std::mem::take(&mut s.orb).emptied(),
                 ..State::new(s.root, s.avatar, s.face, s.glyph)
             };
             s.refresh();
@@ -473,6 +484,10 @@ pub fn sync(w: &mut World) {
                 prefill(w, s, text);
                 s.redraw = true;
             }
+        }
+        if active && s.mode == Mode::Orb {
+            fit_card(w, s);
+            space::orb::update(w, s);
         }
         if active {
             s.read_stored();
@@ -523,7 +538,20 @@ pub fn take_wheel(w: &mut World) {
     }
     with(w, |w, s| match s.mode {
         Mode::Space => space::take_wheel(w, s),
-        Mode::List => {}
+        // The orb takes its own.
+        Mode::Orb | Mode::List => {}
+    });
+}
+
+/// After layout has the orb's picture: its labels, beside their pearls.
+pub fn label(w: &mut World) {
+    if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Profile {
+        return;
+    }
+    with(w, |w, s| {
+        if s.mode == Mode::Orb {
+            space::orb::label(w, s);
+        }
     });
 }
 
@@ -570,6 +598,7 @@ fn run(w: &mut World, a: Action) {
                     s.selected = None;
                 }
             }
+            Action::Close if s.mode == Mode::Orb => space::orb::out(s),
             Action::Close => s.selected = None,
             Action::More => s.shown += SHOWN * 2,
             Action::Refresh => {
@@ -663,7 +692,7 @@ fn run(w: &mut World, a: Action) {
                 s.mutation = Some(s.enqueue(Kind::Import(bundle)));
             }
             Action::CancelImport => s.pending = None,
-            Action::Mode(mode) => s.mode = mode,
+            Action::Mode(mode) => space::orb::switch(s, mode),
             Action::Asking(asking) => {
                 s.asking = asking;
                 s.focus_bar = true;

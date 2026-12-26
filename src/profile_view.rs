@@ -251,14 +251,16 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     let refocus = s.teach.is_some_and(|f| focused == Some(f));
     let asking = s.ask.is_some_and(|f| focused == Some(f));
     let space = focused.is_some() && focused == rndr_paint::pan_zoom::slot_entity(w, space::SLOT);
+    // The orb keeps its camera and pictures from one drawing to the next.
+    space::orb::park(w, s);
     clear(w, s.root);
     s.actions.clear();
     s.teach = None;
     s.ask = None;
     s.switch = None;
-    if s.mode == Mode::Space && s.binding.is_some() {
-        // The header, then the space on its own sky, filling the rest with
-        // a narrow margin round it.
+    if s.mode.roams() && s.binding.is_some() {
+        // The header, then the space or the orb on its own sky, filling the
+        // rest with a narrow margin round it.
         let main = node(
             w,
             s.root,
@@ -310,7 +312,11 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 left: 12.,
             },
         );
-        let well = space::view(w, s, room, SIDE);
+        let well = if s.mode == Mode::Orb {
+            space::orb::view(w, s, room, SIDE)
+        } else {
+            space::view(w, s, room, SIDE)
+        };
         if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
             request_focus(w, slot);
         }
@@ -498,17 +504,18 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
             ..Layout::row()
         },
     );
-    let first = next();
-    next();
+    let modes = [("Space", Mode::Space), ("Orb", Mode::Orb), ("List", Mode::List)];
+    let [first, ..] = modes.map(|_| next());
+    for (id, (_, mode)) in (first..).zip(modes) {
+        s.actions.insert(id, Action::Mode(mode));
+    }
     style::palette_tabs(
         w,
         tabs,
         first,
-        &[("Space", s.mode == Mode::Space), ("List", s.mode == Mode::List)],
+        &modes.map(|(name, mode)| (name, s.mode == mode)),
         90.,
     );
-    s.actions.insert(first, Action::Mode(Mode::Space));
-    s.actions.insert(first + 1, Action::Mode(Mode::List));
     let id = act(s, Action::Menu);
     let h = style::icon_action(w, row, id, Icon::Ellipsis, "More", true);
     s.more = Some(h.root);
@@ -1262,7 +1269,7 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         }
     }
     // In the space, where else this shows up, to glide across to.
-    if s.mode == Mode::Space {
+    if s.mode.roams() {
         let also = space::also(s, &sel);
         if !also.is_empty() {
             let k = text(w, card, "Also shows up in", Typography::Secondary);
@@ -1372,7 +1379,7 @@ fn connected(w: &mut World, s: &mut State, card: Entity, links: &[memory::Link])
             .map(|n| (n.sync_key.clone(), n.context_summary.clone()));
         match found {
             Some((key, summary)) => {
-                let action = if s.mode == Mode::Space {
+                let action = if s.mode.roams() {
                     Action::Visit(space::Level::Item(space::Thing::Memory(key)))
                 } else {
                     Action::Select(Selected::Memory(key))
