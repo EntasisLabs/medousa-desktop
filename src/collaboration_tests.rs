@@ -1001,7 +1001,8 @@ fn completion_history_links_only_the_recorded_worker_and_preserves_normal_replie
     for _ in 0..8 {
         app.update();
     }
-    assert_eq!(count_replies(&app), 2);
+    assert_eq!(count_replies(&app), 1);
+    let saved_link = target(&app, "receipt:parent:result");
     receive(
         app.world_mut(),
         "parent",
@@ -1017,6 +1018,7 @@ fn completion_history_links_only_the_recorded_worker_and_preserves_normal_replie
     let ui = *app.world().resource::<Ui>().unwrap();
     let root = timeline::mounted_row(app.world(), ui.timeline, "parent:result").unwrap();
     let link = target(&app, "worker-2");
+    assert_eq!(link, saved_link);
     assert_eq!(children_of(app.world(), root), vec![link]);
     let lane = app.world().get::<Rect>(root).unwrap();
     let button = app.world().get::<Rect>(link).unwrap();

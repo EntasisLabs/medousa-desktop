@@ -1,6 +1,7 @@
 //! Conversation-local collaboration reading. Durable worker records own identity,
 //! placement and lifecycle; opening an exchange never navigates the parent Chat.
 use super::*;
+use crate::chat::AgentReceipt;
 #[path = "collaboration_board.rs"]
 mod board;
 #[path = "collaboration_peers.rs"]
@@ -575,14 +576,15 @@ pub(super) fn receive(
             if !rows.is_empty() {
                 state.rows_revision += 1;
             }
+            let owner = crate::routing::wire_owned(session);
             for row in rows {
                 if row.kind != WorkCardKind::TurnWorker
-                    || row.session_id.as_deref() != Some(session)
+                    || row.session_id.as_deref() != Some(owner.as_str())
                 {
                     continue;
                 }
                 if let Some(full) = &row.worker_transcript {
-                    if full.work_id != work_id(&row) || full.session_id != session {
+                    if full.work_id != work_id(&row) || full.session_id != owner {
                         continue;
                     }
                 }
@@ -781,35 +783,65 @@ pub(crate) fn completion(world: &World, chat: &Chat, item: &ChatItem) -> Option<
         return None;
     }
     let snapshot = chat.snapshot()?;
-    let state = &world.resource::<Model>()?.collaboration;
-    if state.session != snapshot.session_id || state.authority != snapshot.authority_id {
-        return None;
-    }
-    let id = if item.lane == Some(ChatLane::Worker) {
+    let model = world.resource::<Model>()?;
+    let state = &model.collaboration;
+    let saved = item.answer_state.as_deref() == Some("worker_synthesis");
+    let id = if saved {
+        match chat.receipt(&item.transcript.as_ref()?.entry_id)? {
+            AgentReceipt::Peer {
+                assignment,
+                worker,
+                outcome,
+            } => {
+                return Some(peers::completion(
+                    model, snapshot, item, assignment, worker, *outcome,
+                ));
+            }
+            AgentReceipt::Worker(id) => id.as_str(),
+        }
+    } else if item.lane == Some(ChatLane::Worker) {
         item.work_id.as_deref()?
-    } else if item.answer_state.as_deref() == Some("worker_synthesis") {
-        chat.receipt_worker(&item.transcript.as_ref()?.entry_id)?
     } else {
         return None;
     };
-    let row = state.rows.iter().find(|row| work_id(row) == id)?;
-    // Never replace a synthesis with a link to a clipped or different answer.
-    let result = row.worker_transcript.as_ref()?.result_text.as_deref()?;
-    if row.error.is_some() || result.trim() != item.content.trim() {
+    let row = state.rows.iter().find(|row| {
+        state.session == snapshot.session_id
+            && state.authority == snapshot.authority_id
+            && work_id(row) == id
+    });
+    // A worker lane can also carry an orchestrator summary. Only a typed
+    // receipt or an exact linked result is safe to move into the reader.
+    let linked = row.is_some_and(|row| {
+        row.error.is_none()
+            && row
+                .worker_transcript
+                .as_ref()
+                .and_then(|full| full.result_text.as_deref())
+                .is_some_and(|result| result.trim() == item.content.trim())
+    });
+    if !linked && !saved {
         return None;
     }
     Some(Completion {
-        work: id.to_owned(),
-        title: title(row).split_whitespace().collect::<Vec<_>>().join(" "),
+        work: if linked {
+            id.to_owned()
+        } else {
+            format!("receipt:{}", item.id)
+        },
+        title: row
+            .map_or("Agent", title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
     })
 }
 
 pub(crate) fn mount_completion(world: &mut World, parent: Entity, notice: &Completion, width: f32) {
     let mut props = ButtonProps::new(
-        format!("Finished  ◇  {}", notice.title),
+        format!("Message from  ◇  {}", notice.title),
         HostIntent::Command(OPEN),
     );
-    props.name = Some(format!("Finished {}. Open agent thread", notice.title));
+    props.name = Some(format!("Message from {}. Open agent thread", notice.title));
     props.variant = controls::ButtonVariant::Quiet;
     let h = controls::Button::mount(world, parent, UiId(OPEN), props).unwrap();
     world.insert(h.root, Target(notice.work.clone()));
@@ -853,15 +885,17 @@ fn anchor<'a>(snapshot: &'a ChatSnapshot, row: &WorkCardDetail) -> Option<&'a st
         .find(|item| item.role == ChatItemRole::Assistant && item.turn_id.as_deref() == Some(turn))
         .map(|item| item.id.as_str())
 }
-fn marker(world: &mut World, parent: Entity, row: &WorkCardDetail) {
-    marker_entry(
-        world,
-        parent,
-        work_id(row),
-        format!("{} · {}  ›", lifecycle(row), title(row)),
-    );
-}
-fn marker_entry(world: &mut World, parent: Entity, id: &str, text: String) {
+fn marker_entry(world: &mut World, timeline: Entity, parent: Entity, id: &str, text: String) {
+    if timeline::has_completion(world, timeline, id) {
+        for child in children_of(world, parent) {
+            if world.has::<MarkerStamp>(child)
+                && world.get::<Target>(child).is_some_and(|t| t.0 == id)
+            {
+                despawn(world, child);
+            }
+        }
+        return;
+    }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     id.hash(&mut hash);
     if let Some(existing) = children_of(world, parent)
@@ -917,6 +951,19 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
                 history,
                 ..Default::default()
             };
+        }
+        // A receipt may arrive before the assignment catalog. Upgrade the open
+        // reader as soon as a verified assignment becomes available.
+        if let Some(item) = state
+            .selected
+            .as_deref()
+            .and_then(|id| id.strip_prefix("receipt:"))
+            && let Some(target) = timeline::completion_target(world, ui.timeline, item)
+            && !target.starts_with("receipt:")
+        {
+            state.selected = Some(target.to_owned());
+            state.peers.refreshed = None;
+            state.projection = None;
         }
         let interval = Duration::from_secs(
             if snapshot.active_turn_id.is_some() || state.selected.is_some() || state.board_open {
@@ -1032,19 +1079,13 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
         if let Some(parent) =
             anchor(snapshot, row).and_then(|id| timeline::mounted_row(world, ui.timeline, id))
         {
-            if timeline::has_completion(world, ui.timeline, work_id(row)) {
-                for child in children_of(world, parent) {
-                    if world.has::<MarkerStamp>(child)
-                        && world
-                            .get::<Target>(child)
-                            .is_some_and(|t| t.0 == work_id(row))
-                    {
-                        despawn(world, child);
-                    }
-                }
-            } else {
-                marker(world, parent, row);
-            }
+            marker_entry(
+                world,
+                ui.timeline,
+                parent,
+                work_id(row),
+                format!("{} · {}  ›", lifecycle(row), title(row)),
+            );
         }
     }
     peers::markers(world, ui, snapshot, &state.peers);
@@ -1090,6 +1131,35 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
                 ui.exchange.status,
                 "Review this request · Approval never starts work".into(),
             );
+        } else if let Some(item_id) = id.strip_prefix("receipt:") {
+            set_label(world, ui.exchange.title, "Agent message".into());
+            set_label(world, ui.exchange.status, "Saved reply".into());
+            if state
+                .projection
+                .as_ref()
+                .is_none_or(|p| p.revision != snapshot.revision)
+            {
+                state.projection =
+                    snapshot
+                        .items
+                        .iter()
+                        .find(|item| item.id == item_id)
+                        .map(|item| {
+                            serde_json::from_value(serde_json::json!({
+                                "sessionId": id, "authorityId": snapshot.authority_id,
+                                "revision": snapshot.revision, "items": [item]
+                            }))
+                            .expect("saved agent reply")
+                        });
+            }
+            world.insert(
+                ui.exchange.timeline,
+                timeline::ReadingIdentity {
+                    sender: "You".into(),
+                    recipient: "Agent".into(),
+                },
+            );
+            timeline::sync(world, ui.exchange.timeline, state.projection.as_ref());
         } else if id.starts_with("peer:") {
             peers::render(world, ui, &state.peers, &id, snapshot);
         } else if let Some(row) = rows.iter().find(|row| work_id(row) == id) {

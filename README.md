@@ -22,6 +22,12 @@ If you need a workshop, follow the [Medousa setup guide](https://github.com/Enta
 
 [Native workspace guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workspace.md) · [Connecting to workshops](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/native-workshops.md) · [Data Workbench guide](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/data-workbench.md)
 
+## When an agent needs an API key
+
+Ask Medousa to request the key securely. Enter it only in the **Secure credential request** card above the composer. Check the workshop, reason and any allowed hosts first. Choose **Deny** if the request looks wrong.
+
+**Save & continue** stores the credential with OpenShell on that workshop. **Use once** holds it in memory for a single Grapheme run. In either case, the agent receives a [one-use grant](https://github.com/EntasisLabs/Medousa/blob/main/docs/guides/secure-credential-handoff.md) and the key stays out of chat.
+
 ## Screenshots
 
 To capture the current app, press **⌘K**, search for **Take screenshot**, and choose native, 1.5× native, or 2× native resolution. The picker shows the actual PNG pixel dimensions; oversized options are disabled. RNDR renders the window content at that size, without the command center or OS window decorations, and prompts you to save the PNG locally. Native browser pages and HTML previews cannot be included (switch to an RNDR view first). This does not capture the entire screen or require screen-recording permission.

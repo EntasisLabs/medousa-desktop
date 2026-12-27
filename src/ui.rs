@@ -6,7 +6,7 @@ mod startup_tests;
 #[path = "workshop_tests.rs"]
 mod workshop_tests;
 use crate::{
-    approvals, attachments, auxiliary,
+    agent_secrets, approvals, attachments, auxiliary,
     backend::{Command, Reply, Request, Update},
     chat::Chat,
     context, native_style as visual, provider_timeline, runtimes, timeline, workspace,
@@ -201,6 +201,7 @@ struct Ui {
     mode: Entity,
     depth: Entity,
     approvals: Entity,
+    secrets: Entity,
     attachments: Entity,
     context: Entity,
     controls: Entity,
@@ -221,6 +222,7 @@ pub fn app() -> App {
     app.add_plugin(SelectablePlugin);
     app.add_plugin(rndr_space::SpacePlugin);
     app.add_plugin(rndr_space::gpu::SpaceRenderer);
+    app.add_system(Schedule::PostUpdate, agent_secrets::discard_hidden);
     app.add_system(Schedule::PostUpdate, timeline::code_blocks::sync);
     app.add_system(Schedule::PostUpdate, timeline::table_copy::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
@@ -637,6 +639,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     );
     let approvals = approvals::setup(world, main);
     approvals::thread_host(world, approvals, exchange.approvals);
+    let secrets = agent_secrets::setup(world, main);
     let composer_row = container(
         world,
         Some(main),
@@ -978,6 +981,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         mode,
         depth,
         approvals,
+        secrets,
         attachments,
         context,
         controls,
@@ -1619,6 +1623,10 @@ fn update(world: &mut World) {
             crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots => {}
         }
         conversations::focus_entity(world, intent.entity);
+        let current = *world.resource::<Ui>().unwrap();
+        if agent_secrets::action(world, current.secrets, &intent) {
+            continue;
+        }
         if approvals::action(world, &intent) || attachments::action(world, &intent) {
             continue;
         }
@@ -2511,6 +2519,10 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             }
         }
         Update::Stream(envelope) => {
+            if matches!(envelope.event, medousa_types::TurnStreamEventV3::SecretRequest { .. }) {
+                let root = world.resource::<Ui>().unwrap().secrets;
+                agent_secrets::refresh(world, root);
+            }
             if let medousa_types::TurnStreamEventV3::ContextUsage { report, .. } = &envelope.event {
                 if let Some(session) = world
                     .resource::<Model>()
@@ -2807,6 +2819,7 @@ fn sync(world: &mut World) {
         world.remove::<Hidden>(ui.status);
     }
     approvals::sync(world, ui.approvals, m.chat.session(), m.chat.snapshot());
+    agent_secrets::sync(world, ui.secrets, m.chat.snapshot().filter(|_| !m.loading));
     runtimes::show(world, m.chat.session());
     let chip = format!("{}  ⌄", runtimes::label(world, m.chat.session()));
     button(
@@ -4661,6 +4674,11 @@ fn runtime_error_current(world: &mut World, session: &str, error: String) {
     if m.chat.session() == Some(session) {
         m.chat.status = error;
     }
+}
+
+pub(crate) fn current_chat_snapshot(world: &World) -> Option<&medousa_app_core::ChatSnapshot> {
+    let model = world.resource::<Model>()?;
+    model.chat.snapshot().filter(|_| !model.loading)
 }
 
 pub(crate) fn active_chat_session(world: &World) -> Option<String> {

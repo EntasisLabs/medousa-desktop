@@ -148,6 +148,16 @@ pub(crate) fn sync(w: &mut World) {
         .typography(Typography::Code);
     let theme = w.resource::<MarkdownTheme>().copied().unwrap_or_default();
     for root in cards {
+        // RNDR retains offscreen slots outside the view's current Children list.
+        // They can miss recursive teardown when the timeline removes the view.
+        // Reap them before layout treats a dead parent as a window-level root.
+        if !w
+            .get::<Parent>(root)
+            .is_some_and(|p| w.has::<MarkdownView>(p.entity))
+        {
+            despawn(w, root);
+            continue;
+        }
         let mut c = w.remove::<Card>(root).unwrap();
         update(w, &mut c, root, &style, theme);
         w.insert(root, c);
@@ -505,6 +515,69 @@ mod tests {
             app.update();
         }
     }
+    #[test]
+    fn retiring_a_long_message_removes_offscreen_code_cards() {
+        let mut app = App::new();
+        app.add_plugin(rndr_ui::UiPlugin);
+        app.add_plugin(MarkdownPlugin);
+        app.add_system(Schedule::PostUpdate, sync);
+        app.world_mut().insert_resource(Viewport::new(1200., 850.));
+        let source = format!(
+            "~~~rust\n{}~~~\n\n~~~text\n{}~~~\n\n{}",
+            "let count = 1;\n".repeat(20),
+            "Build completed\n".repeat(14),
+            "Another paragraph of the answer.\n\n".repeat(80),
+        );
+        let view = markdown_view(app.world_mut(), source);
+        changed(app.world_mut(), view);
+        settle(&mut app);
+        let roots = app.world().entities_with::<Card>();
+        assert_eq!(roots.len(), 2);
+        let scroll_to = |app: &mut App, index| {
+            assert!(
+                app.world_mut()
+                    .get_mut::<MarkdownView>(view)
+                    .unwrap()
+                    .scroll_to_block(index)
+            );
+            settle(app);
+        };
+        scroll_to(&mut app, 0);
+        let first = app.world().get::<Slots>(view).unwrap().by_start[&0].root;
+        let card = app.world().get::<Card>(first).unwrap();
+        let fold = children_of(app.world(), card.footer_parent)[0];
+        click(app.world_mut(), fold);
+        settle(&mut app);
+        let last = app
+            .world()
+            .get::<MarkdownView>(view)
+            .unwrap()
+            .blocks()
+            .len()
+            - 1;
+        scroll_to(&mut app, last);
+        assert!(!children_of(app.world(), view).contains(&first));
+        scroll_to(&mut app, 0);
+        assert!(children_of(app.world(), view).contains(&first));
+        assert!(app.world().get::<Card>(first).unwrap().expanded);
+        scroll_to(&mut app, last);
+        assert!(
+            roots
+                .iter()
+                .all(|e| !children_of(app.world(), view).contains(e))
+        );
+        despawn(app.world_mut(), view);
+        app.update();
+        for root in roots {
+            assert!(
+                !app.world().is_alive(root),
+                "card survived the message at {:?}",
+                app.world().get::<Rect>(root)
+            );
+        }
+        assert!(app.world().entities_with::<Owner>().is_empty());
+    }
+
     #[test]
     fn quoted_fence_preserves_crlf_and_indentation_on_copy() {
         let parsed = fences("> ~~~bash\r\n>   cd repo\r\n>   ls\r\n> ~~~");

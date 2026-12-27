@@ -588,3 +588,130 @@ fn crowded_board_visual_acceptance() {
     app.world_mut().insert_resource(nord.radii);
     super::super::super::visual_tests::render_dark(&mut app, "collaboration-crowded");
 }
+
+fn saved_peer_reply(outcome: PeerAssignmentOutcome) -> (App, String, PeerProposalReviewRecord) {
+    let mut app = app();
+    app.world_mut().insert_resource(Viewport::new(1200., 850.));
+    app.update();
+    let mut peer = row();
+    let reply = "Both checks passed on the new branch.";
+    peer.receipt = Some(ExternalPeerAssignmentReceipt {
+        receipt_id: "returned".into(),
+        binding: peer.binding.clone().unwrap(),
+        outcome,
+        result: reply.into(),
+    });
+    let owner = crate::routing::qualify(AUTH, "parent");
+    let envelope = json!({
+        "request_id":peer.proposal.request.assignment_id,
+        "worker":peer.proposal.request.execution_session,
+        "outcome":outcome, "result":reply,
+    });
+    let model = app.world_mut().resource_mut::<Model>().unwrap();
+    model.chat.hydrate(owner.clone(), AUTH.into(),vec![
+        json!({"entry_id":"u","entry_seq":1,"role":"user","content":"Please check the layout."}),
+        json!({"entry_id":"a","entry_seq":2,"role":"assistant","content":"I asked the reviewer to check both widths."}),
+        json!({"entry_id":"returned","entry_seq":3,"role":"assistant","answer_state":"worker_synthesis",
+            "caused_by":{"authority_id":AUTH,"session_id":"parent","execution_id":"delegation-wait"},
+            "content":envelope.to_string(),"tool_names":[]}),
+        json!({"entry_id":"summary","entry_seq":4,"role":"assistant","content":reply}),
+    ],None).unwrap();
+    for _ in 0..8 {
+        app.update();
+    }
+    (app, owner, peer)
+}
+
+fn deliver_peer(app: &mut App, owner: &str, row: PeerProposalReviewRecord) {
+    receive(
+        app.world_mut(),
+        owner,
+        Ok(Reading {
+            rows: vec![row],
+            selected: None,
+            history: None,
+        }),
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+}
+
+fn message_link(app: &App, owner: &str) -> Entity {
+    let w = app.world();
+    let ui = w.resource::<Ui>().unwrap();
+    let parent = timeline::mounted_row(w, ui.timeline, &format!("{owner}:returned")).unwrap();
+    let children = children_of(w, parent);
+    assert_eq!(children.len(), 1);
+    assert!(w.has::<Target>(children[0]));
+    children[0]
+}
+
+#[test]
+fn peer_message_opens_saved_reply_before_catalog_and_upgrades_to_the_bound_thread() {
+    let (mut app, owner, peer) = saved_peer_reply(PeerAssignmentOutcome::Completed);
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let reply = peer.receipt.as_ref().unwrap().result.clone();
+    let copies = |app: &App| {
+        app.world()
+            .query::<MarkdownView>()
+            .iter()
+            .filter(|(_, v)| v.source().contains(&reply))
+            .count()
+    };
+    // The orchestrator happened to use the same words. Keep that message.
+    assert_eq!(copies(&app), 1);
+    let link = message_link(&app, &owner);
+    activate(&mut app, link);
+    assert_eq!(copies(&app), 2);
+    assert!(app.world().has::<Hidden>(ui.exchange.execution));
+    let mut wrong = peer.clone();
+    wrong.proposal.request.assignment_id = "unrelated".into();
+    wrong.binding.as_mut().unwrap().assignment_id = "unrelated".into();
+    wrong.receipt.as_mut().unwrap().binding = wrong.binding.clone().unwrap();
+    deliver_peer(&mut app, &owner, wrong);
+    assert!(selected(app.world()).unwrap().starts_with("receipt:"));
+    let id = key(&peer);
+    deliver_peer(&mut app, &owner, peer);
+    assert_eq!(selected(app.world()), Some(id.as_str()));
+    assert!(!app.world().has::<Hidden>(ui.exchange.execution));
+    assert_eq!(copies(&app), 2);
+    activate(&mut app, ui.exchange.back);
+    assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(link));
+    let link = message_link(&app, &owner);
+    assert_eq!(app.world().get::<Target>(link).unwrap().0, id);
+    assert!(
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "Message from  ◇  Native layout review")
+    );
+    activate(&mut app, link);
+    assert_eq!(selected(app.world()), Some(id.as_str()));
+    assert_eq!(
+        app.world().resource::<Model>().unwrap().chat.session(),
+        Some(owner.as_str())
+    );
+}
+
+#[test]
+fn failed_peer_message_keeps_failure_visible_and_ignores_another_execution() {
+    let (mut app, owner, mut peer) = saved_peer_reply(PeerAssignmentOutcome::Failed);
+    peer.proposal.request.execution_session.session_id =
+        medousa_types::SessionId::parse("other").unwrap();
+    deliver_peer(&mut app, &owner, peer);
+    let link = message_link(&app, &owner);
+    assert!(
+        app.world()
+            .get::<Target>(link)
+            .unwrap()
+            .0
+            .starts_with("receipt:")
+    );
+    assert!(
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text.starts_with("Message from") && l.text.contains("Failed"))
+    );
+}

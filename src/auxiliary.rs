@@ -1,6 +1,6 @@
 //! Off-frame workers for scoped native actions. Mutation failures are reported,
 //! never retried automatically. UI reconciliation remains on the app thread.
-use crate::{approvals, attachments, context, media_preview, runtimes};
+use crate::{agent_secrets, approvals, attachments, context, media_preview, runtimes};
 use medousa_sdk::MedousaClient;
 use rndr_core::*;
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,6 +12,7 @@ pub enum Command {
     Artifact(crate::artifact_preview::Request),
     Library(crate::artifacts::Command),
     Context(context::ContextCommand),
+    Secret(agent_secrets::Command),
     Approval(approvals::ApprovalCommand),
     Attachment(attachments::AttachmentCommand),
     Runtime(runtimes::RuntimeCommand),
@@ -60,6 +61,7 @@ enum Update {
     Artifact(crate::artifact_preview::Update),
     Library(crate::artifacts::Update),
     Context(context::ContextUpdate),
+    Secret(agent_secrets::Update),
     Approval(approvals::ApprovalUpdate),
     Attachment(attachments::AttachmentUpdate),
     Runtime(runtimes::RuntimeUpdate),
@@ -151,6 +153,7 @@ impl Auxiliary {
                     Command::Note(c)=>Ok(Update::Note(crate::notes::execute(&client,c).await)),
                     Command::Review(c)=>Ok(Update::Review(crate::reviews::execute(&client,c).await)),
                     Command::Context(c)=>context::execute(&client,c).await.map(Update::Context),
+                    Command::Secret(c)=>Ok(Update::Secret(agent_secrets::execute(&client,c).await)),
                     Command::Approval(c)=>approvals::execute(&client,c).await.map(Update::Approval),
                     Command::Attachment(c)=>attachments::execute(&client,c).await.map(Update::Attachment),
                     Command::Runtime(c)=>runtimes::execute(&client,c).await.map(Update::Runtime),
@@ -169,6 +172,9 @@ impl Auxiliary {
     }
     pub(crate) fn route(&self) -> Option<u64> {
         (!self.tx.is_closed()).then_some(self.route)
+    }
+    pub(crate) fn send_secret(&self, command: agent_secrets::Command) -> bool {
+        self.tx.send((None, Command::Secret(command))).is_ok()
     }
     pub fn send(&self, command: Command) {
         let _ = self.tx.send((None, command));
@@ -242,6 +248,7 @@ pub fn tick(world: &mut World) {
             Update::Artifact(u) => crate::artifact_preview::apply(world, u),
             Update::Preview(u) => media_preview::apply(world, u),
             Update::Context(u) => context::apply(world, u),
+            Update::Secret(u) => agent_secrets::apply(world, u),
             Update::Approval(u) => approvals::apply(world, u),
             Update::Attachment(u) => attachments::apply(world, u),
             Update::Runtime(u) => {
@@ -556,7 +563,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             return;
         }
         let view = match &command {
-            Command::Note(_) => return, // only dispatched above with an exact target
+            Command::Note(_) | Command::Secret(_) => return, // only dispatched with an exact target
             Command::Code(_) | Command::RoutedCode(..) | Command::CodeCatalog(_) => return,
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),

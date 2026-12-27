@@ -2,6 +2,7 @@ mod bots;
 mod bot_backend;
 mod bot_assets;
 mod nav_layout;
+mod agent_secrets;
 mod approvals;
 mod artifact_preview;
 mod browser;

@@ -544,6 +544,15 @@ pub fn sync_main(world: &mut World, root: Entity, chat: &crate::chat::Chat) {
     sync_inner(world, root, chat.snapshot(), Some(chat));
 }
 
+pub fn completion_target<'a>(world: &'a World, root: Entity, item: &str) -> Option<&'a str> {
+    let row = world
+        .get::<Timeline>(root)?
+        .rows
+        .iter()
+        .find(|row| row.id == item)?;
+    Some(&row.completion.as_ref()?.work)
+}
+
 pub fn has_completion(world: &World, root: Entity, work: &str) -> bool {
     world
         .get::<Timeline>(root)
@@ -685,10 +694,11 @@ fn sync_inner(
                 body: None,
             }
         });
-        if row.completion != completion {
+        // Keep the same focus target when the saved reply gains a thread.
+        if row.completion.is_some() != completion.is_some() {
             unmount(world, &mut row);
-            row.completion = completion;
         }
+        row.completion = completion;
         state.rows.push(row);
         true
     });
