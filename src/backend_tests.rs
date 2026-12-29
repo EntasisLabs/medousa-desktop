@@ -715,6 +715,70 @@ async fn continuous_activity_is_bounded_and_remains_uncertain() {
     server.join().unwrap();
 }
 #[tokio::test]
+async fn quiet_stream_checks_the_ticket_without_settling_a_busy_chat() {
+    let (client, server) = fixture(vec![active_wire(true)]);
+    assert!(
+        matches!(check_quiet_stream(&client, "s", "t").await.unwrap(),
+        Update::StreamQuiet(turn) if turn == "t")
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn lost_final_event_recovers_the_exact_failed_turn_from_history() {
+    let mut saved = history_body(true);
+    saved["turns"][1]["answer_state"] = json!("failed");
+    let (client, server) = fixture(vec![
+        active_wire(false),
+        active_wire(false),
+        json_wire("GET", "/v1/sessions/s/history", saved),
+        active_wire(false),
+    ]);
+    assert!(
+        matches!(check_quiet_stream(&client, "s", "t").await.unwrap(),
+        Update::SettledHistory(_, _, entries, turn, None)
+            if turn == "t" && entries[1]["answer_state"] == "failed")
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn missed_terminal_never_settles_from_a_child_or_unrelated_reply() {
+    let mut saved = history_body(true);
+    saved["turns"][1]["answer_state"] = json!("worker_synthesis");
+    let mut other = history_body(true);
+    other["turns"][1]["caused_by"]["execution_id"] = json!("other");
+    let mut wires = vec![active_wire(false)];
+    for entry in [saved, other, history_body(false)] {
+        wires.extend([
+            active_wire(false),
+            json_wire("GET", "/v1/sessions/s/history", entry),
+            active_wire(false),
+        ]);
+    }
+    let (client, server) = fixture(wires);
+    assert!(matches!(
+        check_quiet_stream(&client, "s", "t").await.unwrap(),
+        Update::Failure(_)
+    ));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn missed_terminal_keeps_the_new_callback_attached() {
+    let mut active = active_body(true);
+    active["turn"]["turn_id"] = json!("next");
+    active["turn"]["stream_url"] = json!("/v1/interactive/turn/next/stream");
+    let newer = || json_wire("GET", "/v1/sessions/s/active-turn", active.clone());
+    let (client, server) = fixture(vec![newer(), newer(), history_wire(true), newer()]);
+    assert!(
+        matches!(check_quiet_stream(&client, "s", "t").await.unwrap(),
+        Update::SettledHistory(_, _, _, turn, Some(next)) if turn == "t" && next.turn_id == "next")
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn terminal_reconciliation_is_by_execution_not_ticket_cleanup() {
     // The terminal ticket may remain visible after durable history is ready.
     let (client, server) = fixture(vec![
@@ -1301,6 +1365,89 @@ async fn fork_from_a_message_ends_there() {
     let (client, server) = fixture(vec![history_wire(true), derive]);
     assert!(fork(&client, "s", Some(1)).await.is_err());
     server.join().unwrap();
+}
+
+fn busy_wire() -> Wire {
+    let mut wire = json_wire(
+        "POST",
+        "/v1/interactive/turn",
+        json!({"schema_version":1, "code":"conflict", "request_id":"fixture",
+               "message":"session already has an active interactive turn", "details":{}}),
+    );
+    wire.status = 409;
+    wire
+}
+
+#[test]
+fn chat_lock_requires_the_exact_pre_admission_conflict() {
+    use medousa_sdk::SdkError;
+    let busy = "session already has an active interactive turn";
+    let text = format!("409 Conflict: {busy}");
+    assert!(chat_lock_rejected(&SdkError::Http(text.clone())));
+    assert!(!chat_lock_rejected(&SdkError::Transport(text.clone())));
+    for response in [
+        format!("503 Service Unavailable: {busy}"),
+        format!("{text} (another error)"),
+        "409 Conflict: handoff results are delivered to the originating session".into(),
+        format!(
+            "409 Conflict: {}",
+            busy_wire().body.replace("conflict", "internal_failure")
+        ),
+    ] {
+        assert!(!chat_lock_rejected(&SdkError::Http(response)));
+    }
+}
+
+#[tokio::test]
+async fn chat_lock_waits_for_the_same_request_and_stops_on_an_unknown_outcome() {
+    for case in ["accepted", "busy", "unknown"] {
+        let last = match case {
+            "accepted" => admission_wire("accepted-once"),
+            "busy" => busy_wire(),
+            _ => Wire {
+                status: 502,
+                body: "private diagnostic".into(),
+                ..busy_wire()
+            },
+        };
+        let mut wires = vec![busy_wire(), busy_wire(), last];
+        for wire in &mut wires {
+            wire.check = Some(|raw| {
+                let body: Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["session_id"], "parent");
+                assert_eq!(body["prompt"], "fixture draft");
+                assert_eq!(body["model"], "fixture");
+            });
+        }
+        let (client, server) = fixture(wires);
+        let mut app = App::new();
+        let (_feed, tx) = feed::open::<Reply>(app.world_mut(), FeedConfig::queue(32));
+        let Command::Send(request) = send_command("parent") else {
+            unreachable!()
+        };
+        let delays: &[u64] = if case == "busy" { &[0, 0] } else { &[0, 0, 0] };
+        let result = start_chat_turn(&client, &request, &tx.into(), 33, delays).await;
+        app.update();
+        let events = observed(&app);
+        assert!(events.iter().all(|r| r.generation == 33));
+        assert!(matches!(events[0].update, Update::WaitingForChat));
+        match case {
+            "accepted" => {
+                assert_eq!(result.unwrap().turn_id, "accepted-once");
+                assert_eq!(events.len(), 1);
+            }
+            "busy" => {
+                assert!(result.is_none());
+                assert!(matches!(events[1].update, Update::ChatStillBusy));
+            }
+            _ => {
+                assert!(result.is_none());
+                assert!(matches!(&events[1].update, Update::Failure(s) if !s.contains("private")));
+            }
+        }
+        server.join().unwrap();
+    }
 }
 
 #[tokio::test]

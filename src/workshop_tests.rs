@@ -145,6 +145,7 @@ fn choose(app: &mut App, view: SurfaceId, source: u64) {
         SurfaceId::Artifacts => 8,
         SurfaceId::Terminal => 9,
         SurfaceId::Data => 10,
+        SurfaceId::Board => 11,
         SurfaceId::Workspace | SurfaceId::Bots | SurfaceId::Web | SurfaceId::Profile => {
             panic!("View does not have a global workshop binding")
         }

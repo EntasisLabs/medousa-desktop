@@ -551,6 +551,13 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     }
 }
 
+pub(super) fn receive_page(world: &mut World, session: &str, rows: Vec<WorkCardDetail>) {
+    let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+    if state.session == session && state.inflight {
+        merge_rows(state, session, rows);
+    }
+}
+
 pub(super) fn receive(
     world: &mut World,
     session: &str,
@@ -566,51 +573,54 @@ pub(super) fn receive(
         Err(error) => state.error = Some(error),
         Ok(rows) => {
             state.error = None;
-            state.board.invalidate();
-            if rows
-                .iter()
-                .any(|row| state.selected.as_deref() == Some(work_id(row)))
-            {
-                state.projection = None;
-            }
-            if !rows.is_empty() {
-                state.rows_revision += 1;
-            }
-            let owner = crate::routing::wire_owned(session);
-            for row in rows {
-                if row.kind != WorkCardKind::TurnWorker
-                    || row.session_id.as_deref() != Some(owner.as_str())
-                {
-                    continue;
-                }
-                if let Some(full) = &row.worker_transcript {
-                    if full.work_id != work_id(&row) || full.session_id != owner {
-                        continue;
-                    }
-                }
-                if let Some(old) = state
-                    .rows
-                    .iter_mut()
-                    .find(|old| work_id(old) == work_id(&row))
-                {
-                    // Preserve complete recorded text if a later rolling preview omits it.
-                    let mut row = row;
-                    if row.worker_transcript.is_none() {
-                        row.worker_transcript = old.worker_transcript.clone();
-                    }
-                    *old = row;
-                } else {
-                    state.rows.push(row);
-                }
-            }
-            state.rows.sort_by(|a, b| {
-                a.card
-                    .created_at_utc
-                    .cmp(&b.card.created_at_utc)
-                    .then(a.card.id.0.cmp(&b.card.id.0))
-            });
+            merge_rows(state, session, rows);
         }
     }
+}
+
+fn merge_rows(state: &mut State, session: &str, rows: Vec<WorkCardDetail>) {
+    state.board.invalidate();
+    if rows
+        .iter()
+        .any(|row| state.selected.as_deref() == Some(work_id(row)))
+    {
+        state.projection = None;
+    }
+    if !rows.is_empty() {
+        state.rows_revision += 1;
+    }
+    let owner = crate::routing::wire_owned(session);
+    for row in rows {
+        if row.kind != WorkCardKind::TurnWorker || row.session_id.as_deref() != Some(owner.as_str())
+        {
+            continue;
+        }
+        if let Some(full) = &row.worker_transcript {
+            if full.work_id != work_id(&row) || full.session_id != owner {
+                continue;
+            }
+        }
+        if let Some(old) = state
+            .rows
+            .iter_mut()
+            .find(|old| work_id(old) == work_id(&row))
+        {
+            // Preserve complete recorded text if a later rolling preview omits it.
+            let mut row = row;
+            if row.worker_transcript.is_none() {
+                row.worker_transcript = old.worker_transcript.clone();
+            }
+            *old = row;
+        } else {
+            state.rows.push(row);
+        }
+    }
+    state.rows.sort_by(|a, b| {
+        a.card
+            .created_at_utc
+            .cmp(&b.card.created_at_utc)
+            .then(a.card.id.0.cmp(&b.card.id.0))
+    });
 }
 
 pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {

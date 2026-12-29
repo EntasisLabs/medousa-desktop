@@ -715,3 +715,24 @@ fn failed_peer_message_keeps_failure_visible_and_ignores_another_execution() {
             .any(|(_, l)| l.text.starts_with("Message from") && l.text.contains("Failed"))
     );
 }
+
+#[test]
+fn page_merge_preserves_other_assignments_and_is_idempotent() {
+    let a = row();
+    let mut b = row();
+    b.proposal.proposal_id = "another".into();
+    let mut known = vec![a.clone()];
+    assert!(merge_page(&mut known, vec![b.clone()]));
+    assert!(!merge_page(&mut known, vec![b.clone()]));
+    assert_eq!(known, vec![b, a.clone()]);
+    let mut finished = a.clone();
+    finished.receipt = Some(ExternalPeerAssignmentReceipt {
+        receipt_id: "done".into(),
+        binding: finished.binding.clone().unwrap(),
+        outcome: PeerAssignmentOutcome::Completed,
+        result: "done".into(),
+    });
+    assert!(merge_page(&mut known, vec![finished.clone()]));
+    assert!(!merge_page(&mut known, vec![a]));
+    assert_eq!(known[1], finished);
+}

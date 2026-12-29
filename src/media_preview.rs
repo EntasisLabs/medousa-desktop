@@ -3,6 +3,7 @@
 use medousa_sdk::MedousaClient;
 use rndr_core::*;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -16,7 +17,7 @@ struct Pixels {
     rgba: Vec<u8>,
 }
 enum State {
-    Pending,
+    Pending { _timer: Option<TimerHandle> },
     Ready(Pixels),
     Failed(String),
 }
@@ -28,7 +29,7 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
-    commands: Vec<Key>,
+    commands: Vec<Request>,
     next: u64,
     clock: u64,
 }
@@ -41,11 +42,21 @@ struct Preview {
 struct Loading;
 impl Component for Loading {}
 impl Component for Preview {}
+#[derive(Clone)]
+pub struct Request {
+    pub(crate) key: Key,
+    id: u64,
+    deadline: Instant,
+}
+struct Expired(u64);
+impl Event for Expired {}
 pub struct PreviewUpdate {
-    key: Key,
+    request: Request,
     result: Result<Pixels, String>,
 }
 const MAX_CACHE: usize = 32;
+const MAX_DETAILS: usize = 2;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn mount(
     world: &mut World,
@@ -166,29 +177,57 @@ pub fn tick(world: &mut World) {
         world.insert_resource(Cache::default());
     }
     let mut cache = std::mem::take(world.resource_mut::<Cache>().unwrap());
-    let views = world
-        .query::<Preview>()
-        .iter()
-        .map(|(e, _)| *e)
-        .collect::<Vec<_>>();
-    for root in views {
-        let view = world.get::<Preview>(root).unwrap();
-        if view.rendered {
-            continue;
+    let offline = world
+        .resource::<crate::workshops::Workshops>()
+        .is_some_and(|s| s.auxiliaries.is_empty());
+    // The worker may disappear during a workshop reconnect. Wake even a
+    // parked window and release the slot if no result was delivered.
+    for expired in events::<Expired>(world) {
+        if let Some(entry) = cache.entries.values_mut().find(|e| e.id == expired.0)
+            && matches!(entry.state, State::Pending { .. })
+        {
+            entry.state = State::Failed("Image request timed out".into());
         }
+    }
+    let mut views = world
+        .query::<Preview>()
+        .into_iter()
+        .filter(|(_, view)| !view.rendered)
+        .map(|(e, view)| {
+            (
+                e,
+                !cache.entries.contains_key(&view.key),
+                !view.key.detailed,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Consume completed entries before evicting any, then admit the viewer
+    // before queued thumbnails when a slot becomes available.
+    views.sort_by_key(|&(_, missing, thumbnail)| (missing, thumbnail));
+    for (root, _, _) in views {
+        let view = world.get::<Preview>(root).unwrap();
         let key = view.key.clone();
         let compact = view.compact;
         cache.clock += 1;
         if !cache.entries.contains_key(&key) {
-            // Never evict an in-flight request. At most three decode at once.
-            if cache.entries.len() >= MAX_CACHE
-                || (key.detailed && cache.entries.keys().filter(|k| k.detailed).count() >= 2)
-            {
+            // Defer new thumbnails until reconnect. The open viewer can
+            // still display its live texture and offer an explicit retry.
+            if offline {
+                if key.detailed {
+                    show_failure(world, root, true, "Workshop disconnected");
+                }
+                continue;
+            }
+            // Only the detail quota requires a detail victim. A cache full
+            // of thumbnails must still admit the first full-size image.
+            let detail_full =
+                key.detailed && cache.entries.keys().filter(|k| k.detailed).count() >= MAX_DETAILS;
+            if cache.entries.len() >= MAX_CACHE || detail_full {
                 let victim = cache
                     .entries
                     .iter()
                     .filter(|(k, e)| {
-                        !matches!(e.state, State::Pending) && (!key.detailed || k.detailed)
+                        !matches!(e.state, State::Pending { .. }) && (!detail_full || k.detailed)
                     })
                     .min_by_key(|(_, e)| e.used)
                     .map(|(k, _)| k.clone());
@@ -199,20 +238,26 @@ pub fn tick(world: &mut World) {
                 }
             }
             cache.next += 1;
+            let id = 0x6d65_0000_0000 + cache.next;
+            let timer = has_runtime(world).then(|| after(world, REQUEST_TIMEOUT, Expired(id)));
             cache.entries.insert(
                 key.clone(),
                 Entry {
-                    id: 0x6d65_0000_0000 + cache.next,
-                    state: State::Pending,
+                    id,
+                    state: State::Pending { _timer: timer },
                     used: cache.clock,
                 },
             );
-            cache.commands.push(key.clone());
+            cache.commands.push(Request {
+                key: key.clone(),
+                id,
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            });
         }
         let entry = cache.entries.get_mut(&key).unwrap();
         entry.used = cache.clock;
         match &entry.state {
-            State::Pending => {}
+            State::Pending { .. } => {}
             State::Ready(pixels) => {
                 for child in children_of(world, root) {
                     if world.has::<Loading>(child) {
@@ -265,21 +310,7 @@ pub fn tick(world: &mut World) {
                 }
                 world.get_mut::<Preview>(root).unwrap().rendered = true;
             }
-            State::Failed(error) => {
-                for child in children_of(world, root) {
-                    if world.has::<Loading>(child) {
-                        despawn(world, child);
-                    }
-                }
-                rndr_ui::text(
-                    world,
-                    root,
-                    &format!("Preview unavailable · {error}"),
-                    rndr_ui::Typography::Secondary,
-                )
-                .expect("preview fallback");
-                world.get_mut::<Preview>(root).unwrap().rendered = true;
-            }
+            State::Failed(error) => show_failure(world, root, key.detailed, error),
         }
     }
     // Responsive aspect-fit, without depending on timeline revisions.
@@ -344,7 +375,7 @@ pub fn tick(world: &mut World) {
 }
 
 // The viewer owns a modal root, never the transcript subtree. Its request uses
-// the same session-authorized endpoint but a separate, bounded detail cache.
+// the same session-authorized endpoint with a separate detail quota.
 #[derive(Clone)]
 struct OpenImage {
     key: Key,
@@ -449,6 +480,53 @@ fn step_image(world: &mut World, forward: bool) {
     source.key.media = v.images[i].0.clone();
     show_image(world, v.focus, source, v.images.clone(), i);
 }
+fn show_failure(world: &mut World, root: Entity, detailed: bool, error: &str) {
+    for child in children_of(world, root) {
+        if world.has::<Loading>(child) && !world.has::<ImageView>(child) {
+            despawn(world, child);
+        }
+    }
+    if detailed {
+        let Some(viewer) = world.resource::<Option<Viewer>>().and_then(Option::as_ref) else {
+            return;
+        };
+        let sheet = viewer.sheet;
+        viewer_button(
+            world,
+            sheet,
+            0x494d08,
+            &format!("{error} · Retry"),
+            retry_image,
+        );
+    } else {
+        rndr_ui::text(
+            world,
+            root,
+            &format!("Preview unavailable · {error}"),
+            rndr_ui::Typography::Secondary,
+        )
+        .expect("preview fallback");
+    }
+    world.get_mut::<Preview>(root).unwrap().rendered = true;
+}
+fn retry_image(world: &mut World, _: Entity) {
+    let Some(v) = world.resource::<Option<Viewer>>().and_then(Option::as_ref) else {
+        return;
+    };
+    let (focus, source, images, index) = (v.focus, v.source.clone(), v.images.clone(), v.index);
+    let mut key = source.key.clone();
+    key.detailed = true;
+    let cache = world.resource_mut::<Cache>().unwrap();
+    if cache
+        .entries
+        .get(&key)
+        .is_some_and(|entry| matches!(entry.state, State::Failed(_)))
+    {
+        cache.entries.remove(&key);
+    }
+    show_image(world, focus, source, images, index);
+}
+
 fn lightbox_action(
     world: &mut World,
     parent: Entity,
@@ -702,6 +780,29 @@ fn show_image(
     );
     world.insert(preview, Align::center());
     world.get_mut::<Preview>(preview).unwrap().key.detailed = true;
+    // Reuse the live thumbnail texture even after its decoded pixels have
+    // left the cache. The original focus may point at a different gallery item.
+    let thumbnail = world
+        .query::<OpenImage>()
+        .into_iter()
+        .find_map(|(e, open)| {
+            if open.key != source.key {
+                return None;
+            }
+            Some((
+                world.get::<ImageView>(e)?.image,
+                *world.get::<AspectRatio>(e)?,
+            ))
+        });
+    if let Some((texture, ratio)) = thumbnail {
+        for child in children_of(world, preview) {
+            if world.has::<Loading>(child) {
+                despawn(world, child);
+            }
+        }
+        let placeholder = world.spawn((Layout::column(), ImageView::new(texture), ratio, Loading));
+        set_parent(world, placeholder, preview);
+    }
     world.insert_resource(Some(Viewer {
         images,
         index,
@@ -780,7 +881,7 @@ fn sync_viewer(world: &mut World) {
     layout.height = Size::Px((viewport.height - 32.).max(1.));
 }
 
-pub fn drain_commands(world: &mut World) -> Vec<Key> {
+pub fn drain_commands(world: &mut World) -> Vec<Request> {
     world
         .resource_mut::<Cache>()
         .map(|c| std::mem::take(&mut c.commands))
@@ -789,7 +890,9 @@ pub fn drain_commands(world: &mut World) -> Vec<Key> {
 pub fn apply(world: &mut World, update: PreviewUpdate) {
     if let Some(entry) = world
         .resource_mut::<Cache>()
-        .and_then(|c| c.entries.get_mut(&update.key))
+        .and_then(|c| c.entries.get_mut(&update.request.key))
+        && entry.id == update.request.id
+        && matches!(entry.state, State::Pending { .. })
     {
         entry.state = match update.result {
             Ok(pixels) => State::Ready(pixels),
@@ -805,15 +908,23 @@ fn path(key: &Key) -> String {
         &[("session_id", crate::routing::wire_owned(&key.session))],
     )
 }
-pub async fn execute(client: &MedousaClient, key: Key) -> PreviewUpdate {
+pub async fn execute(client: &MedousaClient, request: Request) -> PreviewUpdate {
     let started = std::time::Instant::now();
-    let detailed = key.detailed;
+    let detailed = request.key.detailed;
     let result = async {
-        let bytes = client
-            .transport()
-            .get_bytes(client.base_url(), &path(&key), 25 * 1024 * 1024)
-            .await
-            .map_err(|_| "Could not load image".to_string())?;
+        // The time spent waiting for a decode permit counts toward the deadline.
+        if started >= request.deadline {
+            return Err("Image request timed out".to_string());
+        }
+        let bytes = tokio::time::timeout_at(
+            request.deadline.into(),
+            client
+                .transport()
+                .get_bytes(client.base_url(), &path(&request.key), 25 * 1024 * 1024),
+        )
+        .await
+        .map_err(|_| "Image request timed out".to_string())?
+        .map_err(|_| "Could not load image".to_string())?;
         tokio::task::spawn_blocking(move || decode_at(&bytes, detailed))
             .await
             .map_err(|_| "Image decoder unavailable".to_string())?
@@ -826,7 +937,7 @@ pub async fn execute(client: &MedousaClient, key: Key) -> PreviewUpdate {
             result.is_ok()
         );
     }
-    PreviewUpdate { key, result }
+    PreviewUpdate { request, result }
 }
 #[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Pixels, String> {
@@ -862,20 +973,26 @@ fn decode_at(bytes: &[u8], detailed: bool) -> Result<Pixels, String> {
 pub fn resolve_fixture(world: &mut World, bytes: &[u8]) -> usize {
     tick(world);
     let _ = drain_commands(world);
-    let keys: Vec<_> = world
+    // Integrated fixtures can already have drained the commands during app.update().
+    let requests: Vec<_> = world
         .resource::<Cache>()
         .unwrap()
         .entries
-        .keys()
-        .cloned()
+        .iter()
+        .filter(|(_, entry)| matches!(entry.state, State::Pending { .. }))
+        .map(|(key, entry)| Request {
+            key: key.clone(),
+            id: entry.id,
+            deadline: Instant::now(),
+        })
         .collect();
-    let count = keys.len();
-    for key in keys {
+    let count = requests.len();
+    for request in requests {
         apply(
             world,
             PreviewUpdate {
-                result: decode_at(bytes, key.detailed),
-                key,
+                result: decode_at(bytes, request.key.detailed),
+                request,
             },
         );
     }

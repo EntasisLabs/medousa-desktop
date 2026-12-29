@@ -31,6 +31,7 @@ mod notifications;
 mod onboarding;
 mod peer_management;
 mod peers;
+mod message_board;
 mod profile;
 mod provider_timeline;
 mod reviews;

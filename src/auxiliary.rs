@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 pub enum Command {
     Bot(crate::bot_backend::Request),
     Navigation(crate::nav_layout::Command),
-    Preview(media_preview::Key),
+    Preview(media_preview::Request),
     Artifact(crate::artifact_preview::Request),
     Library(crate::artifacts::Command),
     Context(context::ContextCommand),
@@ -26,6 +26,7 @@ pub enum Command {
     Data(crate::data::Command),
     Create(crate::create::Command),
     Settings(crate::settings::Command),
+    Board(crate::message_board::Command),
     Peers(crate::peers::Command),
     PeerManagement(crate::peer_management::Command),
     Workshop(crate::ui::workshop_status::Command),
@@ -52,6 +53,7 @@ enum Update {
     Data(crate::data::Update),
     Create(crate::create::Update),
     Settings(crate::settings::Update),
+    Board(crate::message_board::Update),
     Peers(crate::peers::Update),
     PeerManagement(crate::peer_management::Update),
     Workshop(crate::ui::workshop_status::Update),
@@ -142,6 +144,7 @@ impl Auxiliary {
                     Command::Artifact(c)=> { let _permit=previews.acquire_owned().await.expect("preview semaphore"); Ok(Update::Artifact(crate::artifact_preview::execute(&client,c).await)) },
                     Command::Preview(c)=> { let _permit=previews.acquire_owned().await.expect("preview semaphore"); Ok(Update::Preview(media_preview::execute(&client,c).await)) },
                     Command::PeerManagement(c)=>Ok(Update::PeerManagement(crate::peer_management::execute(&client,c).await)),
+                    Command::Board(c)=>Ok(Update::Board(crate::message_board::execute(&client,c).await)),
                     Command::Peers(c)=>Ok(Update::Peers(crate::peers::execute(&client,c).await)),
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
                     Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
@@ -231,6 +234,7 @@ pub fn tick(world: &mut World) {
             Update::Bot(u) => crate::bots::apply(world, u),
             Update::Navigation(u) => crate::bots::apply_nav(world, u),
             Update::PeerManagement(u) => crate::peer_management::apply(world, u),
+            Update::Board(u) => crate::message_board::apply(world, u),
             Update::Peers(u) => crate::peers::apply(world, u),
             Update::Workshop(u) => crate::ui::workshop_status::apply(world, u),
             Update::ChatContext(u) => crate::ui::chat_context::apply(world, u),
@@ -402,13 +406,13 @@ pub fn dispatch(world: &mut World) {
     }
     // Preview lifetime is a UI concern, including when every source is offline.
     crate::artifact_preview::tick(world);
+    media_preview::tick(world);
     if world
         .resource::<crate::workshops::Workshops>()
         .is_some_and(|s| s.auxiliaries.is_empty())
     {
         return;
     }
-    media_preview::tick(world);
     let commands = (if available(world, crate::surfaces::SurfaceId::Calendar) {
         crate::calendar::take_commands(world)
     } else {
@@ -433,6 +437,15 @@ pub fn dispatch(world: &mut World) {
         })
         .into_iter()
         .map(Command::Peers),
+    )
+    .chain(
+        (if available(world, crate::surfaces::SurfaceId::Board) {
+            crate::message_board::take_commands(world)
+        } else {
+            vec![]
+        })
+        .into_iter()
+        .map(Command::Board),
     )
     .chain(
         (if available(world, crate::surfaces::SurfaceId::Settings) {
@@ -569,6 +582,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             Command::Calendar(_) => Some(V::Calendar),
             Command::Data(_) => Some(V::Data),
             Command::Settings(_) | Command::Workshop(_) | Command::Profile(_) => Some(V::Settings),
+            Command::Board(_) => Some(V::Board),
             Command::Peers(_) | Command::PeerManagement(_) => Some(V::Peers),
             _ => None,
         };
@@ -579,7 +593,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             (binding.authority.clone(), Some(Stamp { view, binding }))
         } else {
             let session = match &command {
-                Command::Preview(c) => &c.session,
+                Command::Preview(c) => &c.key.session,
                 Command::Artifact(c) => &c.session,
                 Command::Attachment(c) => &c.session,
                 Command::Context(c) => &c.session,

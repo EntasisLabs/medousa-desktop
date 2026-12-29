@@ -215,6 +215,27 @@ fn replay_live_result_and_rehydrate_keep_single_worker_and_stable_placement() {
     );
 }
 #[test]
+fn worker_page_survives_an_unrelated_card_error() {
+    let mut app = fixture();
+    let world = app.world_mut();
+    world
+        .resource_mut::<Model>()
+        .unwrap()
+        .collaboration
+        .inflight = true;
+    receive_page(world, "another", vec![row("foreign", None)]);
+    receive_page(world, "parent", vec![row("worker-2", None)]);
+    assert!(world.resource::<Model>().unwrap().collaboration.inflight);
+    receive(world, "parent", Err("one unavailable".into()));
+    let state = &world.resource::<Model>().unwrap().collaboration;
+    assert!(!state.inflight);
+    assert!(state.error.is_some());
+    assert_eq!(state.rows.len(), 2);
+    assert!(state.rows.iter().any(|item| work_id(item) == "worker-2"));
+    assert!(state.rows.iter().any(|item| work_id(item) == "worker-1"));
+}
+
+#[test]
 fn background_reply_is_routed_to_retained_parent_and_not_another_chat() {
     let mut app = fixture();
     let marker = target(&app, "worker-1");
