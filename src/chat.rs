@@ -2,12 +2,50 @@
 use medousa_app_core::{
     BeginTurnRequest, ChatCommand, ChatCore, ChatSnapshot, ChatUpdate, TurnFact,
 };
-use medousa_types::{InteractiveTurnRequest, TurnStreamEnvelopeV3};
+use medousa_types::{
+    InteractiveTurnRequest, SessionRef, TurnStreamEnvelopeV3, coordination::PeerAssignmentOutcome,
+};
+
+#[derive(Debug)]
+pub(crate) enum AgentReceipt {
+    Worker(String),
+    Peer {
+        assignment: String,
+        worker: SessionRef,
+        outcome: PeerAssignmentOutcome,
+    },
+}
+
+fn agent_receipt(turn: &serde_json::Value) -> Option<(String, AgentReceipt)> {
+    if turn["answer_state"] != "worker_synthesis" || turn["role"] != "assistant" {
+        return None;
+    }
+    let envelope: serde_json::Value = serde_json::from_str(turn["content"].as_str()?).ok()?;
+    let id = envelope["request_id"].as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let receipt = if envelope["result"].is_string() && envelope["worker"].is_object() {
+        AgentReceipt::Peer {
+            assignment: id.to_owned(),
+            worker: serde_json::from_value(envelope["worker"].clone()).ok()?,
+            outcome: serde_json::from_value(envelope["outcome"].clone()).ok()?,
+        }
+    } else if envelope["status"] == "completed" && envelope["text"].is_string() {
+        AgentReceipt::Worker(id.to_owned())
+    } else {
+        return None;
+    };
+    Some((turn["entry_id"].as_str()?.to_owned(), receipt))
+}
 
 #[derive(Debug, Default)]
 pub struct Chat {
     core: ChatCore,
     snapshot: Option<ChatSnapshot>,
+    // History projection unwraps the result text. Keep its routing identity
+    // separately so equal replies from different workers stay distinguishable.
+    receipts: std::collections::HashMap<String, AgentReceipt>,
     // Host connection notices only; execution state lives in the snapshot.
     pub status: String,
     pub uncertain: bool,
@@ -24,6 +62,9 @@ impl Chat {
     }
     pub fn snapshot(&self) -> Option<&ChatSnapshot> {
         self.snapshot.as_ref()
+    }
+    pub(crate) fn receipt(&self, entry: &str) -> Option<&AgentReceipt> {
+        self.receipts.get(entry)
     }
     pub fn busy(&self) -> bool {
         self.snapshot
@@ -49,6 +90,9 @@ impl Chat {
         turns: Vec<serde_json::Value>,
         active: Option<TurnFact>,
     ) -> Result<(), String> {
+        let same_chat = self
+            .snapshot()
+            .is_some_and(|s| s.session_id == session && s.authority_id == authority);
         self.dispatch(ChatCommand::OpenSession {
             session_id: session.clone(),
             authority_id: authority.clone(),
@@ -66,6 +110,7 @@ impl Chat {
                 })?;
             }
         }
+        let receipts: Vec<_> = turns.iter().filter_map(agent_receipt).collect();
         self.dispatch(ChatCommand::ApplyHistory {
             session_id: session.clone(),
             authority_id: authority,
@@ -76,6 +121,11 @@ impl Chat {
             local_items: None,
             expected_revision: None,
         })?;
+        // ApplyHistory merges partial reads with existing items in this chat.
+        if !same_chat {
+            self.receipts.clear();
+        }
+        self.receipts.extend(receipts);
         // A successful daemon read owns active-ticket presence. Never infer it
         // from prose or clear a connection failure by pretending a turn finished.
         let open = self.snapshot.as_ref().unwrap().turns.clone();

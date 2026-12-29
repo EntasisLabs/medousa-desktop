@@ -4,11 +4,11 @@ fn fixture() -> (World, Entity) {
     let parent = world.spawn((Layout::column(),));
     (world, parent)
 }
-fn ready(world: &mut World, key: Key) {
+fn ready(world: &mut World, request: Request) {
     apply(
         world,
         PreviewUpdate {
-            key,
+            request,
             result: Ok(Pixels {
                 width: 20,
                 height: 10,
@@ -57,7 +57,7 @@ fn error_is_readable_not_a_blank_image_or_repeated_request() {
     apply(
         &mut world,
         PreviewUpdate {
-            key,
+            request: key,
             result: Err("Could not load image".into()),
         },
     );
@@ -222,9 +222,9 @@ fn expanding_uses_scoped_detail_request_and_escape_restores_focus() {
     tick(&mut world);
     let keys = drain_commands(&mut world);
     assert_eq!(keys.len(), 1);
-    assert!(keys[0].detailed);
-    assert_eq!(keys[0].session, "s");
-    assert_eq!(path(&keys[0]), "/v1/media/m?session_id=s");
+    assert!(keys[0].key.detailed);
+    assert_eq!(keys[0].key.session, "s");
+    assert_eq!(path(&keys[0].key), "/v1/media/m?session_id=s");
     let viewer = world
         .resource::<Option<Viewer>>()
         .unwrap()
@@ -245,6 +245,115 @@ fn expanding_uses_scoped_detail_request_and_escape_restores_focus() {
     despawn(&mut world, root);
     tick(&mut world);
     assert!(world.resource::<Option<Viewer>>().unwrap().is_none());
+}
+
+#[test]
+fn full_thumbnail_cache_admits_detail_and_keeps_the_clicked_texture_until_ready() {
+    let (mut world, parent) = fixture();
+    world.insert_resource(ActionIntents::default());
+    world.insert_resource(Viewport::new(900., 650.));
+    let root = mount(&mut world, parent, "s", "first", "first.png", false);
+    // Keep the first thumbnail mounted even when its CPU cache entry is gone.
+    for n in 0..=MAX_CACHE {
+        if n > 0 {
+            mount(&mut world, parent, "s", &n.to_string(), "more.png", false);
+        }
+        tick(&mut world);
+        let request = drain_commands(&mut world).remove(0);
+        ready(&mut world, request);
+        tick(&mut world);
+    }
+    let image = children_of(&world, root)
+        .into_iter()
+        .find(|e| world.has::<OpenImage>(*e))
+        .unwrap();
+    let texture = world.get::<ImageView>(image).unwrap().image;
+    let cache = world.resource::<Cache>().unwrap();
+    assert_eq!(cache.entries.len(), MAX_CACHE);
+    assert!(
+        cache
+            .entries
+            .keys()
+            .all(|k| !k.detailed && k.media != "first")
+    );
+    open_image(&mut world, image);
+    tick(&mut world);
+    let mut requests = drain_commands(&mut world);
+    assert_eq!(requests.len(), 1);
+    let request = requests.pop().unwrap();
+    assert!(request.key.detailed);
+    assert_eq!(request.key.media, "first");
+    assert_eq!(world.resource::<Cache>().unwrap().entries.len(), MAX_CACHE);
+    let preview = world
+        .query::<Preview>()
+        .into_iter()
+        .find(|(_, v)| v.key.detailed)
+        .unwrap()
+        .0;
+    let displayed = |w: &World| {
+        children_of(w, preview)
+            .into_iter()
+            .filter_map(|e| w.get::<ImageView>(e).map(|v| v.image))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(displayed(&world), vec![texture]);
+    let detail = request.id;
+    ready(&mut world, request);
+    tick(&mut world);
+    assert_eq!(displayed(&world), vec![detail]);
+    assert!(drain_commands(&mut world).is_empty());
+}
+
+#[test]
+fn timeout_allows_retry_and_a_late_reply_cannot_replace_it() {
+    let mut sim = Sim::new();
+    let world = sim.world();
+    world.insert_resource(ActionIntents::default());
+    world.insert_resource(Viewport::new(900., 650.));
+    let parent = world.spawn((Layout::column(),));
+    mount(world, parent, "s", "m", "mock.png", false);
+    tick(world);
+    let thumb = drain_commands(world).remove(0);
+    ready(world, thumb);
+    tick(world);
+    let image = world.entities_with::<OpenImage>()[0];
+    open_image(world, image);
+    tick(world);
+    let original = drain_commands(world).remove(0);
+    sim.advance(REQUEST_TIMEOUT);
+    sim.update();
+    let world = sim.world();
+    tick(world);
+    let retry = world
+        .query::<Semantics>()
+        .into_iter()
+        .find(|(e, s)| {
+            world.has::<Button>(*e) && s.name.as_deref() == Some("Image request timed out · Retry")
+        })
+        .unwrap()
+        .0;
+    assert_eq!(world.entities_with::<ImageView>().len(), 2);
+    assert!(drain_commands(world).is_empty());
+    assert_eq!(try_activate(world, retry), ActivationResult::Accepted);
+    tick(world);
+    let replacement = drain_commands(world).remove(0);
+    assert_ne!(original.id, replacement.id);
+    assert_eq!(original.key, replacement.key);
+    ready(world, original);
+    tick(world);
+    assert!(matches!(
+        world.resource::<Cache>().unwrap().entries[&replacement.key].state,
+        State::Pending { .. }
+    ));
+    let id = replacement.id;
+    ready(world, replacement);
+    tick(world);
+    assert!(
+        world
+            .query::<ImageView>()
+            .iter()
+            .any(|(_, view)| view.image == id)
+    );
 }
 
 #[test]

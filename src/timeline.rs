@@ -1,16 +1,16 @@
 //! Retained native timeline. App-core owns chronology and visibility; this module
 //! owns only projection, viewport mounting, and presentation-only clipboard actions.
-use crate::native_style as visual;
+use crate::{native_style as visual, ui::collaboration};
 use medousa_app_core::contract::{ChatSegment, ToolRunState};
 use medousa_app_core::{ChatItem, ChatItemRole, ChatSnapshot, present_chat_items};
 use rndr_core::*;
 use std::collections::{HashMap, HashSet};
 #[path = "chat_code_blocks.rs"]
 pub(super) mod code_blocks;
-#[path = "chat_table_copy.rs"]
-pub(super) mod table_copy;
 #[path = "timeline_menus.rs"]
 mod menus;
+#[path = "chat_table_copy.rs"]
+pub(super) mod table_copy;
 #[path = "tool_activity.rs"]
 mod tool_activity;
 pub use tool_activity::ToolDock;
@@ -69,6 +69,7 @@ struct Row {
     entity: Entity,
     height: f32,
     mounted: bool,
+    completion: Option<collaboration::Completion>,
     parts: Vec<MountedPart>,
     copy: String,
     user: bool,
@@ -82,6 +83,8 @@ struct Timeline {
     session: String,
     revision: Option<medousa_app_core::ChatRevision>,
     rows: Vec<Row>,
+    worker_revision: Option<u64>,
+    completed_work: HashSet<String>,
     following: bool,
     layout_offset: f32,
     samples: u8,
@@ -383,6 +386,8 @@ pub fn setup(world: &mut World, parent: Entity) -> Entity {
             session: String::new(),
             revision: None,
             rows: vec![],
+            worker_revision: None,
+            completed_work: HashSet::new(),
             following: true,
             layout_offset: 0.,
             samples: 0,
@@ -532,6 +537,34 @@ fn record_offset(world: &mut World, root: Entity) -> bool {
 /// Call each Update after input. Canonical IDs retain rows through insertion and
 /// reconciliation. Only nearby rows mount Markdown, bounding history parse cost.
 pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
+    sync_inner(world, root, snapshot, None);
+}
+
+pub fn sync_main(world: &mut World, root: Entity, chat: &crate::chat::Chat) {
+    sync_inner(world, root, chat.snapshot(), Some(chat));
+}
+
+pub fn completion_target<'a>(world: &'a World, root: Entity, item: &str) -> Option<&'a str> {
+    let row = world
+        .get::<Timeline>(root)?
+        .rows
+        .iter()
+        .find(|row| row.id == item)?;
+    Some(&row.completion.as_ref()?.work)
+}
+
+pub fn has_completion(world: &World, root: Entity, work: &str) -> bool {
+    world
+        .get::<Timeline>(root)
+        .is_some_and(|state| state.completed_work.contains(work))
+}
+
+fn sync_inner(
+    world: &mut World,
+    root: Entity,
+    snapshot: Option<&ChatSnapshot>,
+    chat: Option<&crate::chat::Chat>,
+) {
     tool_activity::sync_scoped(world, root, snapshot);
     pin_horizontal(world, root);
     let Some(mut state) = world.remove::<Timeline>(root) else {
@@ -549,13 +582,17 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     ];
     // Retain a settled viewport. Rebuilding Children and walking every tool on
     // every idle frame invalidates layout and keeps large conversations hot.
-    if state.revision == snapshot.map(|s| s.revision)
+    let worker_revision = chat.map(|_| collaboration::rows_revision(world));
+    let workers_changed = state.worker_revision != worker_revision;
+    if !workers_changed
+        && state.revision == snapshot.map(|s| s.revision)
         && state.session == snapshot.map(|s| s.session_id.as_str()).unwrap_or("")
         && state.last_view == Some(view)
     {
         world.insert(root, state);
         return;
     }
+    state.worker_revision = worker_revision;
     state.last_view = Some(view);
     // Center in the whole pane, including the native navigation/scroll rail.
     // A detail panel's scrollbar takes a substantial share of its narrow lane.
@@ -600,7 +637,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         let bottom = (scroll.content[1] - rect.h).max(0.);
         state.following = scroll.offset[1] <= -bottom + 1.5;
     }
-    let items = snapshot
+    let mut items = snapshot
         .map(|s| present_chat_items(&s.items, &[]))
         .unwrap_or_default();
     let changed = switched || snapshot.map(|s| s.revision) != state.revision;
@@ -615,8 +652,27 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         }
     }
     let mut old: HashMap<_, _> = state.rows.drain(..).map(|r| (r.id.clone(), r)).collect();
-    for item in &items {
-        let row = old.remove(&item.id).unwrap_or_else(|| {
+    if changed || workers_changed {
+        state.completed_work.clear();
+    }
+    items.retain(|item| {
+        // A live receipt and its durable entry may have different item IDs.
+        // Keep the first position and reuse that decision on viewport changes.
+        if !changed && !workers_changed {
+            let Some(row) = old.remove(&item.id) else {
+                return false;
+            };
+            state.rows.push(row);
+            return true;
+        }
+        let completion = chat.and_then(|chat| collaboration::completion(world, chat, item));
+        if completion
+            .as_ref()
+            .is_some_and(|c| !state.completed_work.insert(c.work.clone()))
+        {
+            return false;
+        }
+        let mut row = old.remove(&item.id).unwrap_or_else(|| {
             let entity = world.spawn((Layout {
                 width: Size::Fill,
                 height: Size::Px(160.),
@@ -630,6 +686,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
                 entity,
                 height: 160.,
                 mounted: false,
+                completion: None,
                 parts: vec![],
                 copy: String::new(),
                 user: item.role == ChatItemRole::User && !item.content.trim().is_empty(),
@@ -637,8 +694,14 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
                 body: None,
             }
         });
+        // Keep the same focus target when the saved reply gains a thread.
+        if row.completion.is_some() != completion.is_some() {
+            unmount(world, &mut row);
+        }
+        row.completion = completion;
         state.rows.push(row);
-    }
+        true
+    });
     for row in old.into_values() {
         despawn(world, row.entity);
     }
@@ -692,22 +755,19 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         let visible = y + row.height >= top - overscan && y <= top + rect.h + overscan;
         y += row.height + GAP;
         if !visible {
-            if row.mounted {
-                for child in children_of(world, row.entity) {
-                    despawn(world, child);
-                }
-                row.parts.clear();
-                row.mounted = false;
-                row.body = None;
-                row.copy.clear();
-                world.get_mut::<Layout>(row.entity).unwrap().height = Size::Px(row.height);
-            }
+            unmount(world, row);
             continue;
         }
         let fresh = !row.mounted;
         if fresh {
             row.mounted = true;
             world.get_mut::<Layout>(row.entity).unwrap().height = Size::Hug;
+        }
+        if let Some(notice) = &row.completion {
+            world.get_mut::<Layout>(row.entity).unwrap().width = Size::Px(visible_lane);
+            world.insert(row.entity, AlignSelf(Items::Start));
+            collaboration::mount_completion(world, row.entity, notice, visible_lane);
+            continue;
         }
         let user = item.role == ChatItemRole::User;
         let body = ensure_body(world, row);
@@ -767,6 +827,21 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     state.revision = snapshot.map(|s| s.revision);
     world.insert(root, state);
     sync_navigation(world, root);
+}
+
+fn unmount(world: &mut World, row: &mut Row) {
+    if !row.mounted {
+        return;
+    }
+    for child in children_of(world, row.entity) {
+        despawn(world, child);
+    }
+    row.parts.clear();
+    row.mounted = false;
+    row.body = None;
+    row.copy.clear();
+    row.entry = None;
+    world.get_mut::<Layout>(row.entity).unwrap().height = Size::Px(row.height);
 }
 
 fn sync_row(
@@ -954,6 +1029,13 @@ fn sync_row(
         body,
         item.role != ChatItemRole::User,
         &mut ordered,
+    );
+    // Collaboration reconciles its keyed launch links after the message.
+    // Keep them attached so it can retire a link when the result arrives.
+    ordered.extend(
+        children_of(world, row.entity)
+            .into_iter()
+            .filter(|&e| world.has::<collaboration::MarkerStamp>(e)),
     );
     world.get_mut::<Children>(row.entity).unwrap().list = ordered;
 }

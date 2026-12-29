@@ -81,11 +81,12 @@ fn profile(value: Option<&str>) -> &str {
         .filter(|s| !s.is_empty())
         .unwrap_or(medousa_types::environment_default::DEFAULT_PROFILE_ID)
 }
-const NATIVE_ONLY: [(&str, &str, &str); 4] = [
+const NATIVE_ONLY: [(&str, &str, &str); 5] = [
     ("create", "Create", "pen-tool"),
     ("reviews", "Reviews", "reviews"),
     ("terminal", "Terminal", "terminal"),
     ("data", "Data", "database"),
+    ("board", "Message board", "hash"),
 ];
 fn native_only(id: &str) -> bool {
     NATIVE_ONLY.iter().any(|(key, _, _)| *key == id)
@@ -161,7 +162,11 @@ impl Snapshot {
         let hidden = ids(&self.spec["nav"]["nativeHidden"]);
         for (id, _, _) in NATIVE_ONLY {
             if !has_surface(&self.spec, id) && !hidden.iter().any(|s| s == id) {
-                let at = order.iter().position(|s| safety(s)).unwrap_or(order.len());
+                let at = (id == "board")
+                    .then(|| order.iter().position(|s| s == "chat").map(|i| i + 1))
+                    .flatten()
+                    .or_else(|| order.iter().position(|s| safety(s)))
+                    .unwrap_or(order.len());
                 order.insert(at, id.into());
             }
         }
@@ -250,6 +255,10 @@ pub fn mutate(spec: &mut Value, operation: &Operation) -> Result<bool, String> {
             surface_id,
             before_surface_id,
         } if (native_only(surface_id) && !has_surface(spec, surface_id))
+            // The board follows Chat by default. Moving Chat past it needs
+            // an explicit native order even when the next anchor is shared.
+            || (surface_id == "chat" && !has_surface(spec,"board")
+                && !ids(&spec["nav"]["nativeHidden"]).iter().any(|id|id=="board"))
             || before_surface_id
                 .as_deref()
                 .is_some_and(|id| native_only(id) && !has_surface(spec, id))
@@ -568,18 +577,34 @@ mod tests {
     fn onboarding_shows_only_the_chosen_destinations_around_home_and_safety() {
         let mut v = spec();
         v["nav"] = json!({"botPins":["b"],"nativeOrder":["terminal","notes"]});
-        let chosen = ["notes", "absent", "terminal", "notes"].map(String::from).to_vec();
-        assert!(mutate(&mut v, &Operation::Onboard { surfaces: chosen.clone() }).unwrap());
+        let chosen = ["notes", "absent", "terminal", "notes"]
+            .map(String::from)
+            .to_vec();
+        assert!(
+            mutate(
+                &mut v,
+                &Operation::Onboard {
+                    surfaces: chosen.clone()
+                }
+            )
+            .unwrap()
+        );
         assert_eq!(
             v["layoutPresets"][1]["surfaces"],
             json!(["home", "notes", "settings", "runtime"])
         );
         // Native-only destinations follow the choice too; other nav stays.
-        assert_eq!(v["nav"]["nativeHidden"], json!(["create", "reviews", "data"]));
+        assert_eq!(
+            v["nav"]["nativeHidden"],
+            json!(["create", "reviews", "data", "board"])
+        );
         assert_eq!(v["nav"]["botPins"], json!(["b"]));
         assert!(v["nav"].get("nativeOrder").is_none());
         assert_eq!(v["layoutPresets"][1]["unknown"], 2);
-        let snapshot = Snapshot { spec: v.clone(), revision: 0 };
+        let snapshot = Snapshot {
+            spec: v.clone(),
+            revision: 0,
+        };
         assert_eq!(
             snapshot.visible_ids(),
             ["home", "notes", "terminal", "settings", "runtime"]
@@ -635,7 +660,7 @@ mod tests {
         assert_eq!(
             snap.visible_ids(),
             vec![
-                "notes", "create", "reviews", "terminal", "data", "settings", "runtime"
+                "notes", "create", "reviews", "terminal", "data", "board", "settings", "runtime"
             ]
         );
         assert_eq!(
@@ -649,6 +674,7 @@ mod tests {
                 ("reviews", true),
                 ("terminal", true),
                 ("data", true),
+                ("board", true),
                 ("settings", true),
                 ("runtime", true),
                 ("home", false),
@@ -667,7 +693,7 @@ mod tests {
             }
             .visible_ids()
             .len(),
-            9
+            10
         );
         assert!(mutate(&mut v, &show("chat", false)).is_err());
     }
@@ -676,7 +702,7 @@ mod tests {
         let mut v = spec();
         let surfaces = v["surfaces"].clone();
         let presets = v["layoutPresets"].clone();
-        for id in ["create", "reviews", "terminal", "data"] {
+        for id in ["create", "reviews", "terminal", "data", "board"] {
             assert!(
                 Snapshot {
                     spec: v.clone(),
@@ -722,7 +748,8 @@ mod tests {
             }
             .visible_ids(),
             vec![
-                "home", "terminal", "chat", "create", "reviews", "data", "settings", "runtime"
+                "home", "terminal", "chat", "board", "create", "reviews", "data", "settings",
+                "runtime"
             ]
         );
         assert_eq!(
@@ -744,8 +771,8 @@ mod tests {
             }
             .visible_ids(),
             vec![
-                "home", "notes", "terminal", "chat", "create", "reviews", "data", "settings",
-                "runtime"
+                "home", "notes", "terminal", "chat", "board", "create", "reviews", "data",
+                "settings", "runtime"
             ]
         );
         assert_eq!(

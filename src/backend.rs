@@ -90,6 +90,14 @@ pub enum Update {
         session: String,
         result: Result<Vec<medousa_types::WorkCardDetail>, String>,
     },
+    CollaborationPage {
+        session: String,
+        rows: Vec<medousa_types::WorkCardDetail>,
+    },
+    PeerPage {
+        session: String,
+        rows: Vec<medousa_types::coordination::PeerProposalReviewRecord>,
+    },
     PeerCollaboration {
         session: String,
         result: Result<crate::ui::collaboration::peers::Reading, String>,
@@ -105,6 +113,9 @@ pub enum Update {
         nonce: u64,
         result: Result<(), String>,
     },
+    WaitingForChat,
+    StreamQuiet(String),
+    ChatStillBusy,
     Admitted(String, String),
     Stream(TurnStreamEnvelopeV3),
     Defaults(Box<medousa_types::TuiDefaults>),
@@ -205,6 +216,8 @@ impl Sink {
                 qualify(session);
             }
             Update::Collaboration { session, .. }
+            | Update::CollaborationPage { session, .. }
+            | Update::PeerPage { session, .. }
             | Update::PeerCollaboration { session, .. }
             | Update::PeerStream { session, .. }
             | Update::ThreadReply { session, .. }
@@ -451,10 +464,7 @@ pub(crate) fn session_label(session: &medousa_types::SessionHistorySummary) -> S
 /// the same length the workshop uses when it names a chat.
 pub(crate) fn short_title(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let line = line
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "");
+    let line = line.replace("**", "").replace("__", "").replace('`', "");
     let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
     if line.is_empty() {
         return None;
@@ -746,6 +756,110 @@ async fn settled_history(
     unreachable!("bounded settlement reads return an update")
 }
 
+// The SDK includes the status and raw response body in Http. Only this
+// pre-admission rejection proves the turn never started. Never match on a
+// substring, expose diagnostics, or use a worker steer for a parent message.
+fn chat_lock_rejected(error: &medousa_sdk::SdkError) -> bool {
+    const BUSY: &str = "session already has an active interactive turn";
+    let medousa_sdk::SdkError::Http(http) = error else {
+        return false;
+    };
+    let Some(body) = http.strip_prefix("409 Conflict: ") else {
+        return false;
+    };
+    body == BUSY
+        || serde_json::from_str::<medousa_types::ApiErrorEnvelope>(body).is_ok_and(|error| {
+            error.schema_version == medousa_types::API_ERROR_SCHEMA_VERSION
+                && error.code == medousa_types::ERROR_CONFLICT
+                && error.message == BUSY
+        })
+}
+
+// Space out admission attempts. The elapsed-time limit also covers slow
+// responses and prevents starting another request after a long suspension.
+const CHAT_WAIT_SECONDS: &[u64] = &[1, 2, 4, 5, 5, 5, 5, 2];
+
+async fn start_chat_turn(
+    client: &MedousaClient,
+    request: &InteractiveTurnRequest,
+    out: &Sink,
+    generation: u64,
+    delays: &[u64],
+) -> Option<medousa_types::InteractiveTurnResponse> {
+    use std::time::Duration;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut waits = delays.iter().copied().enumerate();
+    loop {
+        match client.interactive().start_turn(request).await {
+            Ok(response) => return Some(response),
+            Err(error) if chat_lock_rejected(&error) => {
+                let Some((attempt, seconds)) = waits.next() else {
+                    break;
+                };
+                let next = tokio::time::Instant::now() + Duration::from_secs(seconds);
+                if next >= deadline {
+                    break;
+                }
+                if attempt == 0 && !emit(out, generation, Update::WaitingForChat) {
+                    return None;
+                }
+                tokio::time::sleep_until(next).await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Err(_) => {
+                emit(out, generation, Update::Failure("Couldn't confirm the workshop received this message. Check the chat before sending it again.".into()));
+                return None;
+            }
+        }
+    }
+    emit(out, generation, Update::ChatStillBusy);
+    None
+}
+
+// A quiet stream can be a long tool call. Only a changed ticket and a
+// durable result from this exact execution can replace live text without
+// TurnCompleted. Never start a turn or resubmit an action from this path.
+async fn check_quiet_stream(
+    client: &MedousaClient,
+    session: &str,
+    turn: &str,
+) -> Result<Update, medousa_sdk::SdkError> {
+    let current = client.sessions().active_turn(session).await?;
+    if current.turn.as_ref().is_some_and(|t| t.turn_id == turn) {
+        return Ok(Update::StreamQuiet(turn.into()));
+    }
+    for attempt in 0..3 {
+        let update = history(client, session).await?;
+        let Update::History(id, authority, entries, active) = update else {
+            return Ok(update);
+        };
+        if active.as_ref().is_some_and(|t| t.turn_id == turn) {
+            return Ok(Update::StreamQuiet(turn.into()));
+        }
+        if entries.iter().any(|entry| {
+            entry["role"] == "assistant"
+                && entry["caused_by"]["execution_id"].as_str() == Some(turn)
+                && entry["answer_state"] != "worker_synthesis"
+        }) {
+            return Ok(Update::SettledHistory(
+                id,
+                authority,
+                entries,
+                turn.into(),
+                active,
+            ));
+        }
+        if attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
+        }
+    }
+    Ok(Update::Failure(
+        "The stream ended without a confirmed result. Live text retained. Reload to check the chat before sending again.".into(),
+    ))
+}
+
 async fn follow(
     client: Arc<MedousaClient>,
     path: String,
@@ -768,77 +882,122 @@ async fn follow(
             }
         };
         let api = client.interactive();
-        let mut stream = api.stream_reconnecting_v3(stream_path);
-        let mut next_turn = false;
-        while let Some(event) = stream.next().await {
-            match event {
-                Ok(e) => {
-                    let terminal = e.event.is_terminal();
-                    let turn_id = e.turn_id.clone();
-                    let aggregate_text = match &e.event {
-                        medousa_types::TurnStreamEventV3::TurnCompleted {
-                            aggregate_text, ..
-                        } => aggregate_text.clone(),
-                        _ => String::new(),
-                    };
-                    let fatal = matches!(
-                        &e.event,
-                        medousa_types::TurnStreamEventV3::TurnCompleted {
-                            outcome: medousa_types::TurnCompletionOutcomeV3::Fatal,
-                            ..
-                        }
-                    );
-                    if !emit(&tx, generation, Update::Stream(e)) {
-                        return;
-                    }
-                    if terminal {
-                        // User persistence can occur after the initial history read.
-                        // Settlement is published after durable assistant persistence;
-                        // replace replay with canonical history, including that user.
-                        let update = if fatal {
-                            // Persistence failure is itself fatal: replacing live text
-                            // with incomplete history here would silently erase it.
-                            Update::Failure("Fatal turn: durable history may be incomplete. Live in-memory text retained; inspect/copy it before explicitly reloading.".into())
-                        } else {
-                            settled_history(&client, &session, &turn_id, &aggregate_text).await
-                        };
-                        let reconciled = matches!(update, Update::SettledHistory(..));
-                        let next = match &update {
-                            Update::SettledHistory(_, _, _, _, Some(active)) => {
-                                Some(active.stream_url.clone())
-                            }
-                            _ => None,
-                        };
-                        if !emit(&tx, generation, update) {
-                            return;
-                        }
-                        if reconciled {
-                            emit(&tx, generation, mode(&client, &session).await);
-                        }
-                        if let Some(next) = next {
-                            path = next;
-                            next_turn = true;
-                            break;
-                        }
-                        return;
-                    }
-                }
-                Err(_) => {
-                    emit(
-                        &tx,
-                        generation,
-                        Update::Failure("Stream disconnected after bounded SDK reconnect".into()),
-                    );
-                    return;
-                }
-            }
-        }
-        if !next_turn {
+        let Some(turn) = stream_path
+            .strip_prefix("/v1/interactive/turn/")
+            .and_then(|path| path.strip_suffix("/stream"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+            .map(str::to_owned)
+        else {
             emit(
                 &tx,
                 generation,
-                Update::Failure("Stream ended without settlement".into()),
+                Update::Failure("Invalid turn stream address".into()),
             );
+            return;
+        };
+        let mut stream = api.stream_reconnecting_v3(&stream_path);
+        let mut disconnected = false;
+        let mut reattached = false;
+        let mut last_seen = 0;
+        loop {
+            use tokio::time::{Duration, timeout};
+            let event = if disconnected {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                None
+            } else {
+                match timeout(Duration::from_secs(15), stream.next()).await {
+                    Ok(Some(Ok(event))) => Some(event),
+                    Ok(None | Some(Err(_))) => {
+                        disconnected = true;
+                        None
+                    }
+                    Err(_) => None,
+                }
+            };
+            let update = if let Some(e) = event {
+                // A replacement subscription can replay the earlier journal.
+                if e.turn_id != turn || e.seq <= last_seen {
+                    continue;
+                }
+                last_seen = e.seq;
+                let terminal = e.event.is_terminal();
+                let turn_id = e.turn_id.clone();
+                let aggregate_text = match &e.event {
+                    medousa_types::TurnStreamEventV3::TurnCompleted { aggregate_text, .. } => {
+                        aggregate_text.clone()
+                    }
+                    _ => String::new(),
+                };
+                let fatal = matches!(
+                    &e.event,
+                    medousa_types::TurnStreamEventV3::TurnCompleted {
+                        outcome: medousa_types::TurnCompletionOutcomeV3::Fatal,
+                        ..
+                    }
+                );
+                if !emit(&tx, generation, Update::Stream(e)) {
+                    return;
+                }
+                if terminal {
+                    // User persistence can occur after the initial history read.
+                    // Settlement is published after durable assistant persistence;
+                    // replace replay with canonical history, including that user.
+                    if fatal {
+                        // Persistence failure is itself fatal: replacing live text
+                        // with incomplete history here would silently erase it.
+                        Update::Failure("Fatal turn: durable history may be incomplete. Live in-memory text retained; inspect/copy it before explicitly reloading.".into())
+                    } else {
+                        settled_history(&client, &session, &turn_id, &aggregate_text).await
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                match timeout(Duration::from_secs(8), check_quiet_stream(&client, &session, &turn)).await {
+                    Ok(Ok(Update::StreamQuiet(id))) => {
+                        if !emit(&tx, generation, Update::StreamQuiet(id)) {
+                            return;
+                        }
+                        // After the SDK exhausts its own retries, allow one
+                        // fresh read-only attachment to a confirmed live turn.
+                        if disconnected && !reattached {
+                            stream = api.stream_reconnecting_v3(&stream_path);
+                            disconnected = false;
+                            reattached = true;
+                        }
+                        continue;
+                    }
+                    Ok(Ok(update)) => update,
+                    _ if !disconnected => continue,
+                    _ => Update::Failure("Stream disconnected and the workshop could not confirm the result. Live text retained. Reload to reconnect.".into()),
+                }
+            };
+            let failed = matches!(&update, Update::SettledHistory(_, _, entries, settled, None)
+                if entries.iter().any(|entry| entry["role"] == "assistant"
+                    && entry["caused_by"]["execution_id"].as_str() == Some(settled.as_str())
+                    && entry["answer_state"] == "failed"));
+            let reconciled = matches!(update, Update::SettledHistory(..));
+            let next = match &update {
+                Update::SettledHistory(_, _, _, _, Some(active)) => Some(active.stream_url.clone()),
+                _ => None,
+            };
+            if !emit(&tx, generation, update) {
+                return;
+            }
+            if reconciled {
+                emit(&tx, generation, mode(&client, &session).await);
+            }
+            if failed {
+                emit(
+                    &tx,
+                    generation,
+                    Update::Notice("Turn failed · saved history restored".into()),
+                );
+            }
+            if let Some(next) = next {
+                path = next;
+                break;
+            }
             return;
         }
     }
@@ -894,7 +1053,8 @@ pub(crate) async fn serve(
             let started = std::time::Instant::now();
             let initial = sessions(&client, "", None).await.unwrap_or_else(|_| {
                 Update::Notice(
-                    "Couldn't load your chats. Make sure your workshop is running, then try again.".into(),
+                    "Couldn't load your chats. Make sure your workshop is running, then try again."
+                        .into(),
                 )
             });
             discover_page(&initial, &pages);
@@ -1116,7 +1276,18 @@ pub(crate) async fn serve(
             let client = client.clone();
             let tx = tx.clone();
             metadata_tasks.spawn(async move {
-                let result = collaboration_transport::fetch(&client, &session, &known).await;
+                let result =
+                    collaboration_transport::fetch_progressive(&client, &session, &known, |rows| {
+                        emit(
+                            &tx,
+                            generation,
+                            Update::CollaborationPage {
+                                session: session.clone(),
+                                rows,
+                            },
+                        );
+                    })
+                    .await;
                 emit(&tx, generation, Update::Collaboration { session, result });
             });
             continue;
@@ -1132,11 +1303,21 @@ pub(crate) async fn serve(
             let client = client.clone();
             let tx = tx.clone();
             metadata_tasks.spawn(async move {
-                let result = crate::ui::collaboration::peers::fetch(
+                let result = crate::ui::collaboration::peers::fetch_progressive(
                     &client,
                     &session,
                     &authority,
                     selected.as_deref(),
+                    |rows| {
+                        emit(
+                            &tx,
+                            generation,
+                            Update::PeerPage {
+                                session: session.clone(),
+                                rows,
+                            },
+                        );
+                    },
                 )
                 .await;
                 // Queue canonical history before any live event, on the same feed.
@@ -1263,31 +1444,33 @@ pub(crate) async fn serve(
             Command::Send(request) => {
                 let c = client.clone();
                 let out = tx.clone();
-                stream_tasks.insert(request.session_id.clone(), tokio::spawn(async move {
-                    let response = match c.interactive().start_turn(&request).await {
-                        Ok(r) => r,
-                        Err(_) => {
-                            emit(&out, generation, Update::Failure("Couldn't confirm the workshop received this message. Check the chat before sending it again.".into()));
+                stream_tasks.insert(
+                    request.session_id.clone(),
+                    tokio::spawn(async move {
+                        let Some(response) =
+                            start_chat_turn(&c, &request, &out, generation, CHAT_WAIT_SECONDS)
+                                .await
+                        else {
                             return;
+                        };
+                        emit(
+                            &out,
+                            generation,
+                            Update::Admitted(response.turn_id, request.prompt.clone()),
+                        );
+                        if let Some(notice) = response.daemon_notice {
+                            emit(&out, generation, Update::Notice(notice));
                         }
-                    };
-                    emit(
-                        &out,
-                        generation,
-                        Update::Admitted(response.turn_id, request.prompt.clone()),
-                    );
-                    if let Some(notice) = response.daemon_notice {
-                        emit(&out, generation, Update::Notice(notice));
-                    }
-                    follow(
-                        c,
-                        response.stream_url,
-                        out,
-                        generation,
-                        request.session_id.clone(),
-                    )
-                    .await;
-                }));
+                        follow(
+                            c,
+                            response.stream_url,
+                            out,
+                            generation,
+                            request.session_id.clone(),
+                        )
+                        .await;
+                    }),
+                );
                 continue;
             }
         };

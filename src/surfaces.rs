@@ -26,8 +26,9 @@ const WORKSPACE: u64 = 0x5355_000b;
 // Bot conversations have a retained view, but no extra rail destination.
 const WEB: u64 = 0x5355_000c;
 const DATA: u64 = 0x5355_000d;
-const SURFACE_COUNT: usize = 13;
-const VIEW_COUNT: usize = 15;
+const BOARD: u64 = 0x5355_000e;
+const SURFACE_COUNT: usize = 14;
+const VIEW_COUNT: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceId {
     Chat,
@@ -43,6 +44,7 @@ pub enum SurfaceId {
     Workspace,
     Web,
     Data,
+    Board,
     Bots,
     /// The person's own profile; opened from the avatar at the rail's foot.
     Profile,
@@ -63,8 +65,9 @@ impl SurfaceId {
             Self::Workspace => 10,
             Self::Web => 11,
             Self::Data => 12,
-            Self::Bots => 13,
-            Self::Profile => 14,
+            Self::Board => 13,
+            Self::Bots => 14,
+            Self::Profile => 15,
         }
     }
 }
@@ -82,6 +85,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             SurfaceId::Code => crate::code::can_rebind(world),
             SurfaceId::Terminal => crate::terminal::can_rebind(world),
             SurfaceId::Data => crate::data::can_rebind(world),
+            SurfaceId::Board => true,
             _ => false,
         };
     if !safe {
@@ -94,6 +98,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             | SurfaceId::Code
             | SurfaceId::Terminal
             | SurfaceId::Data
+            | SurfaceId::Board
     ) {
         return initial;
     }
@@ -103,6 +108,10 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
     }
     match target {
         SurfaceId::Data => crate::data::mount(world, root),
+        SurfaceId::Board => {
+            crate::message_board::mount(world, root);
+            crate::message_board::activate(world);
+        }
         SurfaceId::Notes => {
             crate::notes::mount(world, root);
             crate::notes::activate(world);
@@ -272,6 +281,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         (WORKSPACE, Icon::Code, "Workspace"),
         (WEB, Icon::Globe, "Browser"),
         (DATA, Icon::Code, "Data"),
+        (BOARD, Icon::MessageCircle, "Message board"),
     ] {
         let tile = panel(
             world,
@@ -358,6 +368,9 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         let workspace = tiles[SurfaceId::Workspace.index()];
         children.list.retain(|e| *e != workspace);
         children.list.insert(0, workspace);
+        let board = tiles[SurfaceId::Board.index()];
+        children.list.retain(|e| *e != board);
+        children.list.insert(2, board);
     }
     // Do not imply unavailable destinations or settings with dead controls.
     let content = panel(
@@ -384,6 +397,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         "Workspace",
         "Browser",
         "Data",
+        "Message board",
         "Bots",
         "Profile",
     ]
@@ -422,6 +436,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
     crate::multiplexer::mount(world, roots[10]);
     crate::browser::mount(world, roots[11]);
     crate::data::mount(world, roots[12]);
+    crate::message_board::mount(world, roots[SurfaceId::Board.index()]);
     for root in &roots[1..] {
         world.insert(*root, Hidden);
     }
@@ -456,7 +471,7 @@ pub fn settings_to_foot(world: &mut World) {
     }
 }
 /// Native-supported destinations; persisted IDs match the shared environment.
-pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 13] = [
+pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 14] = [
     (SurfaceId::Workspace, "home", "Workspace"),
     (SurfaceId::Chat, "chat", "Chat"),
     (SurfaceId::Notes, "notes", "Notes"),
@@ -470,6 +485,7 @@ pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 13] = [
     (SurfaceId::Settings, "settings", "Settings"),
     (SurfaceId::Web, "web", "Browser"),
     (SurfaceId::Data, "data", "Data"),
+    (SurfaceId::Board, "board", "Message board"),
 ];
 pub(crate) fn configure_rail(world: &mut World, ordered: &[(String, bool)]) {
     let Some(host) = world.resource::<SurfaceHost>() else {
@@ -607,7 +623,11 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Peers => !crate::peers::can_deactivate(world),
         SurfaceId::Settings => !crate::settings::can_deactivate(world),
         SurfaceId::Artifacts => crate::artifacts::composing(world),
-        SurfaceId::Terminal | SurfaceId::Web | SurfaceId::Profile | SurfaceId::Data => false,
+        SurfaceId::Terminal
+        | SurfaceId::Web
+        | SurfaceId::Profile
+        | SurfaceId::Data
+        | SurfaceId::Board => false,
         SurfaceId::Workspace => !crate::multiplexer::can_deactivate(world),
     };
     if composing {
@@ -644,6 +664,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Reviews => crate::reviews::activate(world),
         SurfaceId::Calendar => crate::calendar::activate(world),
         SurfaceId::Peers => crate::peers::activate(world),
+        SurfaceId::Board => crate::message_board::activate(world),
         SurfaceId::Settings => crate::settings::activate(world),
         SurfaceId::Artifacts => crate::artifacts::activate(world),
         SurfaceId::Terminal => crate::terminal::activate(world),
@@ -669,6 +690,7 @@ pub fn action(world: &mut World, intent: &HostIntent) -> bool {
         HostIntent::Command(WORKSPACE) => SurfaceId::Workspace,
         HostIntent::Command(WEB) => SurfaceId::Web,
         HostIntent::Command(DATA) => SurfaceId::Data,
+        HostIntent::Command(BOARD) => SurfaceId::Board,
         HostIntent::Command(crate::profile::OPEN) => SurfaceId::Profile,
         _ => return false,
     };
@@ -882,6 +904,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/workspace-filled.svg"),
             include_str!("nav_icons/globe-filled.svg"),
             include_str!("nav_icons/database-filled.svg"),
+            include_str!("nav_icons/hash-filled.svg"),
         ][index]
     } else {
         [
@@ -898,6 +921,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/workspace.svg"),
             include_str!("nav_icons/globe.svg"),
             include_str!("nav_icons/database.svg"),
+            include_str!("nav_icons/hash.svg"),
         ][index]
     };
     let color = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);
@@ -955,6 +979,7 @@ mod tests {
                 SurfaceId::Reviews,
                 SurfaceId::Calendar,
                 SurfaceId::Peers,
+                SurfaceId::Board,
                 SurfaceId::Settings,
                 SurfaceId::Artifacts,
                 SurfaceId::Terminal,
@@ -1130,7 +1155,8 @@ mod tests {
                             "Terminal",
                             "Workspace",
                             "Browser",
-                            "Data"
+                            "Data",
+                            "Message board"
                         ][i]
                     )
                 );

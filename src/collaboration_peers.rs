@@ -158,6 +158,33 @@ pub(super) fn request(
         state.refreshed = Some(Instant::now());
     }
 }
+// A partial page can add evidence but never implies that a missing peer
+// disappeared. Only the final snapshot may prune rows or attach a stream.
+fn merge_page(
+    known: &mut Vec<PeerProposalReviewRecord>,
+    page: Vec<PeerProposalReviewRecord>,
+) -> bool {
+    let mut changed = false;
+    for row in page {
+        let id = key(&row);
+        match known.binary_search_by_key(&id, key) {
+            Ok(i) if known[i] == row || (known[i].receipt.is_some() && row.receipt.is_none()) => {
+                continue;
+            }
+            Ok(i) => known[i] = row,
+            Err(i) => known.insert(i, row),
+        }
+        changed = true;
+    }
+    changed
+}
+pub(crate) fn receive_page(world: &mut World, session: &str, rows: Vec<PeerProposalReviewRecord>) {
+    let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+    if state.session == session && state.peers.inflight && merge_page(&mut state.peers.rows, rows) {
+        state.rows_revision += 1;
+        state.board.invalidate();
+    }
+}
 pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, String>) {
     let model = world.resource_mut::<Model>().unwrap();
     if model.collaboration.session != session {
@@ -176,6 +203,12 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
                 .collect(),
         })
     });
+    if result
+        .as_ref()
+        .is_ok_and(|reading| reading.rows != model.collaboration.peers.rows)
+    {
+        model.collaboration.rows_revision += 1;
+    }
     model.collaboration.board.invalidate();
     let selected = model.collaboration.selected.clone();
     let state = &mut model.collaboration.peers;
@@ -219,6 +252,47 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
         crate::ui::receive_session_family(world, family);
     }
 }
+pub(super) fn completion(
+    model: &Model,
+    snapshot: &ChatSnapshot,
+    item: &ChatItem,
+    assignment: &str,
+    worker: &medousa_types::SessionRef,
+    outcome: PeerAssignmentOutcome,
+) -> Completion {
+    let owner = crate::routing::wire_owned(&snapshot.session_id);
+    // The envelope identifies the requested worker. Only a verified binding
+    // can route to the actual execution session, which may be different.
+    let peer = model.collaboration.peers.rows.iter().find(|row| {
+        let request = &row.proposal.request;
+        request.assignment_id == assignment
+            && &request.execution_session == worker
+            && bound(row, &owner, &snapshot.authority_id).is_some()
+            && row
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.outcome == outcome && r.result.trim() == item.content.trim())
+    });
+    let (work, title) = if let Some(row) = peer {
+        (key(row), display_title(row, &model.sessions, snapshot))
+    } else {
+        (format!("receipt:{}", item.id), "Agent".into())
+    };
+    let status = match outcome {
+        PeerAssignmentOutcome::Completed => "",
+        PeerAssignmentOutcome::Failed => "Failed · ",
+        PeerAssignmentOutcome::Cancelled => "Cancelled · ",
+        PeerAssignmentOutcome::Interrupted => "Interrupted · ",
+    };
+    Completion {
+        work,
+        title: format!(
+            "{status}{}",
+            title.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+    }
+}
+
 pub(super) fn markers(world: &mut World, ui: Ui, snapshot: &ChatSnapshot, state: &State) {
     for row in &state.rows {
         if let Some(parent) =
@@ -226,6 +300,7 @@ pub(super) fn markers(world: &mut World, ui: Ui, snapshot: &ChatSnapshot, state:
         {
             marker_entry(
                 world,
+                ui.timeline,
                 parent,
                 &key(row),
                 format!("{} · {}", board::peer_phase(row).1, name(row)),
@@ -289,7 +364,12 @@ pub(super) fn render(world: &mut World, ui: Ui, state: &State, id: &str, snapsho
         .as_ref()
         .filter(|(key, _)| key == id)
         .and_then(|(_, chat)| chat.snapshot());
-    let available = bound(row, &snapshot.session_id, &snapshot.authority_id).is_some();
+    let available = bound(
+        row,
+        &crate::routing::wire_owned(&snapshot.session_id),
+        &snapshot.authority_id,
+    )
+    .is_some();
     visible(world, ui.exchange.execution, available);
     let title = display_title(row, &world.resource::<Model>().unwrap().sessions, snapshot);
     set_label(world, ui.exchange.title, title);
@@ -321,10 +401,21 @@ pub(super) fn open_execution(world: &mut World) {
         .rows
         .iter()
         .find(|row| model.collaboration.selected.as_deref() == Some(key(row).as_str()))
-        .and_then(|row| bound(row, &snapshot.session_id, &snapshot.authority_id))
+        .and_then(|row| {
+            bound(
+                row,
+                &crate::routing::wire_owned(&snapshot.session_id),
+                &snapshot.authority_id,
+            )
+        })
         .map(str::to_owned);
     if let Some(target) = target {
-        conversations::open(world, Some(target));
+        let handle = if crate::routing::SessionKey::parse(&snapshot.session_id).is_some() {
+            crate::routing::qualify(&snapshot.authority_id, &target)
+        } else {
+            target
+        };
+        conversations::open(world, Some(handle));
     }
 }
 
@@ -466,6 +557,14 @@ pub(crate) async fn bound_rows(
     session: &str,
     authority: &str,
 ) -> Result<Vec<PeerProposalReviewRecord>, String> {
+    bound_pages(client, session, authority, |_| {}).await
+}
+async fn bound_pages(
+    client: &medousa_sdk::MedousaClient,
+    session: &str,
+    authority: &str,
+    mut on_page: impl FnMut(Vec<PeerProposalReviewRecord>),
+) -> Result<Vec<PeerProposalReviewRecord>, String> {
     let mut rows = Vec::new();
     let mut cursor = None;
     let mut seen = std::collections::HashSet::new();
@@ -478,11 +577,15 @@ pub(crate) async fn bound_rows(
         let value = client.transport().get_json(client.base_url(), &path).await.map_err(|_| "Linked collaboration activity could not be refreshed. Recorded activity remains available.".to_string())?;
         let page: PeerProposalInboxResponse = serde_json::from_value(value)
             .map_err(|_| "Invalid linked collaboration response.".to_string())?;
+        let start = rows.len();
         rows.extend(
             page.proposals
                 .into_iter()
                 .filter(|row| bound(row, session, authority).is_some()),
         );
+        if rows.len() > start && page.next_cursor.is_some() {
+            on_page(rows[start..].to_vec());
+        }
         match page.next_cursor {
             Some(next) if seen.insert(next.clone()) => cursor = Some(next),
             Some(_) => {
@@ -498,13 +601,23 @@ pub(crate) async fn bound_rows(
     rows.dedup_by_key(|row| key(row));
     Ok(rows)
 }
+#[cfg(test)]
 pub(crate) async fn fetch(
     client: &medousa_sdk::MedousaClient,
     session: &str,
     authority: &str,
     selected: Option<&str>,
 ) -> Result<Reading, String> {
-    let rows = bound_rows(client, session, authority).await?;
+    fetch_progressive(client, session, authority, selected, |_| {}).await
+}
+pub(crate) async fn fetch_progressive(
+    client: &medousa_sdk::MedousaClient,
+    session: &str,
+    authority: &str,
+    selected: Option<&str>,
+    on_page: impl FnMut(Vec<PeerProposalReviewRecord>),
+) -> Result<Reading, String> {
+    let rows = bound_pages(client, session, authority, on_page).await?;
     let mut reading = Reading {
         rows,
         selected: selected.map(str::to_owned),

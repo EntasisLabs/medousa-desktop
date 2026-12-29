@@ -1,6 +1,6 @@
 //! Off-frame workers for scoped native actions. Mutation failures are reported,
 //! never retried automatically. UI reconciliation remains on the app thread.
-use crate::{approvals, attachments, context, media_preview, runtimes};
+use crate::{agent_secrets, approvals, attachments, context, media_preview, runtimes};
 use medousa_sdk::MedousaClient;
 use rndr_core::*;
 use std::sync::{Arc, Mutex, mpsc};
@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 pub enum Command {
     Bot(crate::bot_backend::Request),
     Navigation(crate::nav_layout::Command),
-    Preview(media_preview::Key),
+    Preview(media_preview::Request),
     Artifact(crate::artifact_preview::Request),
     Library(crate::artifacts::Command),
     Context(context::ContextCommand),
+    Secret(agent_secrets::Command),
     Approval(approvals::ApprovalCommand),
     Attachment(attachments::AttachmentCommand),
     Runtime(runtimes::RuntimeCommand),
@@ -25,6 +26,7 @@ pub enum Command {
     Data(crate::data::Command),
     Create(crate::create::Command),
     Settings(crate::settings::Command),
+    Board(crate::message_board::Command),
     Peers(crate::peers::Command),
     PeerManagement(crate::peer_management::Command),
     Workshop(crate::ui::workshop_status::Command),
@@ -51,6 +53,7 @@ enum Update {
     Data(crate::data::Update),
     Create(crate::create::Update),
     Settings(crate::settings::Update),
+    Board(crate::message_board::Update),
     Peers(crate::peers::Update),
     PeerManagement(crate::peer_management::Update),
     Workshop(crate::ui::workshop_status::Update),
@@ -60,6 +63,7 @@ enum Update {
     Artifact(crate::artifact_preview::Update),
     Library(crate::artifacts::Update),
     Context(context::ContextUpdate),
+    Secret(agent_secrets::Update),
     Approval(approvals::ApprovalUpdate),
     Attachment(attachments::AttachmentUpdate),
     Runtime(runtimes::RuntimeUpdate),
@@ -140,6 +144,7 @@ impl Auxiliary {
                     Command::Artifact(c)=> { let _permit=previews.acquire_owned().await.expect("preview semaphore"); Ok(Update::Artifact(crate::artifact_preview::execute(&client,c).await)) },
                     Command::Preview(c)=> { let _permit=previews.acquire_owned().await.expect("preview semaphore"); Ok(Update::Preview(media_preview::execute(&client,c).await)) },
                     Command::PeerManagement(c)=>Ok(Update::PeerManagement(crate::peer_management::execute(&client,c).await)),
+                    Command::Board(c)=>Ok(Update::Board(crate::message_board::execute(&client,c).await)),
                     Command::Peers(c)=>Ok(Update::Peers(crate::peers::execute(&client,c).await)),
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
                     Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
@@ -151,6 +156,7 @@ impl Auxiliary {
                     Command::Note(c)=>Ok(Update::Note(crate::notes::execute(&client,c).await)),
                     Command::Review(c)=>Ok(Update::Review(crate::reviews::execute(&client,c).await)),
                     Command::Context(c)=>context::execute(&client,c).await.map(Update::Context),
+                    Command::Secret(c)=>Ok(Update::Secret(agent_secrets::execute(&client,c).await)),
                     Command::Approval(c)=>approvals::execute(&client,c).await.map(Update::Approval),
                     Command::Attachment(c)=>attachments::execute(&client,c).await.map(Update::Attachment),
                     Command::Runtime(c)=>runtimes::execute(&client,c).await.map(Update::Runtime),
@@ -169,6 +175,9 @@ impl Auxiliary {
     }
     pub(crate) fn route(&self) -> Option<u64> {
         (!self.tx.is_closed()).then_some(self.route)
+    }
+    pub(crate) fn send_secret(&self, command: agent_secrets::Command) -> bool {
+        self.tx.send((None, Command::Secret(command))).is_ok()
     }
     pub fn send(&self, command: Command) {
         let _ = self.tx.send((None, command));
@@ -225,6 +234,7 @@ pub fn tick(world: &mut World) {
             Update::Bot(u) => crate::bots::apply(world, u),
             Update::Navigation(u) => crate::bots::apply_nav(world, u),
             Update::PeerManagement(u) => crate::peer_management::apply(world, u),
+            Update::Board(u) => crate::message_board::apply(world, u),
             Update::Peers(u) => crate::peers::apply(world, u),
             Update::Workshop(u) => crate::ui::workshop_status::apply(world, u),
             Update::ChatContext(u) => crate::ui::chat_context::apply(world, u),
@@ -242,6 +252,7 @@ pub fn tick(world: &mut World) {
             Update::Artifact(u) => crate::artifact_preview::apply(world, u),
             Update::Preview(u) => media_preview::apply(world, u),
             Update::Context(u) => context::apply(world, u),
+            Update::Secret(u) => agent_secrets::apply(world, u),
             Update::Approval(u) => approvals::apply(world, u),
             Update::Attachment(u) => attachments::apply(world, u),
             Update::Runtime(u) => {
@@ -395,13 +406,13 @@ pub fn dispatch(world: &mut World) {
     }
     // Preview lifetime is a UI concern, including when every source is offline.
     crate::artifact_preview::tick(world);
+    media_preview::tick(world);
     if world
         .resource::<crate::workshops::Workshops>()
         .is_some_and(|s| s.auxiliaries.is_empty())
     {
         return;
     }
-    media_preview::tick(world);
     let commands = (if available(world, crate::surfaces::SurfaceId::Calendar) {
         crate::calendar::take_commands(world)
     } else {
@@ -426,6 +437,15 @@ pub fn dispatch(world: &mut World) {
         })
         .into_iter()
         .map(Command::Peers),
+    )
+    .chain(
+        (if available(world, crate::surfaces::SurfaceId::Board) {
+            crate::message_board::take_commands(world)
+        } else {
+            vec![]
+        })
+        .into_iter()
+        .map(Command::Board),
     )
     .chain(
         (if available(world, crate::surfaces::SurfaceId::Settings) {
@@ -556,12 +576,13 @@ pub(crate) fn send(world: &World, mut command: Command) {
             return;
         }
         let view = match &command {
-            Command::Note(_) => return, // only dispatched above with an exact target
+            Command::Note(_) | Command::Secret(_) => return, // only dispatched with an exact target
             Command::Code(_) | Command::RoutedCode(..) | Command::CodeCatalog(_) => return,
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),
             Command::Data(_) => Some(V::Data),
             Command::Settings(_) | Command::Workshop(_) | Command::Profile(_) => Some(V::Settings),
+            Command::Board(_) => Some(V::Board),
             Command::Peers(_) | Command::PeerManagement(_) => Some(V::Peers),
             _ => None,
         };
@@ -572,7 +593,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             (binding.authority.clone(), Some(Stamp { view, binding }))
         } else {
             let session = match &command {
-                Command::Preview(c) => &c.session,
+                Command::Preview(c) => &c.key.session,
                 Command::Artifact(c) => &c.session,
                 Command::Attachment(c) => &c.session,
                 Command::Context(c) => &c.session,

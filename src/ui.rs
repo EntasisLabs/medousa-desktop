@@ -6,7 +6,7 @@ mod startup_tests;
 #[path = "workshop_tests.rs"]
 mod workshop_tests;
 use crate::{
-    approvals, attachments, auxiliary,
+    agent_secrets, approvals, attachments, auxiliary,
     backend::{Command, Reply, Request, Update},
     chat::Chat,
     context, native_style as visual, provider_timeline, runtimes, timeline, workspace,
@@ -201,6 +201,7 @@ struct Ui {
     mode: Entity,
     depth: Entity,
     approvals: Entity,
+    secrets: Entity,
     attachments: Entity,
     context: Entity,
     controls: Entity,
@@ -221,6 +222,7 @@ pub fn app() -> App {
     app.add_plugin(SelectablePlugin);
     app.add_plugin(rndr_space::SpacePlugin);
     app.add_plugin(rndr_space::gpu::SpaceRenderer);
+    app.add_system(Schedule::PostUpdate, agent_secrets::discard_hidden);
     app.add_system(Schedule::PostUpdate, timeline::code_blocks::sync);
     app.add_system(Schedule::PostUpdate, timeline::table_copy::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
@@ -637,6 +639,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     );
     let approvals = approvals::setup(world, main);
     approvals::thread_host(world, approvals, exchange.approvals);
+    let secrets = agent_secrets::setup(world, main);
     let composer_row = container(
         world,
         Some(main),
@@ -978,6 +981,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         mode,
         depth,
         approvals,
+        secrets,
         attachments,
         context,
         controls,
@@ -1591,6 +1595,12 @@ fn update(world: &mut World) {
                 }
                 continue;
             }
+            crate::surfaces::SurfaceId::Board => {
+                if let Some(host) = host {
+                    crate::message_board::action(world, &host);
+                }
+                continue;
+            }
             crate::surfaces::SurfaceId::Peers => {
                 if let Some(host) = host {
                     crate::peers::action(world, &host);
@@ -1619,6 +1629,10 @@ fn update(world: &mut World) {
             crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots => {}
         }
         conversations::focus_entity(world, intent.entity);
+        let current = *world.resource::<Ui>().unwrap();
+        if agent_secrets::action(world, current.secrets, &intent) {
+            continue;
+        }
         if approvals::action(world, &intent) || attachments::action(world, &intent) {
             continue;
         }
@@ -1678,6 +1692,7 @@ fn update(world: &mut World) {
     crate::create::sync(world);
     crate::settings::sync(world);
     crate::peers::sync(world);
+    crate::message_board::sync(world);
     crate::bots::sync(world);
     crate::multiplexer::sync(world);
     crate::onboarding::sync(world);
@@ -2253,6 +2268,7 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         &reply.update,
         Update::History(..)
             | Update::SettledHistory(..)
+            | Update::ChatStillBusy
             | Update::Admitted(..)
             | Update::Stream(..)
             | Update::Failure(..)
@@ -2325,6 +2341,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         } => {
             collaboration::peers::stream_event(world, &session, &key, event);
         }
+        Update::PeerPage { session, rows } => {
+            collaboration::peers::receive_page(world, &session, rows);
+        }
         Update::PeerCollaboration { session, result } => {
             collaboration::peers::receive(world, &session, result);
         }
@@ -2335,6 +2354,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             result,
         } => {
             collaboration::reply_received(world, &session, &work_id, nonce, result);
+        }
+        Update::CollaborationPage { session, rows } => {
+            collaboration::receive_page(world, &session, rows);
         }
         Update::Collaboration { session, result } => {
             collaboration::receive(world, &session, result);
@@ -2480,11 +2502,25 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             }
             m.loading = false;
         }
+        Update::WaitingForChat => {
+            let m = world.resource_mut::<Model>().unwrap();
+            m.loading = true;
+            m.chat.status = "Chat busy. Waiting up to 30 seconds to send…".into();
+        }
+        Update::ChatStillBusy => {
+            let m = world.resource_mut::<Model>().unwrap();
+            m.loading = false;
+            m.pending_draft = None;
+            m.pending_media.clear();
+            m.chat.status =
+                "Chat still busy. Message wasn’t sent. Try again when it’s free.".into();
+        }
         Update::Admitted(turn, prompt) => {
             // A sent message names a new chat and moves it to the top.
             let owner = world.resource::<Model>().unwrap().owner.clone();
             crate::workshops::refresh_list_soon(world, &owner);
             let m = world.resource_mut::<Model>().unwrap();
+            m.chat.status = "Connected".into();
             if let Err(e) = m.chat.admitted(turn, prompt) {
                 m.chat.fail(e);
             }
@@ -2510,7 +2546,23 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
                 }
             }
         }
+        Update::StreamQuiet(turn) => {
+            let chat = &mut world.resource_mut::<Model>().unwrap().chat;
+            if !chat.uncertain
+                && chat.status != "Permission requested"
+                && chat.snapshot().and_then(|s| s.active_turn_id.as_deref()) == Some(&turn)
+            {
+                chat.status = "Still running · waiting for live updates".into();
+            }
+        }
         Update::Stream(envelope) => {
+            if matches!(
+                envelope.event,
+                medousa_types::TurnStreamEventV3::SecretRequest { .. }
+            ) {
+                let root = world.resource::<Ui>().unwrap().secrets;
+                agent_secrets::refresh(world, root);
+            }
             if let medousa_types::TurnStreamEventV3::ContextUsage { report, .. } = &envelope.event {
                 if let Some(session) = world
                     .resource::<Model>()
@@ -2524,6 +2576,12 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             }
             let terminal = envelope.event.is_terminal();
             let m = world.resource_mut::<Model>().unwrap();
+            if m.chat.status == "Still running · waiting for live updates"
+                && m.chat.snapshot().and_then(|s| s.active_turn_id.as_deref())
+                    == Some(&envelope.turn_id)
+            {
+                m.chat.status = "Receiving updates".into();
+            }
             let settles_current = m
                 .chat
                 .snapshot()
@@ -2554,7 +2612,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
                 apply_defaults(m, defaults);
             }
             restore_history_model(m);
-            m.chat.status = "Connected".into();
+            if m.pending_draft.is_none() {
+                m.chat.status = "Connected".into();
+            }
         }
         Update::Sessions(sessions) => {
             world.resource_mut::<Model>().unwrap().sessions = sessions;
@@ -2565,7 +2625,10 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         Update::Mode(mode) => {
             let m = world.resource_mut::<Model>().unwrap();
             m.mode = Some(mode);
-            m.loading = false;
+            // A late metadata read must not enable a second send during admission.
+            if m.pending_draft.is_none() {
+                m.loading = false;
+            }
         }
         Update::Notice(message) => {
             let m = world.resource_mut::<Model>().unwrap();
@@ -2807,6 +2870,7 @@ fn sync(world: &mut World) {
         world.remove::<Hidden>(ui.status);
     }
     approvals::sync(world, ui.approvals, m.chat.session(), m.chat.snapshot());
+    agent_secrets::sync(world, ui.secrets, m.chat.snapshot().filter(|_| !m.loading));
     runtimes::show(world, m.chat.session());
     let chip = format!("{}  ⌄", runtimes::label(world, m.chat.session()));
     button(
@@ -3060,11 +3124,11 @@ fn sync(world: &mut World) {
         .session()
         .and_then(|session| runtimes::conversation(world, session))
         .map(provider_timeline::project);
-    timeline::sync(
-        world,
-        ui.timeline,
-        provider.as_ref().or_else(|| m.chat.snapshot()),
-    );
+    if let Some(provider) = &provider {
+        timeline::sync(world, ui.timeline, Some(provider));
+    } else {
+        timeline::sync_main(world, ui.timeline, &m.chat);
+    }
     // Don't present an empty room while history is loading, or for an
     // external provider whose own conversation may not yet have arrived.
     // A connected new conversation without a session is also an empty room.
@@ -3185,7 +3249,10 @@ mod tests {
         m.chat.fail("retained fatal prose".into());
         // Still polls, so a reply sent from another device can arrive.
         refresh_idle_chat(app.world_mut());
-        assert!(matches!(rx.try_recv().unwrap().command, Command::Refresh(..)));
+        assert!(matches!(
+            rx.try_recv().unwrap().command,
+            Command::Refresh(..)
+        ));
     }
 
     #[test]
@@ -3206,10 +3273,13 @@ mod tests {
             "caused_by": {"authority_id":"a", "session_id":"s", "execution_id":"t1"},
             "content_digest": "sha256:u1", "tool_names": []
         });
-        apply_current_reply(app.world_mut(), Reply {
-            generation,
-            update: Update::History("s".into(), "a".into(), vec![user], None),
-        });
+        apply_current_reply(
+            app.world_mut(),
+            Reply {
+                generation,
+                update: Update::History("s".into(), "a".into(), vec![user], None),
+            },
+        );
         let renamed = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|r| match r.command {
             Command::Rename { session, title } => Some((session, title)),
             _ => None,
@@ -3224,31 +3294,68 @@ mod tests {
     fn uncertain_text_stays_until_another_device_continues_the_chat() {
         let (mut app, _rx) = idle_fixture();
         let generation = app.world().resource::<Model>().unwrap().generation;
-        let entry = |seq: u64, role: &str, content: &str| serde_json::json!({
-            "entry_id": format!("entry-{seq}"), "entry_seq": seq, "role": role,
-            "content": content, "timestamp": "2026-11-07T00:00:01Z",
-            "caused_by": {"authority_id":"a", "session_id":"s", "execution_id": format!("t{seq}")},
-            "content_digest": format!("sha256:{seq}"), "tool_names": []
-        });
+        let entry = |seq: u64, role: &str, content: &str| {
+            serde_json::json!({
+                "entry_id": format!("entry-{seq}"), "entry_seq": seq, "role": role,
+                "content": content, "timestamp": "2026-11-07T00:00:01Z",
+                "caused_by": {"authority_id":"a", "session_id":"s", "execution_id": format!("t{seq}")},
+                "content_digest": format!("sha256:{seq}"), "tool_names": []
+            })
+        };
         let idle = |app: &mut App, turns: Vec<serde_json::Value>| {
             let revision = app.world().resource::<Model>().unwrap().transcript_revision;
-            apply_current_reply(app.world_mut(), Reply { generation, update: Update::IdleHistory {
-                session: "s".into(), revision, snapshot: Some(("a".into(), turns, None)),
-            }});
+            apply_current_reply(
+                app.world_mut(),
+                Reply {
+                    generation,
+                    update: Update::IdleHistory {
+                        session: "s".into(),
+                        revision,
+                        snapshot: Some(("a".into(), turns, None)),
+                    },
+                },
+            );
         };
-        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
-        app.world_mut().resource_mut::<Model>().unwrap().chat.fail("retained live prose".into());
+        idle(
+            &mut app,
+            vec![
+                entry(1, "user", "first"),
+                entry(2, "assistant", "first reply"),
+            ],
+        );
+        app.world_mut()
+            .resource_mut::<Model>()
+            .unwrap()
+            .chat
+            .fail("retained live prose".into());
         // The same history doesn't replace unconfirmed text.
-        idle(&mut app, vec![entry(1, "user", "first"), entry(2, "assistant", "first reply")]);
+        idle(
+            &mut app,
+            vec![
+                entry(1, "user", "first"),
+                entry(2, "assistant", "first reply"),
+            ],
+        );
         assert!(app.world().resource::<Model>().unwrap().chat.uncertain);
         // A message sent from the phone does.
-        idle(&mut app, vec![
-            entry(1, "user", "first"), entry(2, "assistant", "first reply"),
-            entry(3, "user", "from my phone"), entry(4, "assistant", "phone reply"),
-        ]);
+        idle(
+            &mut app,
+            vec![
+                entry(1, "user", "first"),
+                entry(2, "assistant", "first reply"),
+                entry(3, "user", "from my phone"),
+                entry(4, "assistant", "phone reply"),
+            ],
+        );
         let chat = &app.world().resource::<Model>().unwrap().chat;
         assert!(!chat.uncertain);
-        assert!(chat.snapshot().unwrap().items.iter().any(|i| i.content == "phone reply"));
+        assert!(
+            chat.snapshot()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.content == "phone reply")
+        );
     }
 
     #[test]
@@ -4073,6 +4180,35 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
+    fn busy_chat_holds_one_send_and_preserves_the_draft_on_expiry() {
+        let (mut app, mut rx) = idle_fixture();
+        draft(&mut app, "Original draft");
+        while rx.try_recv().is_ok() {}
+        send_native(app.world_mut());
+        let request = rx.try_recv().unwrap();
+        assert!(matches!(request.command, Command::Send(_)));
+        let generation = request.generation;
+        for update in [Update::WaitingForChat, Update::Mode("coder".into())] {
+            apply_current_reply(app.world_mut(), Reply { generation, update });
+        }
+        send_native(app.world_mut());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(composer_text(&app), "Original draft");
+        apply_current_reply(
+            app.world_mut(),
+            Reply {
+                generation,
+                update: Update::ChatStillBusy,
+            },
+        );
+        let model = app.world().resource::<Model>().unwrap();
+        assert!(!model.loading && !model.chat.uncertain);
+        assert!(model.pending_draft.is_none());
+        assert_eq!(composer_text(&app), "Original draft");
+        send_native(app.world_mut());
+        assert!(matches!(rx.try_recv().unwrap().command, Command::Send(_)));
+    }
+    #[test]
     fn composer_primary_enter_still_sends() {
         let (mut app, mut rx) = idle_fixture();
         draft(&mut app, "Alternate send");
@@ -4661,6 +4797,11 @@ fn runtime_error_current(world: &mut World, session: &str, error: String) {
     if m.chat.session() == Some(session) {
         m.chat.status = error;
     }
+}
+
+pub(crate) fn current_chat_snapshot(world: &World) -> Option<&medousa_app_core::ChatSnapshot> {
+    let model = world.resource::<Model>()?;
+    model.chat.snapshot().filter(|_| !model.loading)
 }
 
 pub(crate) fn active_chat_session(world: &World) -> Option<String> {
